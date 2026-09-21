@@ -18,7 +18,7 @@ from cursor_sdk import (
 
 COMPOSER_MODEL_ID = "composer-2.5"
 COMPOSER_FAST_MODEL_ID = "composer-2.5-fast"
-GROK_MODEL_ID = "grok-4.6"
+GROK_MODEL_ID = "grok-4.7"
 COMPOSER_COMPLEXITY_MAX = 5
 GROK_COMPLEXITY_MIN = 6
 GROK_COMPLEXITY_MAX = 8
@@ -353,13 +353,29 @@ def detect_opus_max(models: Sequence[SDKModel]) -> ModelSelection | None:
     )
 
 
+def _fable_generation_score(model_id: str, blob: str) -> int:
+    """Prefer Fable 5.1 over Fable 5 when both are listed."""
+    model_id_l = model_id.lower()
+    if (
+        "5.1" in blob
+        or "fable 5.1" in blob
+        or "fable-5.1" in blob
+        or "fable-5-1" in blob
+        or "-5-1-" in model_id_l
+        or model_id_l.endswith("-5-1")
+        or model_id_l.endswith("-5.1")
+    ):
+        return 40
+    if "5" in model_id or "fable-5" in blob or "fable 5" in blob:
+        return 20
+    return 0
+
+
 def _fable_model_rank(model: SDKModel) -> int:
     blob = _normalized_text(model.id, model.display_name, model.description)
     if _is_disqualified_tier(blob) or not _is_fable_model_blob(blob):
         return -1
-    score = 0
-    if "5" in model.id or "fable-5" in blob or "fable 5" in blob:
-        score += 20
+    score = _fable_generation_score(model.id, blob)
     if "thinking" in blob:
         score += 30
     if "high" in blob:
@@ -383,9 +399,7 @@ def _fable_variant_rank(model_id: str, variant: ModelVariant) -> int:
         return -1
 
     params = _param_map(variant.params)
-    score = 0
-    if "5" in model_id or "fable-5" in blob or "fable 5" in blob:
-        score += 20
+    score = _fable_generation_score(model_id, blob)
     if params.get("thinking") in _TRUTHY_PARAM_VALUES:
         score += 40
     elif "thinking" in blob:
@@ -409,7 +423,7 @@ def _fable_variant_rank(model_id: str, variant: ModelVariant) -> int:
 
 def detect_fable_high_thinking(models: Sequence[SDKModel]) -> ModelSelection | None:
     """
-    Pick a Fable 5 high-thinking preset from account model listings.
+    Pick a Fable 5.1 high-thinking preset from account model listings.
 
     Prefers ``thinking=true`` + ``effort=high`` on non-Max context; excludes fast.
     """
@@ -566,6 +580,20 @@ def detect_composer(
     return _detect_composer_standard(models)
 
 
+def _grok_version_rank(*parts: str) -> int:
+    """Prefer Grok 4.7, then 4.6, then 4.5."""
+    blob = _normalized_text(*parts)
+    # Version gap stays larger than the high-effort bonus so 4.7 wins
+    # even when an older Grok lists an explicit high-effort variant.
+    if "4.7" in blob or "4-7" in blob:
+        return 100
+    if "4.6" in blob or "4-6" in blob:
+        return 40
+    if "4.5" in blob or "4-5" in blob:
+        return 20
+    return 10
+
+
 def _is_grok_model(model: SDKModel) -> bool:
     blob = _normalized_text(model.id, model.display_name or "", model.description or "")
     return "grok" in blob
@@ -585,12 +613,7 @@ def _pick_grok_variant(
             # Allow base grok ids; only skip explicitly disqualified flat max ids.
             if "max" in model.id.lower():
                 continue
-        if "4.6" in model.id or "4-6" in model.id:
-            base = 20
-        elif "4.5" in model.id or "4-5" in model.id:
-            base = 15
-        else:
-            base = 10
+        base = _grok_version_rank(model.id, model.display_name or "")
         if not model.variants:
             if want_fast == _is_fast_model_id(model.id, model.display_name or ""):
                 selection = ModelSelection(id=model.id)

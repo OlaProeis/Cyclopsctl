@@ -272,13 +272,13 @@ def format_model_selection(complexity: int | None) -> str:
         )
     if complexity >= 9:
         return (
-            f"Complexity **{complexity}** → **Fable 5 high-thinking** "
+            f"Complexity **{complexity}** → **Fable 5.1 high-thinking** "
             f"(`fable-high-thinking`). Informational only; the cyclopsctl selects "
             f"the runtime model from the complexity report when using automated runs."
         )
     if complexity >= 6:
         return (
-            f"Complexity **{complexity}** → **Grok 4.6** (`grok`). "
+            f"Complexity **{complexity}** → **Grok 4.7** (`grok`). "
             f"Informational only; the cyclopsctl selects the runtime model from "
             f"the complexity report when using automated runs."
         )

@@ -686,14 +686,14 @@ def prompt_launch_action(
 
 
 LAUNCH_OPUS_PROMPT = "Use Opus on high-complexity tasks (when routing rules select Opus)?"
-LAUNCH_FABLE_PROMPT = "Use Fable on high-complexity tasks (complexity 9-10)?"
+LAUNCH_FABLE_PROMPT = "Use Fable 5.1 on high-complexity tasks (complexity 9-10)?"
 LAUNCH_COMPOSER_TIER_CHOICES = (
     "Composer standard (recommended)",
     "Composer fast",
 )
 LAUNCH_GROK_TIER_CHOICES = (
-    "Grok standard / not-fast (recommended for orchestration)",
-    "Grok fast",
+    "Grok 4.7 standard / not-fast (recommended for orchestration)",
+    "Grok 4.7 fast",
 )
 
 

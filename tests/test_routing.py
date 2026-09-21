@@ -240,8 +240,8 @@ def test_router_from_paths_integration(tmp_path: Path):
     models = [
         SDKModel(id="composer-2.5", display_name="Composer 2.5"),
         SDKModel(
-            id="grok-4.6",
-            display_name="Grok 4.6",
+            id="grok-4.7",
+            display_name="Grok 4.7",
             variants=(
                 ModelVariant(
                     display_name="High",
@@ -253,8 +253,8 @@ def test_router_from_paths_integration(tmp_path: Path):
             ),
         ),
         SDKModel(
-            id="claude-fable-5",
-            display_name="Fable 5",
+            id="claude-fable-5-1",
+            display_name="Fable 5.1",
             variants=(
                 ModelVariant(
                     display_name="High thinking",
@@ -280,9 +280,9 @@ def test_router_from_paths_integration(tmp_path: Path):
 
     assert low.model.id == COMPOSER_MODEL_ID
     assert mid.used_grok is True
-    assert mid.model.id == "grok-4.6"
+    assert mid.model.id == "grok-4.7"
     assert high.used_fable is True
-    assert high.model.id == "claude-fable-5"
+    assert high.model.id == "claude-fable-5-1"
 
 
 def test_disable_premium_runtime_falls_back_to_grok_for_high_scores():

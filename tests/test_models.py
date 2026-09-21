@@ -86,6 +86,34 @@ def test_detect_fable_high_thinking_prefers_thinking_high_non_max():
     assert ("context", "300k") in params
 
 
+def test_detect_fable_prefers_5_1_over_fable_5():
+    high_thinking = (
+        ModelVariant(
+            display_name="High thinking",
+            params=(
+                ModelParameterValue(id="thinking", value="true"),
+                ModelParameterValue(id="context", value="300k"),
+                ModelParameterValue(id="effort", value="high"),
+            ),
+        ),
+    )
+    models = [
+        SDKModel(
+            id="claude-fable-5",
+            display_name="Fable 5",
+            variants=high_thinking,
+        ),
+        SDKModel(
+            id="claude-fable-5-1",
+            display_name="Fable 5.1",
+            variants=high_thinking,
+        ),
+    ]
+    selection = detect_fable_high_thinking(models)
+    assert selection is not None
+    assert selection.id == "claude-fable-5-1"
+
+
 def test_detect_fable_excludes_max_mode():
     models = [
         SDKModel(id="claude-fable-5-max", display_name="Fable 5 Max"),
@@ -396,6 +424,26 @@ def test_detect_grok_prefers_standard_high_effort_not_fast():
     fast = detect_grok(models, grok_tier="fast")
     assert fast is not None
     assert ("fast", "true") in {(p.id, p.value) for p in fast.params}
+
+
+def test_detect_grok_prefers_4_7_over_older_versions():
+    standard_high = (
+        ModelVariant(
+            display_name="Standard high",
+            params=(
+                ModelParameterValue(id="effort", value="high"),
+                ModelParameterValue(id="fast", value="false"),
+            ),
+        ),
+    )
+    models = [
+        SDKModel(id="grok-4.5", display_name="Cursor Grok 4.5", variants=standard_high),
+        SDKModel(id="grok-4.6", display_name="Cursor Grok 4.6", variants=standard_high),
+        SDKModel(id="grok-4.7", display_name="Cursor Grok 4.7", variants=standard_high),
+    ]
+    selection = detect_grok(models, grok_tier="standard")
+    assert selection is not None
+    assert selection.id == "grok-4.7"
 
 
 def test_discover_model_capabilities_graceful_when_preset_names_differ():

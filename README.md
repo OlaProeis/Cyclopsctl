@@ -50,10 +50,10 @@ Requires **Python 3.10+** and a `CURSOR_API_KEY`.
 **From GitHub (no clone needed):**
 
 ```bash
-pip install "cyclopsctl @ git+https://github.com/OlaProeis/Cyclopsctl.git@v0.1.8"
+pip install "cyclopsctl @ git+https://github.com/OlaProeis/Cyclopsctl.git@v0.1.9"
 ```
 
-To track `master` instead of a release tag, omit `@v0.1.8`.
+To track `master` instead of a release tag, omit `@v0.1.9`.
 
 **Or use the install scripts (after cloning):**
 
@@ -240,8 +240,8 @@ Reads `.cyclopsctl/reports/complexity-report.json`:
 | Complexity score | Default model |
 |----------------|---------------|
 | 1–5 | Composer (`composer_tier`: standard or fast) |
-| 6–8 | Grok 4.6 (`grok_tier`: standard or fast; default **standard** / not-fast) |
-| 9–10 | Fable 5 high-thinking (falls back to Grok if Fable is disabled or unavailable) |
+| 6–8 | Grok 4.7 (`grok_tier`: standard or fast; default **standard** / not-fast) |
+| 9–10 | Fable 5.1 high-thinking (falls back to Grok if Fable is disabled or unavailable) |
 
 Configure via `[routing]` in `cyclopsctl.toml` (`composer_tier`, `grok_tier`, `fable_enabled`, score-band `[[routing.rules]]`), CLI flags (`--composer-tier`, `--grok-tier`, `--no-fable`), or interactive `cyclopsctl launch` prompts. Full guide: [`docs/runtime/model-routing.md`](docs/runtime/model-routing.md). Inspect presets with `cyclopsctl models`.
 
