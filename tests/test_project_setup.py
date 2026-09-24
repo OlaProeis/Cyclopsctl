@@ -161,6 +161,7 @@ def _write_healthy_project(root: Path) -> None:
         "# Update Handover Instructions\n",
         encoding="utf-8",
     )
+    (root / "prd.example.md").write_text("# Example PRD\n", encoding="utf-8")
     (root / "docs").mkdir(exist_ok=True)
     (root / "docs" / "index.md").write_text("# Docs Index\n", encoding="utf-8")
     write_last_parsed_prd(root, root / "prd.md", tag="master")
@@ -451,7 +452,7 @@ def test_attach_mode_uses_readme_context_source(
 
     ai_context = (brownfield_attach_root / "ai-context.md").read_text(encoding="utf-8")
     assert "Python API Service - AI Context" in ai_context
-    assert "Run `python -m pytest`" in ai_context
+    assert "the full `python -m pytest` **at most once**" in ai_context
     assert "See prd.md" not in ai_context.split("## Tech Stack", 1)[1].split("##", 1)[0]
 
     captured = capsys.readouterr()

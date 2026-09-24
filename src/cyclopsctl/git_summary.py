@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
@@ -67,6 +69,82 @@ def capture_git_diff_stat_since(
     if completed.returncode != 0:
         return None
     return completed.stdout.strip()
+
+
+@dataclass(frozen=True)
+class WorktreeFingerprint:
+    """``HEAD`` plus a hash of ``git status --porcelain`` (untracked included)."""
+
+    head: str | None
+    status_hash: str | None
+
+    @property
+    def available(self) -> bool:
+        return self.status_hash is not None
+
+
+def capture_worktree_fingerprint(
+    project_root: Path,
+    *,
+    run_fn: RunFn | None = None,
+    timeout: float = 15.0,
+) -> WorktreeFingerprint:
+    """Snapshot the working tree cheaply so later changes can be detected.
+
+    Uses ``git status --porcelain --untracked-files=all`` so new files count
+    as changes. Returns an unavailable fingerprint outside git repositories.
+    """
+    runner = run_fn or _default_run_fn
+    head = capture_git_head(project_root, run_fn=run_fn, timeout=timeout)
+    try:
+        completed = runner(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=project_root,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return WorktreeFingerprint(head=head, status_hash=None)
+    if completed.returncode != 0:
+        return WorktreeFingerprint(head=head, status_hash=None)
+    relevant = "\n".join(
+        line for line in completed.stdout.splitlines() if not _is_orchestrator_state_line(line)
+    )
+    digest = hashlib.sha256(relevant.encode("utf-8", errors="replace")).hexdigest()
+    return WorktreeFingerprint(head=head, status_hash=digest)
+
+
+_ORCHESTRATOR_STATE_PREFIXES: tuple[str, ...] = (".cyclopsctl/",)
+
+
+def _is_orchestrator_state_line(porcelain_line: str) -> bool:
+    """Ignore cyclopsctl's own state/history/memory writes under ``.cyclopsctl/``.
+
+    Porcelain v1 lines are ``XY <path>`` (renames: ``XY old -> new``); paths
+    with special characters are quoted.
+    """
+    path = porcelain_line[3:].strip().strip('"')
+    if " -> " in path:
+        path = path.split(" -> ", 1)[1].strip().strip('"')
+    return path.startswith(_ORCHESTRATOR_STATE_PREFIXES)
+
+
+def worktree_changed_since(
+    project_root: Path,
+    start: WorktreeFingerprint,
+    *,
+    run_fn: RunFn | None = None,
+) -> bool | None:
+    """Return whether the working tree differs from ``start``.
+
+    ``None`` means "unknown" (not a git repo or git unavailable); callers
+    should treat that conservatively.
+    """
+    if not start.available:
+        return None
+    now = capture_worktree_fingerprint(project_root, run_fn=run_fn)
+    if not now.available:
+        return None
+    return now.head != start.head or now.status_hash != start.status_hash
 
 
 def capture_cycle_git_diff_summary(

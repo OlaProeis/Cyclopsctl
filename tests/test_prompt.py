@@ -148,6 +148,23 @@ def test_compose_agent_prompt_prepends_ai_context(tmp_path: Path):
     )
 
 
+def test_compose_agent_prompt_omits_project_memory_and_adds_facts(tmp_path: Path):
+    ai_path = tmp_path / "ai-context.md"
+    ai_path.write_text(
+        "# Rules\n\nFollow conventions.\n\n## Project Memory\n\n- Old bullet.\n",
+        encoding="utf-8",
+    )
+    body = "# Task ID: 15\n\nImplement task.\n"
+    facts = "# Project Facts\n\n- (always) Keep writes atomic.\n"
+
+    composed, _attachment = compose_agent_prompt(body, ai_path, facts_section=facts)
+
+    assert "Follow conventions." in composed
+    assert "Old bullet." not in composed
+    assert "Keep writes atomic." in composed
+    assert composed.index("Project Facts") < composed.index(PROMPT_SECTION_SEPARATOR)
+
+
 def test_compose_agent_prompt_missing_file_returns_body_unchanged(tmp_path: Path, caplog):
     import logging
 

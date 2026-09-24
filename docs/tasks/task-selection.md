@@ -6,10 +6,14 @@ Each cyclopsctl cycle needs a **parent task** for model routing, logging, and cy
 
 | Mode | CLI / TOML | Behavior |
 |------|------------|----------|
-| `handover` | `--task-source handover` (default) | Read `# Task ID:` from `current-handover-prompt.md` and load that task via `cyclopsctl tasks show`. Falls back to `cyclopsctl tasks next` when the handover file is missing, uses queue-complete **Task ID 0**, points at an unknown id, or points at a non-pending task. |
-| `sequential` | `--task-source sequential` | `cyclopsctl tasks list pending`; pick the lowest numeric pending parent id. |
+| `handover` | `--task-source handover` (default) | Read `# Task ID:` from `current-handover-prompt.md` and load that task via `cyclopsctl tasks show`. Falls back to `cyclopsctl tasks next` when the handover file is missing, uses queue-complete **Task ID 0**, points at an unknown id, points at a task that is neither `pending` nor `in-progress`, or points at a runnable task whose dependencies are not done. |
+| `sequential` | `--task-source sequential` | `cyclopsctl tasks next`: lowest `in-progress`, then lowest `pending` parent id whose dependencies are done. Resume excludes are forwarded. |
 
-**Pin one cycle:** `--task-id N` (TOML: `task_id = N`) validates the task exists and is `pending` via `cyclopsctl tasks show`, applies only to the **next** cycle, then normal `task_source` resumes.
+**Pin one cycle:** `--task-id N` (TOML: `task_id = N`) validates the task exists and is runnable (`pending` or `in-progress`, `task_status_is_runnable`) via `cyclopsctl tasks show`, applies only to the **next** cycle, then normal `task_source` resumes.
+
+**`in-progress` is a continuation signal.** At cycle start the loop sets the selected task to `in-progress` (`loop._mark_task_in_progress`); the update phase (or cyclopsctl's reconcile step) sets it to `done`. A task still `in-progress` on the next launch means the previous cycle never finished (crash, reboot, budget breach). Both selection modes treat it as runnable so the same handover drives the retry, and `tasks next` prefers it over new pending work.
+
+**Nothing runnable ≠ phase complete.** When `next` finds nothing but runnable tasks remain on the tag (excluded by `--resume` or blocked on unfinished dependencies), the loop raises `TaskQueueBlockedError` naming the pending, excluded, and blocked ids instead of reporting an empty queue — see `docs/tasks/empty-queue-completion.md`.
 
 ## Loop integration
 
@@ -18,9 +22,9 @@ Each cyclopsctl cycle needs a **parent task** for model routing, logging, and cy
 - `ModelRouter.route(task_id)`
 - Cycle log fields (`next_task_id`, title, outcomes)
 
-Handover alignment compares the handover `# Task ID:` to the **expected task for this cycle** (selected handover task in default mode, lowest pending in `sequential`). When the selected id differs from `cyclopsctl tasks next`, the loop logs an **informational** warning — that does not fail the run.
+Handover alignment compares the handover `# Task ID:` to the **expected task for this cycle** (selected handover task in default mode, `tasks next` in `sequential`). When the selected id differs from `cyclopsctl tasks next`, the loop logs an **informational** warning — that does not fail the run.
 
-The update phase should pick the next handover task via **`cyclopsctl tasks list pending`** (lowest numeric id), so handovers stay in sequential order when multiple tasks are open. See `update-handover-prompt.md` step 3.
+After the update phase, cyclopsctl writes the next `current-handover-prompt.md` from `cyclopsctl tasks next`. The update agent does not pick an id.
 
 Verification’s secondary `cyclopsctl tasks next` check still uses `get_next_task` from `TaskBackend`.
 

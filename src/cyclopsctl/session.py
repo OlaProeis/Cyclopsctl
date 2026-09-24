@@ -5,9 +5,11 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from cursor_sdk import Agent, CursorAgentError, ModelSelection
 
+from cyclopsctl.budget import BudgetConfig
 from cyclopsctl.runner import (
     ActivityCallback,
     AgentRunError,
@@ -15,7 +17,9 @@ from cyclopsctl.runner import (
     PlanUpdateCallback,
     SendFn,
     SendRunResult,
+    StopRequestedFn,
     WaitFn,
+    cancel_run,
     create_local_agent,
     send_and_wait,
     should_continue_same_agent,
@@ -29,13 +33,35 @@ The previous agent run ended with status=error and no SDK result detail \
 (an infrastructure drop, not a reported task failure). The workspace and \
 any in-progress edits are still on disk.
 
-Continue the current phase from where you left off:
+Continue the implementation phase from where you left off:
 - Inspect the workspace, terminals, and last commands before doing more work.
 - Do not redo completed edits.
 - Do not re-run a full project test suite unless a targeted test shows a \
 real failure or the previous suite never finished.
 - Finish the current task only; do not start the next task or edit handover files.
 """
+
+UPDATE_RUN_ERROR_CONTINUE_PROMPT = """\
+The previous update-phase run ended with status=error and no SDK result detail \
+(an infrastructure drop, not a reported task failure). The workspace and \
+any in-progress edits are still on disk.
+
+Continue the update phase from where you left off:
+- Inspect the workspace, terminals, and last commands before doing more work.
+- Do not redo completed edits.
+- Finish marking the current task done with `cyclopsctl tasks set-status`.
+- Finish documentation updates.
+- Append durable facts with `cyclopsctl memory add` when this task taught something worth keeping.
+- Do not rewrite `current-handover-prompt.md`. Cyclopsctl writes the next handover after this phase.
+- Do not start the next task.
+"""
+
+
+def continue_prompt_for_phase(phase: str) -> str:
+    """Return the same-agent continue prompt for an implementation or update drop."""
+    if phase == "update":
+        return UPDATE_RUN_ERROR_CONTINUE_PROMPT
+    return EMPTY_RUN_ERROR_CONTINUE_PROMPT
 
 logger = logging.getLogger(__name__)
 
@@ -61,13 +87,23 @@ class CycleSession:
     wait_fn: WaitFn | None = None
     on_activity: ActivityCallback | None = None
     on_plan_update: PlanUpdateCallback | None = None
+    budget: BudgetConfig | None = None
+    stop_requested: StopRequestedFn | None = None
     _agent: Agent | None = field(default=None, init=False, repr=False)
+    _active_run: Any = field(default=None, init=False, repr=False)
     implementation: SendRunResult | None = field(default=None, init=False, repr=False)
     update: SendRunResult | None = field(default=None, init=False, repr=False)
 
     @property
     def agent_id(self) -> str | None:
         return self._agent.agent_id if self._agent is not None else None
+
+    def cancel_active_run(self) -> bool:
+        """Best-effort cancel of the in-flight run (used by the interrupt path)."""
+        run = self._active_run
+        if run is None:
+            return False
+        return cancel_run(run)
 
     def start_implementation(self, prompt: str) -> SendRunResult:
         """Create a new agent and run the implementation prompt."""
@@ -95,6 +131,17 @@ class CycleSession:
         self.update = self._send_and_wait_phase(prompt, phase="update")
         return self.update
 
+    def run_followup(self, prompt: str, *, phase: str = "followup") -> SendRunResult:
+        """Send a short follow-up on the same agent after the update phase.
+
+        Used for the post-update fact nudge. Uses the update-phase budget and
+        does not retry on empty-detail drops: a lost follow-up is not worth a
+        second attempt.
+        """
+        if self._agent is None:
+            raise SessionError("Cannot send a follow-up before implementation has started")
+        return self._send_and_wait(prompt, phase=phase)
+
     def _send_and_wait_phase(self, prompt: str, *, phase: str) -> SendRunResult:
         """Send ``prompt``; on empty-detail run error, nudge the same agent once."""
         if self._agent is None:
@@ -114,7 +161,7 @@ class CycleSession:
             )
             try:
                 return self._send_and_wait(
-                    EMPTY_RUN_ERROR_CONTINUE_PROMPT, phase=phase
+                    continue_prompt_for_phase(phase), phase=phase
                 )
             except AgentRunError as continue_exc:
                 _annotate_continue_failure(continue_exc, original=exc)
@@ -123,15 +170,25 @@ class CycleSession:
     def _send_and_wait(self, prompt: str, *, phase: str) -> SendRunResult:
         if self._agent is None:
             raise SessionError(f"Cannot send {phase} prompt without an agent")
-        return send_and_wait(
-            self._agent,
-            prompt,
-            phase=phase,
-            send_fn=self.send_fn,
-            wait_fn=self.wait_fn,
-            on_activity=self.on_activity,
-            on_plan_update=self.on_plan_update,
-        )
+
+        def _remember_run(run: Any) -> None:
+            self._active_run = run
+
+        try:
+            return send_and_wait(
+                self._agent,
+                prompt,
+                phase=phase,
+                send_fn=self.send_fn,
+                wait_fn=self.wait_fn,
+                on_activity=self.on_activity,
+                on_plan_update=self.on_plan_update,
+                budget=self.budget.for_phase(phase) if self.budget is not None else None,
+                stop_requested=self.stop_requested,
+                on_run_started=_remember_run,
+            )
+        finally:
+            self._active_run = None
 
     def close(self) -> None:
         """Dispose the agent handle (best-effort).
@@ -143,6 +200,7 @@ class CycleSession:
         """
         if self._agent is None:
             return
+        self.cancel_active_run()
         agent = self._agent
         self._agent = None
         try:

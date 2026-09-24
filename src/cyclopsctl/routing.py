@@ -185,27 +185,58 @@ def parse_complexity_payload(data: Mapping[str, Any]) -> dict[int, int]:
     return scores
 
 
+@dataclass(frozen=True)
+class ComplexityReportLoad:
+    """Complexity scores plus why the report could not be used."""
+
+    report: ComplexityReport
+    problem: Literal["missing", "invalid"] | None = None
+
+
+def inspect_complexity_report(path: Path | None) -> ComplexityReportLoad:
+    """Load a complexity report and record a missing or invalid file."""
+    if path is None:
+        return ComplexityReportLoad(report=ComplexityReport(scores={}))
+    if not path.is_file():
+        return ComplexityReportLoad(
+            report=ComplexityReport(scores={}),
+            problem="missing",
+        )
+
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        logger.warning("Unreadable complexity report at %s; treating as empty", path)
+        return ComplexityReportLoad(
+            report=ComplexityReport(scores={}),
+            problem="invalid",
+        )
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("Invalid complexity report JSON at %s; treating as empty", path)
+        return ComplexityReportLoad(
+            report=ComplexityReport(scores={}),
+            problem="invalid",
+        )
+
+    if not isinstance(data, dict):
+        logger.warning("Complexity report root must be an object: %s", path)
+        return ComplexityReportLoad(
+            report=ComplexityReport(scores={}),
+            problem="invalid",
+        )
+
+    return ComplexityReportLoad(report=ComplexityReport(scores=parse_complexity_payload(data)))
+
+
 def load_complexity_report(path: Path | None) -> ComplexityReport:
     """
     Load complexity scores read-only from the native complexity report file.
 
     Returns an empty report when the path is missing or unreadable.
     """
-    if path is None or not path.is_file():
-        return ComplexityReport(scores={})
-
-    raw = path.read_text(encoding="utf-8")
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.warning("Invalid complexity report JSON at %s; treating as empty", path)
-        return ComplexityReport(scores={})
-
-    if not isinstance(data, dict):
-        logger.warning("Complexity report root must be an object: %s", path)
-        return ComplexityReport(scores={})
-
-    return ComplexityReport(scores=parse_complexity_payload(data))
+    return inspect_complexity_report(path).report
 
 
 def _normalize_model_reference(value: object, *, label: str) -> str:
@@ -636,6 +667,7 @@ class ModelRouter:
         routing_config: RoutingConfig | None = None,
         list_models: Callable[..., list[SDKModel]] | None = None,
         api_key: str | None = None,
+        report_problem: Literal["missing", "invalid"] | None = None,
     ) -> None:
         self._default_model = (
             default_model.strip() if default_model.strip() else DEFAULT_MODEL
@@ -661,6 +693,7 @@ class ModelRouter:
         self._grok_warned = False
         self._opus_runtime_enabled = True
         self._fable_runtime_enabled = True
+        self.report_problem = report_problem
 
     @classmethod
     def from_paths(
@@ -672,13 +705,14 @@ class ModelRouter:
         list_models: Callable[..., list[SDKModel]] | None = None,
         api_key: str | None = None,
     ) -> ModelRouter:
-        report = load_complexity_report(complexity_report_path)
+        loaded = inspect_complexity_report(complexity_report_path)
         return cls(
             default_model=default_model,
-            complexity_report=report,
+            complexity_report=loaded.report,
             routing_config=routing_config,
             list_models=list_models,
             api_key=api_key,
+            report_problem=loaded.problem,
         )
 
     @property

@@ -6,7 +6,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - **Implementation sessions:** follow **Implementation Phase Rules** below only.
 - **Update sessions:** follow **Update Phase Rules** below only when you receive the update handover prompt.
 - Only do the task specified; do not start the next task or go over scope.
-- Run `python -m pytest` after code changes to verify tests pass.
+- **Test policy:** targeted tests for what you changed first; the full `python -m pytest` **at most once** per cycle, at the end of implementation, within the handover's **Test & Resource Budget**. Never in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
 - Follow existing code patterns and conventions.
 - Use Context7 MCP to fetch library documentation when needed (resolve library ID first, then fetch docs). Task operations use **`cyclopsctl tasks` CLI only**.
 
@@ -14,7 +14,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 When working from **`current-handover-prompt.md`** (the normal case for every cyclopsctl task cycle):
 
 - **DO:** Implement and test only the current parent task described in the handover.
-- **DO:** Run `python -m pytest` before finishing; meet the task test strategy.
+- **DO:** Meet the task Test Strategy within the handover's **Test & Resource Budget**; run `python -m pytest` once before finishing. Anything under "Manual Verification" is for a human — skip it.
 - **DO:** Use Context7 MCP for up-to-date library documentation when implementing unfamiliar APIs or frameworks.
 - **DO NOT:** Read `prd.md` during cyclopsctl cycles — task scope, details, and test strategy are already in this handover.
 - **DO NOT:** Mark tasks done or change task status.
@@ -28,12 +28,13 @@ Task completion and all documentation updates happen only in the **update phase*
 When `update-handover-prompt.md` is provided (after implementation in the same agent session):
 
 - **DO:** Follow every step in `update-handover-prompt.md`.
-- **DO:** Use `cyclopsctl tasks list pending --project-root {ROOT}` and pick the **lowest numeric parent id** for the next handover — not `cyclopsctl tasks next` (priority can skip ahead).
-- **DO:** Rewrite `current-handover-prompt.md` for the **next** task (this is the only time that file may change).
-- **DO:** Update `ai-context.md` as **additive whole-project memory** per update handover step 2 (key facts only, not a changelog; never clear prior-phase facts unless obsolete/wrong).
+- **DO:** Mark the current task done, update docs, and append durable facts with `cyclopsctl memory add --project-root {ROOT}`.
+- **DO NOT:** Rewrite `current-handover-prompt.md`. Cyclopsctl writes the next handover from `cyclopsctl tasks next` after the update phase.
+- **DO NOT:** Store facts in `ai-context.md`. Facts live in `.cyclopsctl/memory/facts.jsonl` via `cyclopsctl memory add`.
+- **DO NOT:** Re-run `python -m pytest` or any test suite in the update phase.
 - **DO:** Use `cyclopsctl tasks` with `--project-root {ROOT}` for all task commands (see Environment in the handover).
 - **DO:** Document by feature (e.g., `auth-layer.md`), not by task number; update `docs/index.md` when adding documentation.
-- **DO NOT:** Re-implement or extend the task you just finished unless tests are broken.
+- **DO NOT:** Re-implement or extend the task you just finished.
 - **DO NOT:** Rewrite `ai-context.md` from scratch or treat it as phase-only context.
 
 ## Conventions
@@ -43,9 +44,9 @@ When `update-handover-prompt.md` is provided (after implementation in the same a
 ## Handover Files
 | File | Who may edit | When |
 |------|----------------|------|
-| `current-handover-prompt.md` | Update-phase agent only | After implementation |
+| `current-handover-prompt.md` | Cyclopsctl | After the update phase, from `tasks next` |
 | `update-handover-prompt.md` | Human / template only | Never edited by agents |
-| `ai-context.md` | Update-phase agent only | Every update phase — additive whole-project memory (see update handover step 2) |
+| `ai-context.md` | Update-phase agent only | Only when architecture/conventions change (additive); durable facts go to `cyclopsctl memory add`, not here |
 
 ## Tech Stack
 Python 3.11+, FastAPI, PostgreSQL, pytest for testing

@@ -101,21 +101,24 @@ def test_build_run_config_invalid_task_id_raises(project_tree: Path):
         build_run_config({**_base_cli(project_tree), "pinned_task_id": "nope"})
 
 
-def test_sequential_picks_lowest_pending_id(project_tree: Path):
+def test_sequential_uses_dependency_aware_next(project_tree: Path):
     cfg = build_run_config({**_base_cli(project_tree), "task_source": "sequential"})
+    seen: dict[str, object] = {}
 
-    def fake_list(_root: Path, *, tag: str | None = None) -> list[NextTaskResult]:
-        return [_task(7), _task(2), _task(10)]
+    def fake_next(_root: Path, *, tag: str | None = None, exclude_task_ids=None):
+        seen["exclude"] = exclude_task_ids
+        return _lookup(7)
 
     lookup = resolve_cycle_task(
         cfg,
-        list_pending_tasks_fn=fake_list,
-        get_next_task_fn=lambda *_a, **_k: _lookup(99),
+        get_next_task_fn=fake_next,
+        exclude_task_ids={2},
     )
 
     assert lookup.found is True
     assert lookup.task is not None
-    assert lookup.task.numeric_id == 2
+    assert lookup.task.numeric_id == 7
+    assert seen["exclude"] == {2}
 
 
 def test_handover_mode_routes_by_handover_id(project_tree: Path):
@@ -185,6 +188,33 @@ def test_handover_mode_falls_back_when_task_not_in_queue(project_tree: Path):
 
     assert lookup.task is not None
     assert lookup.task.numeric_id == 17
+
+
+def test_handover_mode_falls_back_when_dependencies_are_open(project_tree: Path):
+    save_tag_tasks(
+        project_tree / ".cyclopsctl/tasks/tasks.json",
+        [
+            {"id": 1, "title": "Dep", "status": "pending", "dependencies": []},
+            {
+                "id": 16,
+                "title": "Blocked",
+                "status": "pending",
+                "dependencies": ["1"],
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    cfg = build_run_config({**_base_cli(project_tree), "task_source": "handover"})
+
+    lookup = resolve_cycle_task(
+        cfg,
+        get_task_by_id_fn=lambda *_a, **_k: _lookup(16),
+        get_next_task_fn=lambda *_a, **_k: _lookup(1),
+    )
+
+    assert lookup.task is not None
+    assert lookup.task.numeric_id == 1
 
 
 def test_handover_mode_falls_back_when_task_not_pending(project_tree: Path):

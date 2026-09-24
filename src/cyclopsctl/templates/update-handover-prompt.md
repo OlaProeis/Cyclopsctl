@@ -1,6 +1,6 @@
 # Update Handover Instructions
 
-The **implementation work for this cycle is finished**. Do not write more feature code unless fixing a failing test you just ran.
+The **implementation work for this cycle is finished**. Do not write more feature code. **Do not re-run the test suite in this phase** — it already ran once at the end of implementation; the update phase is bookkeeping only.
 
 This prompt runs only in the **update phase** (same agent session after implementation).
 
@@ -14,31 +14,26 @@ cyclopsctl tasks set-status --id=<current-task-id> --status=done --project-root 
 
 ## 2. Documentation and project memory
 
-Create feature-based documentation for what was implemented, update `docs/index.md`, then update `ai-context.md` as **whole-project** memory (all phases/tags):
+Create feature-based documentation for what was implemented and update `docs/index.md`.
 
-- Never rewrite `ai-context.md` from scratch or clear prior-phase facts unless obsolete/wrong.
-- Add 1–3 durable bullets; prune duplicates only; soft target ≤ ~1000 lines.
-- Never edit Rules (DO NOT UPDATE), Implementation Phase Rules, Update Phase Rules, or Handover Files rules.
-
-## 3. Get next task
-
-Use the **lowest numeric pending parent task id** — not `cyclopsctl tasks next` priority ordering.
+Append durable facts with `cyclopsctl memory add`. Facts live in `.cyclopsctl/memory/facts.jsonl`, not in `ai-context.md`; do not add filler facts when nothing new was learned.
 
 ```bash
-cyclopsctl tasks list pending --format json --project-root <project-root>
-cyclopsctl tasks show <next-task-id> --format json --project-root <project-root>
+cyclopsctl memory add --text "<durable fact>" --tag <area> --task-id <current-task-id> --project-root <project-root>
 ```
 
-If there is no next task, set `# Task ID: 0` in `current-handover-prompt.md` and stop.
+- Add at most a few facts (new modules, patterns, gotchas).
+- Use tag `always` only for facts every task needs.
+- Never edit Rules (DO NOT UPDATE), Implementation Phase Rules, or Update Phase Rules.
 
-## 4. Rewrite `current-handover-prompt.md`
+## 3. Leave the handover to cyclopsctl
 
-This is the **only** step that may edit `current-handover-prompt.md`. Preserve the standard section order from `prompts/sync-current-handover.md`.
+Do not rewrite `current-handover-prompt.md`. After this phase, cyclopsctl writes the next handover from `cyclopsctl tasks next` (lowest pending task whose dependencies are done, or `# Task ID: 0` when the queue is empty).
 
-## 5. Final checks
+## 4. Final checks
 
 - [ ] `cyclopsctl tasks set-status` succeeded
 - [ ] `docs/index.md` updated
-- [ ] `ai-context.md` updated with project memory (or explicit “no new memory” line with reason)
-- [ ] `current-handover-prompt.md` rewritten with a new `# Task ID:`
-- [ ] Project tests pass
+- [ ] New facts, if any, were appended with `cyclopsctl memory add`
+- [ ] `current-handover-prompt.md` was not rewritten
+- [ ] The test suite was **not** re-run in this phase (it ran once during implementation)

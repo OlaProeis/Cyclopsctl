@@ -13,6 +13,7 @@ from cyclopsctl.models import COMPOSER_MODEL_ID, ModelCapabilities
 from cyclopsctl.routing import ComplexityReport, ModelRouter
 from cyclopsctl.session import CycleSession
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
+from tests.conftest import scripted_next_task
 
 
 class _FakeRun:
@@ -161,7 +162,7 @@ def test_fresh_run_uses_handover_when_present_and_writes_history(project_tree: P
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_task(8),
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=_make_session_factory(project_tree, impl_prompts=impl_prompts, on_update=on_update),
     )
@@ -208,7 +209,7 @@ def test_resumed_run_uses_handover_for_cycle_one(project_tree: Path):
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_task(9),
+        get_next_task_fn=scripted_next_task(9, 10),
         router=_router(),
         session_factory=_make_session_factory(project_tree, impl_prompts=impl_prompts, on_update=on_update),
     )
@@ -249,7 +250,7 @@ def test_fresh_flag_forces_first_prompt_despite_history(project_tree: Path, capl
     with caplog.at_level("WARNING"):
         run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_task(9),
+            get_next_task_fn=scripted_next_task(9, 10),
             router=_router(),
             session_factory=_make_session_factory(
                 project_tree, impl_prompts=impl_prompts, on_update=on_update
@@ -336,15 +337,19 @@ def test_history_handover_updated_from_queue_complete_proceeds(
     impl_prompts: list[str] = []
 
     def on_update(_prompt: str) -> None:
+        from cyclopsctl.tasks.cli import set_task_status
+
         (project_tree / "current-handover-prompt.md").write_text(
             "# Task ID: 2\n\nAdvanced.\n",
             encoding="utf-8",
         )
+        # strict mode requires the update agent to mark the task done
+        set_task_status(project_tree, "1", "done")
 
     with caplog.at_level("WARNING"):
         run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_task(1),
+            get_next_task_fn=scripted_next_task(1, 2),
             router=_router(),
             session_factory=_make_session_factory(
                 project_tree, impl_prompts=impl_prompts, on_update=on_update
@@ -401,7 +406,7 @@ def test_history_persisted_when_later_cycle_fails(project_tree: Path):
     with pytest.raises(AgentRunError):
         run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_task(8),
+            get_next_task_fn=scripted_next_task(8, 9),
             router=_router(),
             session_factory=lambda **kwargs: _FailSecondCycleSession(
                 project_root=project_tree,
@@ -427,7 +432,7 @@ def test_multi_invocation_resume_after_successful_run(project_tree: Path):
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_task(8),
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=_make_session_factory(project_tree, on_update=on_update_first),
     )
@@ -442,7 +447,7 @@ def test_multi_invocation_resume_after_successful_run(project_tree: Path):
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_task(9),
+        get_next_task_fn=scripted_next_task(9, 10),
         router=_router(),
         session_factory=_make_session_factory(
             project_tree, impl_prompts=impl_prompts, on_update=on_update_second
@@ -450,7 +455,7 @@ def test_multi_invocation_resume_after_successful_run(project_tree: Path):
     )
 
     assert len(impl_prompts) == 1
-    assert "# Task ID: 9\n\nAdvanced.\n" in impl_prompts[0]
+    assert "# Task ID: 9" in impl_prompts[0]
     result = read_history(project_tree / ".cyclopsctl" / "run-history.json")
     assert result.history is not None
     assert result.history.last_handover_task_id == 10

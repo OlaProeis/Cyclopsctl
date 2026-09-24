@@ -10,6 +10,7 @@ from cursor_sdk import ModelSelection
 from cyclopsctl.runner import AgentRunError, RunFailureKind, SendRunResult
 from cyclopsctl.session import (
     EMPTY_RUN_ERROR_CONTINUE_PROMPT,
+    UPDATE_RUN_ERROR_CONTINUE_PROMPT,
     CycleSession,
     SessionError,
 )
@@ -233,6 +234,33 @@ def test_cycle_session_continues_same_agent_after_empty_run_error(tmp_path: Path
     agent = session._agent
     assert agent is not None
     assert agent.sent == ["implement task", EMPTY_RUN_ERROR_CONTINUE_PROMPT]
+
+
+def test_cycle_session_update_continue_keeps_handover_with_cyclopsctl(tmp_path: Path):
+    class _UpdateErrorThenOkAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            if prompt == "update task":
+                run.wait = lambda: __import__("cursor_sdk").RunResult(
+                    id=run.id,
+                    agent_id=run.agent_id,
+                    status="error",
+                )
+            return run
+
+    session = CycleSession(
+        project_root=tmp_path,
+        model=ModelSelection(id="composer-2.5"),
+        create_agent=lambda **_kwargs: _UpdateErrorThenOkAgent(),
+    )
+    session.start_implementation("implement task")
+    session.run_update("update task")
+
+    agent = session._agent
+    assert agent is not None
+    assert agent.sent[-1] == UPDATE_RUN_ERROR_CONTINUE_PROMPT
+    assert "cyclopsctl memory add" in agent.sent[-1]
+    assert "Do not rewrite `current-handover-prompt.md`" in agent.sent[-1]
 
 
 def test_cycle_session_does_not_continue_when_run_has_detail(tmp_path: Path):

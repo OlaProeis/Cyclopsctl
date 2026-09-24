@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from cyclopsctl.budget import BudgetConfig
+from cyclopsctl.resources import ResourcesConfig, render_resource_lines
 from cyclopsctl.tasks.types import TaskShowDetail
 
 logger = logging.getLogger(__name__)
@@ -163,6 +165,7 @@ def compose_agent_prompt(
     require_ai_context: bool = False,
     max_chars: int | None = None,
     attach_ai_context: bool = True,
+    facts_section: str = "",
 ) -> tuple[str, AiContextAttachment]:
     """
     Build the final agent prompt: optional AI Context section, separator, body.
@@ -189,12 +192,20 @@ def compose_agent_prompt(
     if attachment.missing:
         return body, attachment
 
-    composed = (
-        f"{AI_CONTEXT_SECTION_HEADER}\n\n"
-        f"{attachment.content.rstrip()}\n\n"
-        f"{PROMPT_SECTION_SEPARATOR}\n\n"
-        f"{body.lstrip()}"
-    )
+    from cyclopsctl.memory import strip_project_memory_section
+
+    context_body = strip_project_memory_section(attachment.content).rstrip()
+    facts = facts_section.strip()
+    sections = [
+        AI_CONTEXT_SECTION_HEADER,
+        "",
+        context_body,
+        "",
+    ]
+    if facts:
+        sections.extend([facts, ""])
+    sections.extend([PROMPT_SECTION_SEPARATOR, "", body.lstrip()])
+    composed = "\n".join(sections)
     logger.info(
         "Attached ai-context path=%s hash=%s truncated=%s",
         attachment.path,
@@ -289,6 +300,81 @@ def format_model_selection(complexity: int | None) -> str:
     )
 
 
+TEST_BUDGET_HEADING = "## Test & Resource Budget"
+MANUAL_VERIFICATION_HEADING = "### Manual Verification (not run by the agent)"
+
+
+@dataclass(frozen=True)
+class HandoverTestBudget:
+    """Values rendered into the handover's test/resource budget block."""
+
+    test_timeout_minutes: int | None = 15
+    implementation_timeout_minutes: int | None = 120
+    idle_timeout_minutes: int | None = 30
+    resource_lines: tuple[str, ...] = ()
+
+    @classmethod
+    def from_configs(
+        cls,
+        budget: BudgetConfig | None = None,
+        resources: ResourcesConfig | None = None,
+    ) -> HandoverTestBudget:
+        budget = budget or BudgetConfig()
+        resources = resources or ResourcesConfig()
+        return cls(
+            test_timeout_minutes=budget.test_timeout_minutes,
+            implementation_timeout_minutes=budget.implementation_timeout_minutes,
+            idle_timeout_minutes=budget.idle_timeout_minutes,
+            resource_lines=tuple(render_resource_lines(resources)),
+        )
+
+
+def render_test_budget_block(
+    verification_command: str,
+    budget: HandoverTestBudget | None = None,
+) -> list[str]:
+    """Markdown lines telling the agent how much testing it may do.
+
+    This is the single test policy for a cycle: targeted tests first, the full
+    command at most once, hard time limits, and no heavy infrastructure.
+    """
+    budget = budget or HandoverTestBudget()
+    lines = [
+        TEST_BUDGET_HEADING,
+        "",
+        "- Run **targeted tests first** (only the modules/files you changed). Run the full "
+        f"`{verification_command}` **at most once**, right before you finish implementation.",
+    ]
+    if budget.test_timeout_minutes is not None:
+        lines.append(
+            f"- Every test command must finish within **{budget.test_timeout_minutes} minutes**. "
+            "If it runs longer, stop it, note what ran long in your final message, and do "
+            "**not** re-run the same suite."
+        )
+    lines.extend(
+        [
+            "- **Never** build VMs, containers, or fixtures that need network/external services, "
+            "and never run e2e, soak, or benchmark suites unless the Test Strategy above names "
+            "it as this task's deliverable. Heavier checks belong under Manual Verification and "
+            "are run by a human, not by you.",
+            "- Do not leave background servers, watchers, or long-running processes behind.",
+        ]
+    )
+    lines.extend(budget.resource_lines)
+    limits: list[str] = []
+    if budget.implementation_timeout_minutes is not None:
+        limits.append(f"{budget.implementation_timeout_minutes} minutes total")
+    if budget.idle_timeout_minutes is not None:
+        limits.append(f"{budget.idle_timeout_minutes} minutes without activity")
+    if limits:
+        lines.append(
+            "- Cyclopsctl cancels this run after " + " or ".join(limits)
+            + "; the task then stays pending and this attempt is not retried."
+        )
+    lines.append("")
+    return lines
+
+
 def render_synced_handover(
     *,
     task: TaskShowDetail | None,
@@ -297,6 +383,7 @@ def render_synced_handover(
     tech_stack: str,
     branch: str,
     verification_command: str = "python -m pytest",
+    test_budget: HandoverTestBudget | None = None,
 ) -> str:
     """
     Build ``current-handover-prompt.md`` from task show output.
@@ -328,7 +415,7 @@ def render_synced_handover(
         [
             "## Implementation Phase — Do Only This",
             "- Implement and test only the current parent task below.",
-            f"- Run `{verification_command}` before finishing; meet the task test strategy.",
+            f"- Meet the task Test Strategy within the **Test & Resource Budget** below; run `{verification_command}` once before finishing.",
             "- Use Context7 MCP for library docs per `ai-context.md` (resolve library ID first; not for task queue ops).",
             "- **Do not** mark tasks done, run `cyclopsctl tasks next`, rewrite this file, or edit `update-handover-prompt.md`.",
             "- **Do not** create or update docs in `docs/` or edit `docs/index.md`.",
@@ -354,7 +441,7 @@ def render_synced_handover(
                 "",
                 "## Verification",
                 "",
-                f"```bash",
+                "```bash",
                 verification_command,
                 "```",
                 "",
@@ -400,6 +487,19 @@ def render_synced_handover(
     if task.test_strategy:
         lines.extend(["### Test Strategy", "", task.test_strategy.strip(), ""])
 
+    if task.manual_verification:
+        lines.extend(
+            [
+                MANUAL_VERIFICATION_HEADING,
+                "",
+                "The following checks are for a human after the cycle. **Do not run them.**",
+                "",
+                task.manual_verification.strip(),
+                "",
+            ]
+        )
+
+    lines.extend(render_test_budget_block(verification_command, test_budget))
     lines.extend(
         [
             "## Verification",

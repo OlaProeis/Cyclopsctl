@@ -29,9 +29,11 @@ When `retry_on = "transient"`, each cycle retries up to `retry_max_attempts` tim
 
 **Same-agent continue first:** `CycleSession` sends one continue nudge on the live agent before the loop considers a fresh-agent retry (see `docs/runtime/agent-session.md`). That recovers the common case where `wait()` returned `error` with no detail but the handle is still usable.
 
-**Not retried:** run errors that carry an SDK detail (e.g. billing/credits — see the Opus → Composer fallback in `loop.py`), handover verification errors, task queue errors, config errors, auth failures, other non-transient startup errors, or empty-detail run errors **after** a same-agent continue when the diagnostic shows the agent was already mid-work (`last agent output:`, `cargo test`, `full test suite`, `npm test`, Playwright/soak). Fresh-agent retry in that case re-runs the whole implementation (often another full suite) and frequently re-triggers OOM or host drops. Work is already on disk; relaunch the queue.
+**Not retried:** run errors that carry an SDK detail (e.g. billing/credits — see the Opus → Composer fallback in `loop.py`), budget breaches (`AgentRunError.budget_exceeded`, see `docs/runtime/run-budget.md`), errors raised after Ctrl+C (`AgentRunError.interrupted`), handover verification errors, task queue errors, config errors, auth failures, other non-transient startup errors, or empty-detail run errors **after** a same-agent continue when the agent was already mid-work. Fresh-agent retry in that case re-runs the whole implementation (often another full suite) and frequently re-triggers OOM or host drops. Work is already on disk; relaunch the queue.
 
-Each retry logs a warning with `attempt`, `max_attempts`, `retry_delay_seconds`, and error context.
+**Productive-drop guard (git-based):** `loop.py` captures a `WorktreeFingerprint` (HEAD + hash of `git status --porcelain`, ignoring `.cyclopsctl/`) at cycle start. When an empty-detail run error arrives and the tree changed, the error is annotated `work_in_progress=True`, which is authoritative over the older text heuristics (`looks_like_productive_run_drop`) and suppresses the fresh-agent retry. Fresh retries for empty-detail run errors are additionally capped at `MAX_EMPTY_DETAIL_RUN_ATTEMPTS` (2 attempts total, i.e. one retry) regardless of `retry_max_attempts`.
+
+Each retry logs a warning with `attempt`, `max_attempts`, `retry_delay_seconds`, and error context. `stop_requested` is checked before every retry sleep and at the start of every cycle, so Ctrl+C during backoff never spawns a new agent.
 
 ## Diagnostics for errored runs with no SDK detail
 
@@ -52,4 +54,5 @@ When a run errors with an empty SDK result, `runner.extract_run_error_detail` fe
 - `tests/test_runner.py` — classification and backoff unit tests (including productive-drop skip)
 - `tests/test_session.py` — same-agent continue after empty-detail run errors
 - `tests/test_retry.py` — loop integration (retry success, same-agent continue, mid-work drop does not fresh-retry, non-retryable paths, budget exhaustion)
+- `tests/test_retry_guard.py` — worktree fingerprint, `work_in_progress` override, empty-detail retry cap
 - `tests/test_config.py` — config defaults and validation

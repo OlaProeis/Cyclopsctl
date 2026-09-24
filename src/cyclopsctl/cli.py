@@ -259,6 +259,51 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Append durable JSONL records (cycle starts, completions, warnings, errors) to PATH",
     )
+    run_parser.add_argument(
+        "--implementation-timeout-minutes",
+        type=int,
+        metavar="MIN",
+        help="Cancel the implementation run after MIN minutes (0 disables; default: 120)",
+    )
+    run_parser.add_argument(
+        "--update-timeout-minutes",
+        type=int,
+        metavar="MIN",
+        help="Cancel the update run after MIN minutes (0 disables; default: 20)",
+    )
+    run_parser.add_argument(
+        "--idle-timeout-minutes",
+        type=int,
+        metavar="MIN",
+        help="Cancel a run with no agent activity for MIN minutes (0 disables; default: 30)",
+    )
+    run_parser.add_argument(
+        "--test-timeout-minutes",
+        type=int,
+        metavar="MIN",
+        help="Per-test-command budget told to the agent in the handover (0 disables; default: 15)",
+    )
+    run_parser.add_argument(
+        "--max-build-jobs",
+        type=int,
+        metavar="N",
+        help="Cap parallel build jobs for agent child processes (CARGO_BUILD_JOBS, MAKEFLAGS, ...; default: half the CPUs)",
+    )
+    run_parser.add_argument(
+        "--max-test-threads",
+        type=int,
+        metavar="N",
+        help="Cap test parallelism for agent child processes (RUST_TEST_THREADS, pytest-xdist; default: 2)",
+    )
+    run_parser.add_argument(
+        "--max-memory-gb",
+        type=float,
+        metavar="GB",
+        help=(
+            "Hard committed-memory ceiling for the agent process tree via a Windows "
+            "job object (0 disables; no-op on other platforms)"
+        ),
+    )
 
     path_flags = argparse.ArgumentParser(add_help=False)
     path_flags.add_argument(
@@ -491,6 +536,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Append parsed PRD tasks to the existing queue",
     )
     bootstrap_parser.add_argument(
+        "--replace",
+        action="store_true",
+        help=(
+            "Replace the existing task list in the target tag (resets task statuses). "
+            "Required to re-parse into a tag that already has tasks."
+        ),
+    )
+    bootstrap_parser.add_argument(
         "--with-workflow",
         action="store_true",
         help="Generate project-aware workflow files from PRD and repo metadata",
@@ -636,6 +689,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from cyclopsctl.tasks.cli import add_tasks_subparser
 
     add_tasks_subparser(subparsers)
+    from cyclopsctl.memory_cli import add_memory_subparser
+
+    add_memory_subparser(subparsers)
 
     return parser
 
@@ -738,6 +794,13 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             grok_tier=getattr(args, "grok_tier", None),
             opus_enabled=opus_enabled,
             fable_enabled=fable_enabled,
+            implementation_timeout_minutes=getattr(args, "implementation_timeout_minutes", None),
+            update_timeout_minutes=getattr(args, "update_timeout_minutes", None),
+            idle_timeout_minutes=getattr(args, "idle_timeout_minutes", None),
+            test_timeout_minutes=getattr(args, "test_timeout_minutes", None),
+            max_build_jobs=getattr(args, "max_build_jobs", None),
+            max_test_threads=getattr(args, "max_test_threads", None),
+            max_memory_gb=getattr(args, "max_memory_gb", None),
         )
     except ConfigError as exc:
         return _log_and_exit(exc, message="Configuration failed")
@@ -751,6 +814,30 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         api_key = run_preflight()
     except PreflightError as exc:
         return _log_and_exit(exc, message="Preflight check failed")
+
+    # Resource caps must be in os.environ before the bridge (and therefore the
+    # agent and every command it runs) is spawned.
+    from cyclopsctl.resources import apply_resource_env
+    from cyclopsctl.sdk_bridge import (
+        bridge_timeout_floor_from_budget,
+        configure_bridge_memory_cap,
+        configure_bridge_timeout_floor,
+    )
+
+    if not config.dry_run:
+        apply_resource_env(config.resources)
+        # Hard ceiling for the bridge tree (Windows job object; no-op elsewhere).
+        configure_bridge_memory_cap(config.resources.max_memory_bytes)
+        # The transport must outlive the longest phase deadline, otherwise a
+        # bridge ReadTimeout (classified transient) fires before the watchdog.
+        configure_bridge_timeout_floor(
+            bridge_timeout_floor_from_budget(
+                (
+                    config.budget.implementation_timeout_minutes,
+                    config.budget.update_timeout_minutes,
+                )
+            )
+        )
 
     interrupt = RunInterruptController()
     interrupt.register()
@@ -1108,6 +1195,7 @@ def _bootstrap_command(args: argparse.Namespace) -> int:
             skip_analyze=args.skip_analyze,
             sync_handover_only=args.sync_handover_only,
             append=args.append,
+            replace=args.replace,
             with_workflow=args.with_workflow,
             force_workflow=args.force_workflow,
             force_workflow_paths=args.force_workflow_paths,
@@ -1276,6 +1364,11 @@ def main(argv: list[str] | None = None) -> int:
         from cyclopsctl.tasks.cli import run_tasks_command
 
         return run_tasks_command(args)
+
+    if args.command == "memory":
+        from cyclopsctl.memory_cli import run_memory_command
+
+        return run_memory_command(args)
 
     return 0
 

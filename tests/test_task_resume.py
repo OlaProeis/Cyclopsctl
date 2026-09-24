@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,20 @@ def project_tree(tmp_path: Path) -> Path:
     return root.resolve()
 
 
+def _next_from_ids(task_ids: list[int]):
+    """Dependency-aware next that honors resume excludes and live id lists."""
+
+    def get_next(_root: Path, tag: str | None = None, exclude_task_ids=None):
+        _ = tag
+        excluded = set(exclude_task_ids or ())
+        for task_id in task_ids:
+            if task_id not in excluded:
+                return NextTaskLookup.from_task(_task(task_id))
+        return NextTaskLookup.empty()
+
+    return get_next
+
+
 def _task(task_id: int) -> NextTaskResult:
     return NextTaskResult(
         task_id=str(task_id),
@@ -112,7 +127,12 @@ def _router() -> ModelRouter:
     )
 
 
-def _seed_history(project_tree: Path, completed_ids: list[int]) -> None:
+def _seed_history(
+    project_tree: Path,
+    completed_ids: list[int],
+    *,
+    tag: str | None = None,
+) -> None:
     history_path = project_tree / ".cyclopsctl" / "run-history.json"
     history_path.parent.mkdir(parents=True, exist_ok=True)
     ids_json = ", ".join(str(task_id) for task_id in completed_ids)
@@ -124,10 +144,19 @@ def _seed_history(project_tree: Path, completed_ids: list[int]) -> None:
   "last_handover_task_id": 11,
   "last_run_at": "2026-06-05T12:00:00+00:00",
   "project_root": "{str(project_tree).replace(chr(92), '/')}",
+  "tag": {json.dumps(tag)},
   "version": 1
 }}""",
         encoding="utf-8",
     )
+
+
+def _mark_done(project_tree: Path, task_ids: list[int], *, tag: str = "master") -> None:
+    """The store is authoritative: resume may skip an id only when it is done there."""
+    from cyclopsctl.tasks.cli import set_task_status
+
+    for task_id in task_ids:
+        set_task_status(project_tree, str(task_id), "done", tag=tag)
 
 
 def _make_session_factory(
@@ -205,8 +234,37 @@ def test_build_run_config_resume_rejects_no_history(tmp_path: Path):
         build_run_config({**base, "resume": True, "history_file": ""})
 
 
+def test_resume_ignores_completed_ids_from_another_phase(project_tree: Path):
+    _seed_history(project_tree, [8, 9, 10], tag="prd-12-workers")
+    cfg = _config(project_tree, resume=True, cycles=1, tag="prd-15-field-work")
+    pending = [_task(8), _task(9), _task(10), _task(11)]
+
+    def on_update(_prompt: str) -> None:
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 9\n\nAdvanced.\n",
+            encoding="utf-8",
+        )
+
+    result = run_cycles(
+        cfg,
+        get_next_task_fn=_next_from_ids([8, 9, 10, 11]),
+        list_pending_tasks_fn=lambda _root, tag=None: pending,
+        router=_router(),
+        session_factory=_make_session_factory(project_tree, on_update=on_update),
+    )
+
+    assert result.skipped_tasks == []
+    assert result.completed_cycles == 1
+    assert result.outcomes[0].task_id == 8
+    history = read_history(project_tree / ".cyclopsctl" / "run-history.json")
+    assert history.history is not None
+    assert history.history.tag == "prd-15-field-work"
+    assert history.history.completed_cycle_task_ids == [8]
+
+
 def test_resume_skips_completed_tasks_and_runs_next(project_tree: Path, caplog):
     _seed_history(project_tree, [8, 9, 10])
+    _mark_done(project_tree, [8, 9, 10])
     cfg = _config(project_tree, resume=True, cycles=1)
     pending = [_task(8), _task(9), _task(10), _task(11)]
     impl_prompts: list[str] = []
@@ -221,6 +279,7 @@ def test_resume_skips_completed_tasks_and_runs_next(project_tree: Path, caplog):
     with caplog.at_level("WARNING"):
         result = run_cycles(
             cfg,
+            get_next_task_fn=_next_from_ids([8, 9, 10, 11]),
             list_pending_tasks_fn=lambda _root, tag=None: pending,
             router=_router(),
             session_factory=_make_session_factory(
@@ -241,6 +300,7 @@ def test_resume_skips_completed_tasks_and_runs_next(project_tree: Path, caplog):
 
 def test_resume_partial_cycles_exhaustion(project_tree: Path):
     _seed_history(project_tree, [8, 9])
+    _mark_done(project_tree, [8, 9])
     cfg = _config(project_tree, resume=True, cycles=3)
     pending_ids = [8, 9, 10, 11]
     history_completed = {8, 9}
@@ -262,6 +322,7 @@ def test_resume_partial_cycles_exhaustion(project_tree: Path):
 
     result = run_cycles(
         cfg,
+        get_next_task_fn=_next_from_ids(pending_ids),
         list_pending_tasks_fn=list_pending,
         router=_router(),
         session_factory=_make_session_factory(project_tree, on_update=on_update),
@@ -275,12 +336,13 @@ def test_resume_partial_cycles_exhaustion(project_tree: Path):
 
 def test_resume_empty_remainder_after_skips(project_tree: Path):
     _seed_history(project_tree, [8, 9, 10])
+    _mark_done(project_tree, [8, 9, 10])
     cfg = _config(project_tree, resume=True, cycles=2)
-    pending = [_task(8), _task(9), _task(10)]
 
     result = run_cycles(
         cfg,
-        list_pending_tasks_fn=lambda _root, tag=None: pending,
+        get_next_task_fn=_next_from_ids([8, 9, 10]),
+        list_pending_tasks_fn=lambda _root, tag=None: [],
         router=_router(),
         session_factory=_make_session_factory(project_tree),
     )
@@ -291,8 +353,116 @@ def test_resume_empty_remainder_after_skips(project_tree: Path):
     assert result.outcomes == []
 
 
+def test_resume_runs_task_when_store_says_pending_and_drops_stale_id(
+    project_tree: Path, caplog
+):
+    """The feeermsim incident: history says 12 is done, the queue says pending."""
+    _seed_history(project_tree, [8, 9, 10])
+    _mark_done(project_tree, [8, 9])  # 10 is still pending in the store
+    cfg = _config(project_tree, resume=True, cycles=1)
+    pending = [_task(10), _task(11)]
+
+    def on_update(_prompt: str) -> None:
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 11\n\nAdvanced.\n",
+            encoding="utf-8",
+        )
+
+    with caplog.at_level("WARNING"):
+        result = run_cycles(
+            cfg,
+            get_next_task_fn=_next_from_ids([8, 9, 10, 11]),
+            list_pending_tasks_fn=lambda _root, tag=None: pending,
+            router=_router(),
+            session_factory=_make_session_factory(project_tree, on_update=on_update),
+        )
+
+    assert [skipped.task_id for skipped in result.skipped_tasks] == [8, 9]
+    assert result.completed_cycles == 1
+    assert result.outcomes[0].task_id == 10
+    assert "dropped 1 stale id(s)" in caplog.text
+    history = read_history(project_tree / ".cyclopsctl" / "run-history.json")
+    assert history.history is not None
+    # 10 was dropped at startup and re-added only after it actually ran.
+    assert history.history.completed_cycle_task_ids == [8, 9, 10]
+    assert history.history.tag == "master"
+
+
+def test_resume_does_not_report_phase_complete_when_pending_remain(project_tree: Path):
+    """Excluded frontier + blocked pending tasks must not become 'all complete'."""
+    from cyclopsctl.task_selection import TaskQueueBlockedError
+
+    _seed_history(project_tree, [8, 9])
+    _mark_done(project_tree, [8, 9])
+    cfg = _config(project_tree, resume=True, cycles=1)
+    # The backend's next only knows 8 and 9; 16 waits on something and is
+    # never offered, but it is still pending on the tag.
+    blocked_pending = [_task(16)]
+
+    def get_next(_root: Path, tag: str | None = None, exclude_task_ids=None):
+        excluded = set(exclude_task_ids or ())
+        for task_id in (8, 9):
+            if task_id not in excluded:
+                return NextTaskLookup.from_task(_task(task_id))
+        return NextTaskLookup.empty(
+            tag="master",
+            reason="1 blocked by unsatisfied dependencies (task 16 waits on 12)",
+            blocked_task_ids=(16,),
+        )
+
+    state_path = project_tree / ".cyclopsctl" / "state.json"
+    with pytest.raises(TaskQueueBlockedError) as exc_info:
+        run_cycles(
+            cfg,
+            get_next_task_fn=get_next,
+            list_pending_tasks_fn=lambda _root, tag=None: blocked_pending,
+            router=_router(),
+            session_factory=_make_session_factory(project_tree),
+        )
+
+    err = exc_info.value
+    assert err.pending_ids == (16,)
+    assert err.excluded_ids == (8, 9)
+    assert err.blocked_ids == (16,)
+    assert "16" in str(err) and "8, 9" in str(err)
+    assert "not complete" in str(err)
+    # The run did not clear the crash-recovery state as if it had finished.
+    assert state_path.is_file()
+
+
+def test_untagged_legacy_history_is_intersected_and_stamped(project_tree: Path):
+    """Ids from earlier phases in an untagged file cannot skip work on this tag."""
+    _seed_history(project_tree, [1, 2, 3, 8, 9, 27], tag=None)
+    _mark_done(project_tree, [8, 9])
+    cfg = _config(project_tree, resume=True, cycles=1)
+    pending = [_task(10), _task(11)]
+
+    def on_update(_prompt: str) -> None:
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 11\n\nAdvanced.\n",
+            encoding="utf-8",
+        )
+
+    result = run_cycles(
+        cfg,
+        get_next_task_fn=_next_from_ids([8, 9, 10, 11]),
+        list_pending_tasks_fn=lambda _root, tag=None: pending,
+        router=_router(),
+        session_factory=_make_session_factory(project_tree, on_update=on_update),
+    )
+
+    assert [skipped.task_id for skipped in result.skipped_tasks] == [8, 9]
+    assert result.outcomes[0].task_id == 10
+    history = read_history(project_tree / ".cyclopsctl" / "run-history.json")
+    assert history.history is not None
+    assert history.history.tag == "master"
+    # 1, 2, 3, 27 were never done on this tag: gone, not laundered into the tagged write.
+    assert history.history.completed_cycle_task_ids == [8, 9, 10]
+
+
 def test_resume_merges_completed_ids_into_history(project_tree: Path):
     _seed_history(project_tree, [8, 9, 10])
+    _mark_done(project_tree, [8, 9, 10])
     cfg = _config(project_tree, resume=True, cycles=1)
     pending = [_task(8), _task(9), _task(10), _task(11)]
 
@@ -304,6 +474,7 @@ def test_resume_merges_completed_ids_into_history(project_tree: Path):
 
     run_cycles(
         cfg,
+        get_next_task_fn=_next_from_ids([8, 9, 10, 11]),
         list_pending_tasks_fn=lambda _root, tag=None: pending,
         router=_router(),
         session_factory=_make_session_factory(project_tree, on_update=on_update),
@@ -316,6 +487,7 @@ def test_resume_merges_completed_ids_into_history(project_tree: Path):
 
 def test_skipped_tasks_do_not_invoke_update_phase(project_tree: Path):
     _seed_history(project_tree, [8])
+    _mark_done(project_tree, [8])
     cfg = _config(project_tree, resume=True, cycles=1)
     pending = [_task(8), _task(9)]
     update_calls: list[int] = []
@@ -328,6 +500,7 @@ def test_skipped_tasks_do_not_invoke_update_phase(project_tree: Path):
 
     run_cycles(
         cfg,
+        get_next_task_fn=_next_from_ids([8, 9]),
         list_pending_tasks_fn=lambda _root, tag=None: pending,
         router=_router(),
         session_factory=_make_session_factory(

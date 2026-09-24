@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,8 @@ class RunHistory:
     bootstrap_complete: bool
     project_root: str
     version: int = HISTORY_VERSION
+    # Phase tag these ids belong to. Missing on older files; those stay global.
+    tag: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -48,6 +51,7 @@ class RunHistory:
             bootstrap_complete=bool(data.get("bootstrap_complete", False)),
             project_root=str(data.get("project_root", "")),
             version=int(data.get("version", HISTORY_VERSION)),
+            tag=_optional_str(data.get("tag")),
         )
 
 
@@ -185,7 +189,10 @@ def validate_handover_against_history(
     handover alignment (``verify_handover_alignment``) for fail-fast behavior.
     """
     del strict  # history mismatch never fails the run; handover wins
-    snap = snapshot_handover(handover_path, allow_missing=False)
+    # ``allow_missing=True``: a history file with no handover on disk is a
+    # legitimate state (e.g. ``run --fresh`` / ``launch`` after cleanup) and
+    # must not raise ``PromptError`` here.
+    snap = snapshot_handover(handover_path, allow_missing=True)
 
     if snap.missing:
         return HistoryValidationResult(
@@ -272,20 +279,24 @@ def resolve_startup(
         read_result = read_history(history_path)
         if read_result.kind == "ok" and read_result.history is not None:
             history = read_result.history
-            validation = validate_handover_against_history(
-                handover_path,
-                history,
-                history_path=history_path,
-                strict=strict,
-            )
 
     if fresh:
+        # ``--fresh`` forces bootstrap: the handover (possibly missing) is not
+        # compared against history, so no validation warning is emitted.
         return StartupResolution(
             use_first_prompt_for_cycle_one=True,
             resumed=False,
             history=history,
             history_path=history_path,
             validation=validation,
+        )
+
+    if history is not None and history_path is not None:
+        validation = validate_handover_against_history(
+            handover_path,
+            history,
+            history_path=history_path,
+            strict=strict,
         )
 
     if handover_ready_for_implementation(handover_path):
@@ -313,14 +324,145 @@ def resolve_startup(
     )
 
 
-def load_completed_task_ids(history_path: Path | None) -> frozenset[int]:
+def history_applies_to_tag(history: RunHistory, tag: str | None) -> bool:
+    """Return whether this history record may skip tasks on ``tag``.
+
+    Records written before tags existed have no ``tag`` and stay global.
+    A tagged record belongs to one phase: task ids restart at 1 on the next PRD.
+    """
+    if not history.tag or not tag:
+        return True
+    return history.tag == tag
+
+
+def load_completed_task_ids(
+    history_path: Path | None,
+    *,
+    tag: str | None = None,
+) -> frozenset[int]:
     """Return verified completed parent task ids from run history, if any."""
     if history_path is None:
         return frozenset()
     read_result = read_history(history_path)
     if read_result.kind != "ok" or read_result.history is None:
         return frozenset()
+    if not history_applies_to_tag(read_result.history, tag):
+        return frozenset()
     return frozenset(read_result.history.completed_cycle_task_ids)
+
+
+@dataclass(frozen=True)
+class HistoryReconciliation:
+    """Outcome of checking ``completed_cycle_task_ids`` against the task queue."""
+
+    kept_ids: tuple[int, ...]
+    dropped_ids: tuple[int, ...]
+    rewritten: bool
+    # ``None`` when the queue could not be read (no task store); the history
+    # is left untouched in that case.
+    tag: str | None = None
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.dropped_ids) or self.rewritten
+
+
+TaskIsDoneFn = Callable[[int], bool | None]
+
+
+def reconcile_history_with_queue(
+    history_path: Path | None,
+    *,
+    tag: str | None,
+    task_is_done: TaskIsDoneFn,
+) -> HistoryReconciliation | None:
+    """Make the persisted skip list agree with the task queue for ``tag``.
+
+    The queue is authoritative. Every id in ``completed_cycle_task_ids`` is
+    checked with ``task_is_done(id)``:
+
+    - ``True``  → the id stays.
+    - ``False`` → the task is pending / in-progress / unknown on this tag; the
+      id is dropped so ``--resume`` cannot skip it.
+    - ``None``  → the queue could not be answered (no task store, corrupt
+      file). Reconciliation is skipped and nothing is written.
+
+    Records tagged for another phase are cleared for this tag (ids restart at
+    1 on every PRD); untagged legacy records are intersected the same way and
+    then stamped with ``tag`` so the poison from an earlier phase cannot be
+    merged into later writes. Returns ``None`` when there is no history file
+    or the queue was unavailable.
+    """
+    if history_path is None:
+        return None
+    read_result = read_history(history_path)
+    if read_result.kind != "ok" or read_result.history is None:
+        return None
+    history = read_result.history
+
+    if not history_applies_to_tag(history, tag):
+        # Foreign-phase record: nothing in it may skip work on this tag.
+        kept: list[int] = []
+        dropped = list(history.completed_cycle_task_ids)
+        rewritten = bool(dropped) or history.tag != tag
+        if rewritten:
+            write_history(
+                history_path,
+                _replace_ids(history, kept, tag=tag),
+            )
+        return HistoryReconciliation(
+            kept_ids=(),
+            dropped_ids=tuple(sorted(dropped)),
+            rewritten=rewritten,
+            tag=tag,
+        )
+
+    kept = []
+    dropped = []
+    for task_id in history.completed_cycle_task_ids:
+        verdict = task_is_done(task_id)
+        if verdict is None:
+            return None
+        (kept if verdict else dropped).append(task_id)
+
+    stamp_tag = tag if tag else history.tag
+    rewritten = bool(dropped) or (stamp_tag is not None and history.tag != stamp_tag)
+    if rewritten:
+        write_history(history_path, _replace_ids(history, kept, tag=stamp_tag))
+    return HistoryReconciliation(
+        kept_ids=tuple(sorted(kept)),
+        dropped_ids=tuple(sorted(dropped)),
+        rewritten=rewritten,
+        tag=stamp_tag,
+    )
+
+
+def drop_completed_task_id(history_path: Path | None, task_id: int) -> bool:
+    """Remove one stale id from the persisted skip list. Returns whether it was there."""
+    if history_path is None:
+        return False
+    read_result = read_history(history_path)
+    if read_result.kind != "ok" or read_result.history is None:
+        return False
+    history = read_result.history
+    if task_id not in history.completed_cycle_task_ids:
+        return False
+    remaining = [item for item in history.completed_cycle_task_ids if item != task_id]
+    write_history(history_path, _replace_ids(history, remaining, tag=history.tag))
+    return True
+
+
+def _replace_ids(history: RunHistory, ids: list[int], *, tag: str | None) -> RunHistory:
+    return RunHistory(
+        completed_cycle_task_ids=sorted(set(ids)),
+        last_handover_task_id=history.last_handover_task_id,
+        last_handover_content_hash=history.last_handover_content_hash,
+        last_run_at=history.last_run_at,
+        bootstrap_complete=history.bootstrap_complete,
+        project_root=history.project_root,
+        version=history.version,
+        tag=tag,
+    )
 
 
 def merge_completed_task_ids(
@@ -336,6 +478,7 @@ def build_history_from_run(
     project_root: Path,
     completed_task_ids: list[int],
     final_handover: HandoverSnapshot,
+    tag: str | None = None,
 ) -> RunHistory:
     """Create a history record after a successful cyclopsctl run."""
     return RunHistory(
@@ -345,6 +488,7 @@ def build_history_from_run(
         last_run_at=_utc_now_iso(),
         bootstrap_complete=True,
         project_root=str(project_root.resolve()),
+        tag=tag,
     )
 
 
@@ -367,6 +511,8 @@ def format_history_summary(result: HistoryReadResult) -> str:
         f"Bootstrap complete: {history.bootstrap_complete}",
         f"Project: {history.project_root or '—'}",
     ]
+    if history.tag:
+        lines.append(f"Tag: {history.tag}")
     if history.completed_cycle_task_ids:
         ids = ", ".join(str(task_id) for task_id in history.completed_cycle_task_ids)
         lines.append(f"Last completed task IDs: {ids}")
@@ -400,17 +546,21 @@ __all__ = [
     "DEFAULT_HISTORY_FILE",
     "HistoryMismatchError",
     "HistoryReadResult",
+    "HistoryReconciliation",
     "HistoryValidationResult",
     "RunHistory",
     "StartupResolution",
     "build_history_from_run",
     "clear_history",
     "default_history_path",
+    "drop_completed_task_id",
     "format_history_mismatch_message",
     "format_history_summary",
+    "history_applies_to_tag",
     "load_completed_task_ids",
     "merge_completed_task_ids",
     "read_history",
+    "reconcile_history_with_queue",
     "resolve_history_path",
     "resolve_startup",
     "serialize_history",

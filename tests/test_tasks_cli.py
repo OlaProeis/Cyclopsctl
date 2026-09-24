@@ -117,6 +117,22 @@ def test_get_next_respects_dependencies(project_root: Path):
     assert lookup.task.numeric_id == 2
 
 
+def test_get_next_honors_exclude_task_ids(project_root: Path):
+    _seed_tasks(
+        project_root,
+        [
+            _sample_task(1, title="One", status="done"),
+            _sample_task(2, title="Two", status="pending", dependencies=[1]),
+            _sample_task(4, title="Four", status="pending"),
+        ],
+    )
+
+    lookup = get_next_task(project_root, exclude_task_ids={2})
+    assert lookup.found is True
+    assert lookup.task is not None
+    assert lookup.task.numeric_id == 4
+
+
 def test_get_next_returns_empty_when_no_eligible_tasks(project_root: Path):
     _seed_tasks(
         project_root,

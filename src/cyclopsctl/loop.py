@@ -15,9 +15,12 @@ from cyclopsctl.alignment import format_alignment_mismatch_message, verify_hando
 from cyclopsctl.history import (
     StartupResolution,
     build_history_from_run,
+    drop_completed_task_id,
     format_history_mismatch_message,
+    history_applies_to_tag,
     load_completed_task_ids,
     merge_completed_task_ids,
+    reconcile_history_with_queue,
     resolve_startup,
     write_history,
 )
@@ -37,30 +40,48 @@ from cyclopsctl.tui import (
     plan_callback_for_logger,
 )
 from cyclopsctl.tasks.cli import (
+    DONE_STATUS,
+    IN_PROGRESS_STATUS,
+    TasksCliError,
     get_next_task,
     get_task_by_id,
+    get_task_show_detail,
     list_pending_task_results,
+    list_tasks,
+    set_task_status,
 )
+from cyclopsctl.tasks.store import TaskStoreError
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
 from cyclopsctl.task_selection import (
     GetTaskByIdFn,
     ListPendingTasksFn,
+    TaskQueueBlockedError,
     build_cycle_task_resolver,
     format_selection_mismatch_message,
     handover_selection_fallback_reason,
+    task_status_is_runnable,
 )
+from cyclopsctl.memory import FactsSnapshot
 from cyclopsctl.runner import (
     AgentRunError,
+    RunFailureKind,
     SendRunResult,
     retry_delay_seconds,
     should_retry_transient_failure,
     should_retry_with_composer_after_opus_failure,
 )
 from cyclopsctl.sdk_bridge import active_managed_bridge, recover_managed_bridge
-from cyclopsctl.state import RunStateStatus, RunStateTracker
-from cyclopsctl.git_summary import capture_cycle_git_diff_summary, capture_git_head
+from cyclopsctl.state import RunStateStatus, RunStateTracker, recover_stale_running_state
+from cyclopsctl.git_summary import (
+    WorktreeFingerprint,
+    capture_cycle_git_diff_summary,
+    capture_git_head,
+    capture_worktree_fingerprint,
+    worktree_changed_since,
+)
 from cyclopsctl.transcript_export import write_transcript_sidecar
 from cyclopsctl.verify import (
+    HandoverVerificationError,
     capture_ai_context_snapshot,
     capture_pre_update_snapshot,
     guard_handover_files_after_implementation,
@@ -71,6 +92,7 @@ from cyclopsctl.verify import (
 
 GetNextTaskFn = Callable[..., NextTaskLookup]
 SleepFn = Callable[[float], None]
+TaskIsDoneFn = Callable[[int], "bool | None"]
 
 
 @dataclass(frozen=True)
@@ -125,6 +147,35 @@ def _resolve_router(
     )
 
 
+def _warn_complexity_report(
+    config: CyclopsctlConfig,
+    router: ModelRouter,
+    log: CycleLogger,
+) -> None:
+    """Warn once when tasks exist but the complexity report cannot be used."""
+    problem = getattr(router, "report_problem", None)
+    if problem not in {"missing", "invalid"}:
+        return
+    try:
+        _tag, tasks = list_tasks(config.project_root, tag=config.tag)
+    except TasksCliError:
+        return
+    if not tasks:
+        return
+    if problem == "missing":
+        message = "Complexity report is missing; unscored tasks route to Composer"
+    else:
+        message = "Complexity report is invalid; unscored tasks route to Composer"
+    log.log_warning(
+        message,
+        complexity_report=str(config.complexity_report),
+        problem=problem,
+    )
+    state = getattr(log, "state", None)
+    if state is not None:
+        state.complexity_warning = message
+
+
 def _implementation_prompt(
     config: CyclopsctlConfig,
     *,
@@ -159,13 +210,25 @@ def _agent_prompt(
     body: str,
     *,
     attach_ai_context: bool = True,
+    task: NextTaskResult | None = None,
 ) -> str:
+    from cyclopsctl.memory import facts_section_for_task
+
+    facts_section = ""
+    if attach_ai_context:
+        facts_section = facts_section_for_task(
+            config.project_root,
+            tag=config.tag,
+            task=task,
+            show_task_fn=get_task_show_detail,
+        )
     composed, _attachment = compose_agent_prompt(
         body,
         config.ai_context,
         require_ai_context=config.require_ai_context,
         max_chars=config.ai_context_max_chars,
         attach_ai_context=attach_ai_context,
+        facts_section=facts_section,
     )
     return composed
 
@@ -276,7 +339,12 @@ def _run_implementation_phase(
                     handover_fallback_reason=handover_fallback_reason,
                 )
                 impl = session.start_implementation(
-                    _agent_prompt(config, impl_body, attach_ai_context=True)
+                    _agent_prompt(
+                        config,
+                        impl_body,
+                        attach_ai_context=True,
+                        task=lookup.task,
+                    )
                 )
                 _raise_if_interrupted(
                     interrupt,
@@ -320,6 +388,17 @@ def _run_implementation_phase(
                 )
                 model_router.disable_premium_runtime()
                 current_routing = model_router.route(task_id)
+                _record_runtime_fact(
+                    config,
+                    task_id=task_id,
+                    text=(
+                        f"Task {task_id}: {premium_label} ({routing.model.id}) was unavailable "
+                        f"(billing/credits); cyclopsctl fell back to {current_routing.model.id}. "
+                        "Expect Composer-class output on high-complexity tasks until credits "
+                        "are restored."
+                    ),
+                    extra_tags=("routing",),
+                )
                 continue
             raise impl_exc
 
@@ -327,6 +406,145 @@ def _run_implementation_phase(
         return session, impl, current_routing
 
     raise RuntimeError("implementation retry loop exited without result or re-raise")
+
+
+def _record_runtime_fact(
+    config: CyclopsctlConfig,
+    *,
+    task_id: int | None,
+    text: str,
+    extra_tags: tuple[str, ...] = (),
+) -> None:
+    """Append an orchestrator-observed fact when ``[memory] auto_runtime_facts`` is on."""
+    if not config.memory.auto_runtime_facts:
+        return
+    from cyclopsctl.memory import record_runtime_fact
+
+    record_runtime_fact(
+        config.project_root,
+        text,
+        source_task=task_id,
+        extra_tags=extra_tags,
+    )
+
+
+def _annotate_work_in_progress(
+    config: CyclopsctlConfig,
+    *,
+    exc: AgentRunError,
+    start: WorktreeFingerprint | None,
+    log: CycleLogger,
+) -> None:
+    """Record on ``exc`` whether the agent had already changed the working tree.
+
+    Drives the retry decision: an empty-detail drop with work on disk gets no
+    fresh-agent retry (the same-agent continue already ran inside the session).
+    """
+    if start is None or exc.work_in_progress is not None:
+        return
+    changed = worktree_changed_since(config.project_root, start)
+    exc.work_in_progress = changed
+    if changed:
+        log.log_warning(
+            "Agent run failed after changing the working tree; "
+            "fresh-agent retry suppressed to avoid redoing the work",
+            phase=exc.phase,
+            agent_id=exc.agent_id,
+            run_id=exc.run_id,
+        )
+
+
+def _record_agent_failure_fact(
+    config: CyclopsctlConfig,
+    *,
+    task: NextTaskResult,
+    exc: AgentRunError,
+) -> None:
+    """Turn budget breaches and productive-run drops into facts for the next attempt."""
+    if exc.interrupted:
+        return
+    phase = exc.phase or "implementation"
+    if exc.budget_exceeded:
+        _record_runtime_fact(
+            config,
+            task_id=task.numeric_id,
+            text=(
+                f"Task {task.numeric_id}: the {phase} run was cancelled by cyclopsctl "
+                f"({exc.result_detail}). Keep tests targeted and inside the handover's "
+                "Test & Resource Budget; if the task genuinely needs long builds or "
+                "suites, split it or move the heavy checks to manual verification."
+            ),
+            extra_tags=("budget",),
+        )
+        return
+    if exc.kind == RunFailureKind.RUN and not exc.result_detail:
+        hint = exc.diagnostic_detail or "no SDK detail"
+        _record_runtime_fact(
+            config,
+            task_id=task.numeric_id,
+            text=(
+                f"Task {task.numeric_id}: the {phase} agent run dropped mid-work "
+                f"({hint}). Long test/build commands are the usual cause; prefer "
+                "targeted tests and cap parallelism per the handover budget."
+            ),
+            extra_tags=("drop",),
+        )
+
+
+def _maybe_nudge_for_facts(
+    config: CyclopsctlConfig,
+    *,
+    session: CycleSession,
+    cycle_number: int,
+    task: NextTaskResult,
+    complexity_score: int | None,
+    pre_facts: FactsSnapshot,
+    log: CycleLogger,
+) -> None:
+    """Ask the same agent for facts when the update phase stored none.
+
+    Only for tasks at or above ``memory.nudge_min_complexity``; trivial tasks
+    rarely teach anything durable and the extra send is not worth it.
+    """
+    if not config.memory.nudge:
+        return
+    score = complexity_score if complexity_score is not None else task.complexity
+    if score is None or score < config.memory.nudge_min_complexity:
+        return
+    from cyclopsctl.memory import facts_grew, render_fact_nudge_prompt
+
+    if facts_grew(pre_facts):
+        return
+    log.log_warning(
+        "Update phase stored no facts; sending same-agent fact nudge",
+        cycle_number=cycle_number,
+        task_id=task.numeric_id,
+        complexity_score=score,
+    )
+    try:
+        result = session.run_followup(
+            render_fact_nudge_prompt(
+                task_id=task.numeric_id,
+                project_root=config.project_root,
+            ),
+            phase="memory-nudge",
+        )
+    except AgentRunError as exc:
+        # A failed nudge must never fail a cycle that otherwise succeeded.
+        log.log_warning(
+            "Fact nudge failed; continuing without facts",
+            cycle_number=cycle_number,
+            task_id=task.numeric_id,
+            error=str(exc),
+        )
+        return
+    log.log_warning(
+        "Fact nudge finished",
+        cycle_number=cycle_number,
+        task_id=task.numeric_id,
+        run_id=result.run_id,
+        facts_added=facts_grew(pre_facts),
+    )
 
 
 def _run_single_cycle(
@@ -344,12 +562,17 @@ def _run_single_cycle(
     interrupt: RunInterruptController | None,
     state_tracker: RunStateTracker | None,
     queue_snapshot: TaskQueueSnapshot,
+    exclude_task_ids: set[int] | None = None,
+    list_pending_fn: ListPendingTasksFn | None = None,
 ) -> CycleOutcome:
     """Execute one implement → update → verify cycle."""
     started_at = datetime.now(timezone.utc)
 
     if not lookup.found or lookup.task is None:
         raise RuntimeError("empty queue should be handled before _run_single_cycle")
+    # A stop requested during a previous attempt's backoff must not start a
+    # new agent.
+    _raise_if_interrupted(interrupt, cycle_number=cycle_number, phase="start")
 
     selected_task = lookup.task
     assert selected_task is not None
@@ -376,10 +599,18 @@ def _run_single_cycle(
                 handover_path=config.current_handover,
             )
 
-    backend_next_lookup = raw_get_next_task(
-        config.project_root,
-        tag=config.tag,
-    )
+    resume_exclude = exclude_task_ids or set()
+    if resume_exclude:
+        backend_next_lookup = raw_get_next_task(
+            config.project_root,
+            tag=config.tag,
+            exclude_task_ids=resume_exclude,
+        )
+    else:
+        backend_next_lookup = raw_get_next_task(
+            config.project_root,
+            tag=config.tag,
+        )
     backend_next_id = None
     if backend_next_lookup.found and backend_next_lookup.task is not None:
         backend_next_id = backend_next_lookup.task.numeric_id
@@ -463,6 +694,9 @@ def _run_single_cycle(
     git_start_head: str | None = None
     if config.git_summary:
         git_start_head = capture_git_head(config.project_root)
+    worktree_at_start = (
+        capture_worktree_fingerprint(config.project_root) if not config.dry_run else None
+    )
 
     if config.dry_run:
         aligned = None if alignment.skipped_reason else alignment.aligned
@@ -527,6 +761,12 @@ def _run_single_cycle(
             task_id=selected_task.numeric_id,
             task_title=selected_task.title,
         )
+    _mark_task_in_progress(
+        config,
+        task=selected_task,
+        log=log,
+        cycle_number=cycle_number,
+    )
 
     try:
         session, impl, routing = _run_implementation_phase(
@@ -543,6 +783,7 @@ def _run_single_cycle(
             interrupt=interrupt,
         )
     except AgentRunError as exc:
+        _annotate_work_in_progress(config, exc=exc, start=worktree_at_start, log=log)
         _persist_phase_failure(
             state_tracker,
             config=config,
@@ -551,6 +792,7 @@ def _run_single_cycle(
             exc=exc,
             phase="implementation",
         )
+        _record_agent_failure_fact(config, task=selected_task, exc=exc)
         raise
     try:
         guard_result = guard_handover_files_after_implementation(
@@ -570,6 +812,16 @@ def _run_single_cycle(
                 update_handover_restored=guard_result.update_handover_restored,
                 current_handover_path=config.current_handover,
                 update_handover_path=config.update_handover,
+            )
+            _record_runtime_fact(
+                config,
+                task_id=selected_task.numeric_id,
+                text=(
+                    f"Task {selected_task.numeric_id}: the implementation agent edited "
+                    "handover file(s); cyclopsctl restored them. Implementation agents "
+                    "must never touch current-handover-prompt.md or update-handover-prompt.md."
+                ),
+                extra_tags=("handover",),
             )
 
         log.log_run_complete(
@@ -600,6 +852,9 @@ def _run_single_cycle(
             config.ai_context,
             allow_missing=not config.require_ai_context,
         )
+        from cyclopsctl.memory import capture_facts_snapshot, facts_path
+
+        pre_facts = capture_facts_snapshot(facts_path(config.project_root))
         log.log_handover_snapshot(
             cycle_number=cycle_number,
             total_cycles=config.cycles,
@@ -633,9 +888,45 @@ def _run_single_cycle(
                 ).content_hash[:12],
                 update_prompt_chars=len(update_body),
             )
-            update = session.run_update(
-                _agent_prompt(config, update_body, attach_ai_context=False)
-            )
+            update_degraded = False
+            try:
+                update = session.run_update(
+                    _agent_prompt(config, update_body, attach_ai_context=False)
+                )
+            except AgentRunError as update_exc:
+                if not _should_degrade_update_breach(update_exc):
+                    raise
+                # The implementation is finished and on disk; only the
+                # bookkeeping agent overran. Cyclopsctl does the bookkeeping
+                # itself instead of throwing the whole task away.
+                update_degraded = True
+                update = SendRunResult(
+                    agent_id=update_exc.agent_id or impl.agent_id,
+                    run_id=update_exc.run_id or "",
+                    status="cancelled",
+                    result=update_exc.result_detail or "",
+                )
+                log.log_warning(
+                    "Update phase exceeded its budget; cyclopsctl is finishing the "
+                    "bookkeeping itself (set-status done, next handover). Docs and "
+                    "facts for this task were not written by the agent.",
+                    cycle_number=cycle_number,
+                    task_id=selected_task.numeric_id,
+                    result_detail=update_exc.result_detail,
+                    agent_id=update_exc.agent_id,
+                    run_id=update_exc.run_id,
+                )
+                _record_runtime_fact(
+                    config,
+                    task_id=selected_task.numeric_id,
+                    text=(
+                        f"Task {selected_task.numeric_id}: the update phase was cancelled "
+                        f"({update_exc.result_detail}); cyclopsctl marked the task done and "
+                        "wrote the next handover. The update phase is bookkeeping only: "
+                        "never run tests or builds there."
+                    ),
+                    extra_tags=("budget", "update"),
+                )
             _raise_if_interrupted(
                 interrupt,
                 cycle_number=cycle_number,
@@ -643,6 +934,16 @@ def _run_single_cycle(
                 agent_id=update.agent_id,
                 run_id=update.run_id,
             )
+            if not update_degraded:
+                _maybe_nudge_for_facts(
+                    config,
+                    session=session,
+                    cycle_number=cycle_number,
+                    task=selected_task,
+                    complexity_score=routing.complexity_score,
+                    pre_facts=pre_facts,
+                    log=log,
+                )
         finally:
             if interrupt is not None:
                 interrupt.set_active_session(None)
@@ -665,6 +966,47 @@ def _run_single_cycle(
                 task_title=selected_task.title,
                 agent_id=update.agent_id,
                 run_id=update.run_id,
+            )
+
+        _reconcile_task_status_after_update(
+            config,
+            task=selected_task,
+            get_task_by_id_fn=get_task_by_id_fn,
+            log=log,
+            cycle_number=cycle_number,
+        )
+
+        from cyclopsctl.bootstrap import write_next_handover
+        from cyclopsctl.prompt import HandoverTestBudget
+
+        # The task that just finished is never a valid "next" task, even when
+        # its status write failed or handover-only mode has no task store.
+        write_exclude = set(resume_exclude)
+        write_exclude.add(selected_task.numeric_id)
+        _handover_text, written_task_id = write_next_handover(
+            project_root=config.project_root,
+            current_handover=config.current_handover,
+            complexity_report=config.complexity_report,
+            tag=config.tag,
+            get_next_task_fn=raw_get_next_task,
+            show_task_fn=get_task_show_detail,
+            exclude_task_ids=write_exclude or None,
+            test_budget=HandoverTestBudget.from_configs(config.budget, config.resources),
+        )
+        log.log_warning(
+            "Wrote next handover from tasks next",
+            cycle_number=cycle_number,
+            next_task_id=written_task_id,
+            handover_path=config.current_handover,
+        )
+        if written_task_id is None and list_pending_fn is not None:
+            # ``# Task ID: 0`` means "phase complete". Refuse it while runnable
+            # work remains behind the excluded frontier.
+            _raise_if_queue_blocked(
+                config,
+                lookup=NextTaskLookup.empty(tag=config.tag),
+                resume_exclude=write_exclude,
+                raw_list_pending=list_pending_fn,
             )
 
         after = read_post_update_snapshot(config.current_handover)
@@ -695,6 +1037,9 @@ def _run_single_cycle(
                 cycle_number=cycle_number,
                 ai_context_path=config.ai_context,
             )
+        from cyclopsctl.memory import verify_facts_after_update
+
+        verify_facts_after_update(pre_facts)
         log.log_verification_result(
             cycle_number=cycle_number,
             total_cycles=config.cycles,
@@ -716,6 +1061,7 @@ def _run_single_cycle(
                 run_id=update.run_id,
             )
     except AgentRunError as exc:
+        _annotate_work_in_progress(config, exc=exc, start=worktree_at_start, log=log)
         _persist_phase_failure(
             state_tracker,
             config=config,
@@ -724,6 +1070,7 @@ def _run_single_cycle(
             exc=exc,
             phase="update",
         )
+        _record_agent_failure_fact(config, task=selected_task, exc=exc)
         raise
     finally:
         session.__exit__(None, None, None)
@@ -852,6 +1199,8 @@ def _run_cycle_with_retry(
     state_tracker: RunStateTracker | None,
     sleep_fn: SleepFn,
     queue_snapshot: TaskQueueSnapshot,
+    exclude_task_ids: set[int] | None = None,
+    list_pending_fn: ListPendingTasksFn | None = None,
 ) -> CycleOutcome:
     max_attempts = config.retry_max_attempts if config.retry_transient_enabled else 1
     for attempt in range(1, max_attempts + 1):
@@ -870,8 +1219,19 @@ def _run_cycle_with_retry(
                 interrupt=interrupt,
                 state_tracker=state_tracker,
                 queue_snapshot=queue_snapshot,
+                exclude_task_ids=exclude_task_ids,
+                list_pending_fn=list_pending_fn,
             )
         except AgentRunError as exc:
+            if exc.interrupted or (interrupt is not None and interrupt.stop_requested):
+                # The operator asked to stop; the agent error is a consequence
+                # of cancel/close, not a transient blip. Never retry.
+                raise RunInterruptedError(
+                    cycle_number=cycle_number,
+                    phase=exc.phase or "implementation",
+                    agent_id=exc.agent_id,
+                    run_id=exc.run_id,
+                ) from exc
             if not should_retry_transient_failure(
                 exc,
                 retry_on_transient=config.retry_transient_enabled,
@@ -969,6 +1329,108 @@ def _log_startup_resolution(
         )
 
 
+def _should_degrade_update_breach(exc: AgentRunError) -> bool:
+    """Whether an update-phase failure can be absorbed by orchestrator bookkeeping.
+
+    Only a budget cancellation qualifies: the implementation already finished,
+    and the update agent merely ran out of time (typically by re-running a
+    test suite it was told not to run). Interrupts and real run failures still
+    propagate.
+    """
+    return exc.budget_exceeded and not exc.interrupted
+
+
+def _mark_task_in_progress(
+    config: CyclopsctlConfig,
+    *,
+    task: NextTaskResult,
+    log: CycleLogger,
+    cycle_number: int,
+) -> None:
+    """Record in the task store that this cycle owns ``task``.
+
+    A task left ``in-progress`` by a crash, reboot, or budget breach is what
+    ``tasks next`` picks first on the next launch, so the interrupted work is
+    continued instead of silently reordered. Best effort: handover-only
+    projects have no store.
+    """
+    if (task.status or "").strip() == IN_PROGRESS_STATUS:
+        return
+    try:
+        set_task_status(config.project_root, task.task_id, IN_PROGRESS_STATUS, tag=config.tag)
+    except (TasksCliError, TaskStoreError) as exc:
+        log.log_warning(
+            "Could not mark task in-progress at cycle start",
+            cycle_number=cycle_number,
+            task_id=task.numeric_id,
+            error=str(exc),
+        )
+
+
+def _reconcile_task_status_after_update(
+    config: CyclopsctlConfig,
+    *,
+    task: NextTaskResult,
+    get_task_by_id_fn: GetTaskByIdFn,
+    log: CycleLogger,
+    cycle_number: int,
+) -> None:
+    """Make sure the finished task is ``done`` in the task store.
+
+    The update-phase agent is instructed to run ``tasks set-status done`` but
+    occasionally forgets. Without this the next ``tasks next`` would re-select
+    the same task and the cycle would fail on "handover unchanged". Under
+    ``--strict-handover`` the omission is an error; otherwise cyclopsctl warns
+    and sets the status itself.
+    """
+    from cyclopsctl.tasks.cli import DONE_STATUS, set_task_status
+    from cyclopsctl.tasks.store import TaskStoreError
+
+    try:
+        lookup = get_task_by_id_fn(config.project_root, task.task_id, tag=config.tag)
+    except (TasksCliError, TaskStoreError) as exc:
+        # Handover-only projects have no task store; nothing to reconcile.
+        log.log_warning(
+            "Could not read task status after update phase",
+            cycle_number=cycle_number,
+            task_id=task.numeric_id,
+            error=str(exc),
+        )
+        return
+    if not lookup.found or lookup.task is None:
+        return
+    status = (lookup.task.status or "").strip()
+    if status == DONE_STATUS:
+        return
+
+    message = (
+        f"Update phase left task {task.numeric_id} with status {status or 'unknown'!r} "
+        f"instead of {DONE_STATUS!r}"
+    )
+    if config.strict_handover:
+        raise HandoverVerificationError(
+            message + " (strict handover mode: the agent must run "
+            f"`cyclopsctl tasks set-status --id {task.numeric_id} --status done`)."
+        )
+    try:
+        set_task_status(config.project_root, task.task_id, DONE_STATUS, tag=config.tag)
+    except (TasksCliError, TaskStoreError) as exc:
+        log.log_warning(
+            message + f"; auto-set failed: {exc}",
+            cycle_number=cycle_number,
+            task_id=task.numeric_id,
+            task_status=status,
+        )
+        return
+    log.log_warning(
+        message + "; cyclopsctl set it to done",
+        cycle_number=cycle_number,
+        task_id=task.numeric_id,
+        task_status=status,
+        auto_set_done=True,
+    )
+
+
 def _persist_run_history_after_failure(
     config: CyclopsctlConfig,
     *,
@@ -998,6 +1460,93 @@ def _persist_run_history_after_failure(
         )
 
 
+def _recover_unclean_exit(tracker: RunStateTracker, *, log: CycleLogger) -> None:
+    """Mark a ``running`` state from a dead process as interrupted before starting.
+
+    A reboot or hard kill never runs the SIGINT path, so ``state.json`` still
+    says ``running``. The in-progress task itself is continued by normal
+    selection (``tasks next`` prefers ``in-progress``); this only fixes the
+    record and tells the operator what happened.
+    """
+    if not tracker.enabled:
+        return
+    try:
+        recovery = recover_stale_running_state(tracker.path)
+    except OSError as exc:
+        log.log_warning("Could not inspect previous run state", error=str(exc))
+        return
+    if recovery is None:
+        return
+    previous = recovery.previous
+    log.log_warning(
+        "Previous run ended without cleanup (killed or rebooted); recorded as interrupted",
+        previous_phase=previous.phase,
+        previous_task_id=previous.task_id,
+        previous_task_title=previous.task_title,
+        previous_pid=previous.pid,
+        previous_updated_at=previous.updated_at,
+        state_path=str(tracker.path),
+    )
+
+
+def _reconcile_history_at_startup(
+    config: CyclopsctlConfig,
+    *,
+    active_tag: str | None,
+    task_is_done: TaskIsDoneFn,
+    log: CycleLogger,
+) -> None:
+    """Intersect the persisted skip list with tasks that are done on the active tag.
+
+    Runs before the first task is selected so a poisoned ``run-history.json``
+    (ids from another phase, or ids persisted before ``set-status``) heals
+    itself without the operator editing the file.
+    """
+    if config.history_file is None or config.fresh or config.dry_run:
+        return
+    try:
+        reconciliation = reconcile_history_with_queue(
+            config.history_file,
+            tag=active_tag,
+            task_is_done=task_is_done,
+        )
+    except OSError as exc:
+        log.log_warning(
+            "Could not reconcile run history with the task queue",
+            history_path=str(config.history_file),
+            error=str(exc),
+        )
+        return
+    if reconciliation is None or not reconciliation.changed:
+        return
+    if reconciliation.dropped_ids:
+        message = (
+            "Run history listed task ids that are not done on the active tag; "
+            f"dropped {len(reconciliation.dropped_ids)} stale id(s)"
+        )
+    else:
+        message = "Run history rewritten with the active tag"
+    log.log_warning(
+        message,
+        history_path=str(config.history_file),
+        tag=active_tag,
+        dropped_task_ids=list(reconciliation.dropped_ids),
+        kept_task_ids=list(reconciliation.kept_ids),
+    )
+
+
+def _resolve_active_tag(config: CyclopsctlConfig) -> str | None:
+    """Phase tag for this run: explicit config, otherwise the queue's current tag."""
+    if config.tag:
+        return config.tag
+    try:
+        from cyclopsctl.tasks.store import TaskStore, TaskStoreError
+
+        return TaskStore(config.project_root).current_tag()
+    except (TaskStoreError, OSError, ValueError):
+        return None
+
+
 def _persist_run_history(
     config: CyclopsctlConfig,
     *,
@@ -1006,30 +1555,114 @@ def _persist_run_history(
 ) -> None:
     if config.history_file is None or not completed_task_ids:
         return
-    if config.resume and prior_completed_task_ids is not None:
+    # Prior verified ids are merged regardless of ``--resume``: a plain
+    # ``cyclopsctl run`` must not erase the record of earlier sessions, or the
+    # next ``--resume`` would re-run finished tasks.
+    if prior_completed_task_ids is not None:
         persisted_ids = merge_completed_task_ids(prior_completed_task_ids, completed_task_ids)
     else:
         persisted_ids = completed_task_ids
-    final_handover = snapshot_handover(config.current_handover, allow_missing=False)
+    final_handover = snapshot_handover(config.current_handover, allow_missing=True)
     history = build_history_from_run(
         project_root=config.project_root,
         completed_task_ids=persisted_ids,
         final_handover=final_handover,
+        tag=_resolve_active_tag(config),
     )
     write_history(config.history_file, history)
+
+
+def _task_done_checker(
+    config: CyclopsctlConfig,
+    get_task_by_id_fn: GetTaskByIdFn,
+) -> TaskIsDoneFn:
+    """Build ``task_id -> done?`` against the task store for the active tag.
+
+    ``None`` means the store could not be read (handover-only project); the
+    caller then treats history as unverifiable and never skips on it.
+    """
+
+    def _is_done(task_id: int) -> bool | None:
+        try:
+            lookup = get_task_by_id_fn(config.project_root, str(task_id), tag=config.tag)
+        except (TasksCliError, TaskStoreError, OSError, ValueError):
+            return None
+        if not lookup.found or lookup.task is None:
+            return False
+        return (lookup.task.status or "").strip() == DONE_STATUS
+
+    return _is_done
+
+
+def _remaining_runnable_ids(
+    config: CyclopsctlConfig,
+    *,
+    raw_list_pending: ListPendingTasksFn,
+    exclude: set[int],
+) -> tuple[int, ...]:
+    """Ids of pending / in-progress tasks on the tag that are not in ``exclude``."""
+    try:
+        pending = raw_list_pending(config.project_root, tag=config.tag)
+    except Exception:
+        return ()
+    ids: set[int] = set()
+    for task in pending:
+        try:
+            task_id = task.numeric_id
+        except (TypeError, ValueError):
+            continue
+        if task_id in exclude:
+            continue
+        if not task_status_is_runnable(task.status):
+            continue
+        ids.add(task_id)
+    return tuple(sorted(ids))
+
+
+def _raise_if_queue_blocked(
+    config: CyclopsctlConfig,
+    *,
+    lookup: NextTaskLookup,
+    resume_exclude: set[int],
+    raw_list_pending: ListPendingTasksFn,
+) -> None:
+    """Refuse to treat "nothing runnable" as "phase complete" while work remains."""
+    remaining = _remaining_runnable_ids(
+        config,
+        raw_list_pending=raw_list_pending,
+        exclude=resume_exclude,
+    )
+    if not remaining:
+        return
+    blocked = tuple(sorted(set(lookup.blocked_task_ids) or set(remaining)))
+    raise TaskQueueBlockedError(
+        pending_ids=remaining,
+        excluded_ids=tuple(sorted(resume_exclude)),
+        blocked_ids=blocked,
+        tag=lookup.tag or config.tag,
+        reason=lookup.reason,
+    )
 
 
 def _resolve_runnable_task(
     config: CyclopsctlConfig,
     *,
     resolve_selected: GetNextTaskFn,
-    completed_task_ids: frozenset[int],
+    completed_task_ids: set[int],
     resume_exclude: set[int],
+    task_is_done: TaskIsDoneFn,
     log: CycleLogger,
     cycle_number: int,
-) -> tuple[NextTaskLookup, list[SkippedTask]]:
-    """Resolve the next task to run, skipping resume-completed ids when enabled."""
+) -> tuple[NextTaskLookup, list[SkippedTask], list[int]]:
+    """Resolve the next task to run, skipping resume-completed ids when enabled.
+
+    The task store is authoritative: an id from run history is skipped only
+    when the store says that task is ``done`` on the active tag. Otherwise the
+    task runs, the stale id is dropped from ``completed_task_ids`` and from the
+    history file, and it is reported in the third tuple element.
+    """
     skipped: list[SkippedTask] = []
+    dropped: list[int] = []
     exclude = set(resume_exclude)
 
     while True:
@@ -1039,20 +1672,39 @@ def _resolve_runnable_task(
             exclude_task_ids=exclude or None,
         )
         if not lookup.found or lookup.task is None:
-            return lookup, skipped
+            return lookup, skipped, dropped
 
         task = lookup.task
         if not config.resume or task.numeric_id not in completed_task_ids:
-            return lookup, skipped
+            return lookup, skipped, dropped
 
-        skipped.append(SkippedTask(task_id=task.numeric_id, task_title=task.title))
+        if task_is_done(task.numeric_id) is True:
+            skipped.append(SkippedTask(task_id=task.numeric_id, task_title=task.title))
+            log.log_warning(
+                "Skipping already completed task (--resume)",
+                cycle_number=cycle_number,
+                task_id=task.numeric_id,
+                task_title=task.title,
+            )
+            exclude.add(task.numeric_id)
+            continue
+
+        # History and queue disagree; the queue wins. Heal the file so the
+        # next launch does not trip over the same id.
+        completed_task_ids.discard(task.numeric_id)
+        dropped.append(task.numeric_id)
+        removed = drop_completed_task_id(config.history_file, task.numeric_id)
         log.log_warning(
-            "Skipping already completed task (--resume)",
+            f"Run history lists task {task.numeric_id} as completed but the task queue "
+            f"says {task.status or 'unknown'!r}; running it and dropping the stale id",
             cycle_number=cycle_number,
             task_id=task.numeric_id,
             task_title=task.title,
+            task_status=task.status,
+            history_path=str(config.history_file) if config.history_file else None,
+            history_rewritten=removed,
         )
-        exclude.add(task.numeric_id)
+        return lookup, skipped, dropped
 
 
 def run_cycles(
@@ -1086,23 +1738,49 @@ def run_cycles(
     )
     model_router = _resolve_router(config, router=router, api_key=api_key)
     log = cycle_logger or DEFAULT_CYCLE_LOGGER
+    _warn_complexity_report(config, model_router, log)
+    from cyclopsctl.memory import facts_path, import_project_memory_if_absent
+
+    imported_facts = import_project_memory_if_absent(
+        config.ai_context,
+        facts_path(config.project_root),
+    )
+    if imported_facts:
+        log.log_warning(
+            f"Imported {imported_facts} project-memory bullets into facts",
+            imported_facts=imported_facts,
+            facts_path=facts_path(config.project_root),
+        )
     activity_callback = activity_callback_for_logger(log)
     plan_callback = plan_callback_for_logger(log)
+    stop_requested = (
+        (lambda: interrupt.stop_requested) if interrupt is not None else None
+    )
     make_session = session_factory or (
         lambda **kwargs: CycleSession(
             project_root=config.project_root,
             api_key=api_key,
             on_activity=activity_callback,
             on_plan_update=plan_callback,
+            budget=config.budget,
+            stop_requested=stop_requested,
             **kwargs,
         )
     )
     sleep = sleep_fn or _default_sleep
+    active_tag = _resolve_active_tag(config)
     tracker = (
         state_tracker
         if state_tracker is not None
-        else RunStateTracker(config.state_file, project_root=config.project_root)
+        else RunStateTracker(
+            config.state_file,
+            project_root=config.project_root,
+            tag=active_tag,
+        )
     )
+    if tracker.tag is None and active_tag is not None:
+        tracker.tag = active_tag
+    _recover_unclean_exit(tracker, log=log)
 
     startup = resolve_startup(
         project_root=config.project_root,
@@ -1113,13 +1791,44 @@ def run_cycles(
     )
     _validate_first_prompt_when_required(config, startup)
     _log_startup_resolution(log, startup, handover_path=config.current_handover)
+    from cyclopsctl.budget import format_budget_summary
+    from cyclopsctl.resources import format_resource_summary
 
+    log.log_warning(
+        f"Run budgets: {format_budget_summary(config.budget)}; "
+        f"resource caps: {format_resource_summary(config.resources)}",
+        implementation_timeout_minutes=config.budget.implementation_timeout_minutes,
+        update_timeout_minutes=config.budget.update_timeout_minutes,
+        idle_timeout_minutes=config.budget.idle_timeout_minutes,
+        test_timeout_minutes=config.budget.test_timeout_minutes,
+        max_build_jobs=config.resources.effective_build_jobs,
+        max_test_threads=config.resources.max_test_threads,
+    )
+
+    task_is_done = _task_done_checker(config, raw_get_task_by_id)
+    _reconcile_history_at_startup(
+        config,
+        active_tag=active_tag,
+        task_is_done=task_is_done,
+        log=log,
+    )
+    # Re-read after reconciliation: the file may just have been healed.
     completed_task_ids = (
-        load_completed_task_ids(config.history_file) if config.resume else frozenset()
+        set(load_completed_task_ids(config.history_file, tag=active_tag))
+        if config.resume
+        else set()
+    )
+    # ``--fresh`` restarts the project from the first prompt, so prior ids are
+    # intentionally dropped. A history record tagged for another phase is
+    # dropped too: task ids restart at 1 on each PRD.
+    prior_applies = (
+        startup.history is not None
+        and not config.fresh
+        and history_applies_to_tag(startup.history, active_tag)
     )
     prior_completed_task_ids = (
-        list(startup.history.completed_cycle_task_ids)
-        if config.resume and startup.history is not None
+        sorted(load_completed_task_ids(config.history_file, tag=active_tag))
+        if prior_applies
         else None
     )
     if config.resume and completed_task_ids:
@@ -1148,6 +1857,7 @@ def run_cycles(
             sleep=sleep,
             completed_task_ids=completed_task_ids,
             prior_completed_task_ids=prior_completed_task_ids,
+            task_is_done=task_is_done,
         )
     except RunInterruptedError as exc:
         _persist_run_history_after_failure(
@@ -1187,8 +1897,9 @@ def _run_cycle_loop(
     interrupt: RunInterruptController | None,
     tracker: RunStateTracker,
     sleep: SleepFn,
-    completed_task_ids: frozenset[int],
+    completed_task_ids: set[int],
     prior_completed_task_ids: list[int] | None,
+    task_is_done: TaskIsDoneFn,
 ) -> RunLoopResult:
     resume_exclude: set[int] = set()
     session_completed_ids: list[int] = []
@@ -1208,17 +1919,23 @@ def _run_cycle_loop(
                 last_event="waiting to start cycle",
             )
 
-        lookup, skipped = _resolve_runnable_task(
+        lookup, skipped, dropped = _resolve_runnable_task(
             config,
             resolve_selected=resolve_selected,
             completed_task_ids=completed_task_ids,
             resume_exclude=resume_exclude,
+            task_is_done=task_is_done,
             log=log,
             cycle_number=cycle_number,
         )
         if skipped:
             result.skipped_tasks.extend(skipped)
             resume_exclude.update(task.task_id for task in skipped)
+        if dropped and prior_completed_task_ids is not None:
+            # A stale id must not be merged back in by a later history write.
+            for task_id in dropped:
+                while task_id in prior_completed_task_ids:
+                    prior_completed_task_ids.remove(task_id)
 
         _raise_if_interrupted(
             interrupt,
@@ -1233,6 +1950,12 @@ def _run_cycle_loop(
                 last_event="resolving next task",
             )
         if not lookup.found:
+            _raise_if_queue_blocked(
+                config,
+                lookup=lookup,
+                resume_exclude=resume_exclude,
+                raw_list_pending=raw_list_pending,
+            )
             log.log_warning(
                 "Task queue empty; stopping run",
                 completed_cycles=result.completed_cycles,
@@ -1286,12 +2009,22 @@ def _run_cycle_loop(
             state_tracker=tracker if tracker.enabled else None,
             sleep_fn=sleep,
             queue_snapshot=queue_snapshot,
+            exclude_task_ids=set(resume_exclude),
+            list_pending_fn=raw_list_pending,
         )
         result.outcomes.append(outcome)
         session_completed_ids.append(outcome.task_id)
         result.completed_cycles += 1
         cycles_remaining -= 1
         cycle_index += 1
+        # Persist right after the store says ``done`` (reconciled inside the
+        # cycle) so a later hard kill cannot lose or invent completed ids.
+        if not config.dry_run:
+            _persist_run_history(
+                config,
+                completed_task_ids=[item.task_id for item in result.outcomes],
+                prior_completed_task_ids=prior_completed_task_ids,
+            )
 
     tracker.mark_completed()
     if result.completed_cycles > 0 and not config.dry_run:

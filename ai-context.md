@@ -6,7 +6,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - **Implementation sessions:** follow **Implementation Phase Rules** below only. Do not apply update-phase work.
 - **Update sessions:** follow **Update Phase Rules** below only when you receive the update handover prompt.
 - Only do the task specified; do not start the next task or go over scope.
-- Run `python -m pytest` after code changes to verify tests pass.
+- **Test policy:** targeted tests for what you changed first; the full `python -m pytest` **at most once** per cycle, at the end of implementation, within the handover's **Test & Resource Budget**. Never in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
 - Follow existing code patterns and conventions.
 - Use Context7 MCP to fetch library documentation when needed (resolve library ID first, then fetch docs). Task queue operations use **`cyclopsctl tasks` CLI only**.
 
@@ -32,7 +32,7 @@ See `docs/runtime/run-history.md`, `docs/runtime/cycle-orchestration.md`, and `d
 When working from **`current-handover-prompt.md`** (the normal case for every cyclopsctl task cycle):
 
 - **DO:** Implement and test only the current parent task described in the handover.
-- **DO:** Run `python -m pytest` before finishing; meet the task test strategy.
+- **DO:** Meet the task Test Strategy within the handover's **Test & Resource Budget**; run `python -m pytest` once before finishing. Anything under "Manual Verification" is for a human — skip it.
 - **DO NOT:** Read `prd.md` during cyclopsctl cycles — task scope, details, and test strategy are already in this handover.
 - **DO NOT:** Mark tasks done or change task status during implementation.
 - **DO NOT:** Run `cyclopsctl tasks next`, rewrite `current-handover-prompt.md`, or edit `ai-context.md`.
@@ -49,18 +49,19 @@ Task completion (`cyclopsctl tasks set-status`) and all documentation updates ha
 When `update-handover-prompt.md` is provided (after implementation in the same agent session):
 
 - **DO:** Follow every step in `update-handover-prompt.md`.
-- **DO:** Use `cyclopsctl tasks list pending` and pick the **lowest numeric parent id** for the next handover — not `cyclopsctl tasks next` (priority can skip ahead).
-- **DO:** Rewrite `current-handover-prompt.md` for the **next** task (this is the only time that file may change).
-- **DO:** Update `ai-context.md` as **additive whole-project memory** per `update-handover-prompt.md` step 2 (key facts only, not a changelog; never clear prior-phase facts unless obsolete/wrong; soft target ≤ ~1000 lines).
+- **DO:** Mark the current task done, update docs, and append durable facts with `cyclopsctl memory add`.
+- **DO NOT:** Rewrite `current-handover-prompt.md`. Cyclopsctl writes the next handover from `cyclopsctl tasks next` after the update phase.
+- **DO NOT:** Edit the legacy `## Project Memory` section or add filler "no new project memory" lines. Facts live in `.cyclopsctl/memory/facts.jsonl` and are injected for the current task.
+- **DO NOT:** Re-run `python -m pytest` or any test suite in the update phase; it ran once during implementation.
 - **DO NOT:** Rewrite `ai-context.md` from scratch or treat it as phase-only context.
-- **DO NOT:** Re-implement or extend the task you just finished unless tests are broken.
+- **DO NOT:** Re-implement or extend the task you just finished.
 
 ## Handover Files
 | File | Who may edit | When |
 |------|----------------|------|
-| `current-handover-prompt.md` | Update-phase agent only | After implementation, when `update-handover-prompt.md` is sent |
+| `current-handover-prompt.md` | Cyclopsctl | After the update phase, from `tasks next` |
 | `update-handover-prompt.md` | Human / template only | Never edited by agents |
-| `ai-context.md` | Update-phase agent only | Every update phase — additive whole-project memory (see `update-handover-prompt.md` step 2) |
+| `ai-context.md` | Update-phase agent only | Rules and architecture stay here; durable facts go to `.cyclopsctl/memory/facts.jsonl` |
 
 The cyclopsctl **snapshots** `current-handover-prompt.md` before the update phase and **fails the run** if `# Task ID:` and content are unchanged afterward.
 
@@ -76,7 +77,7 @@ In default mode, if an implementation agent edits handover files anyway, the cyc
 ## Architecture & Data Model
 Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per cycle) → **update** (same agent) → **verify** handover advanced. Does not plan tasks, edit `tasks.json`, or rewrite handover templates.
 
-**Per-cycle flow:** **task selection** (`handover` default, or `sequential`; empty queue → successful stop) → complexity routing on selected task → selected-vs-next warning → **handover alignment** vs selected task (see `docs/workflow/handover-alignment.md`) → implementation prompt (`current_handover` + injected `ai-context.md`; cycle 1 uses handover when ready — see **Cyclopsctl prompt selection** above) → snapshot `current-handover-prompt.md` → update prompt (`update_handover` only, same session) → verify Task ID / content hash changed.
+**Per-cycle flow:** **task selection** (`handover` default, or `sequential`; both defer to dependency-aware `tasks next` when the handover task is blocked; empty queue → successful stop) → complexity routing on selected task → selected-vs-next warning → **handover alignment** vs selected task (see `docs/workflow/handover-alignment.md`) → implementation prompt (`current_handover` + `ai-context.md` without `## Project Memory` + relevant facts; cycle 1 uses handover when ready — see **Cyclopsctl prompt selection** above) → snapshot `current-handover-prompt.md` → update prompt (`update_handover` only, same session) → cyclopsctl writes the next handover from `tasks next` → verify Task ID / content hash changed.
 
 **Internal modules (target layout):**
 | Module | Role |
@@ -89,7 +90,7 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | `bootstrap` | PRD bootstrap pipeline (`cyclopsctl bootstrap`); handover sync from native task show output |
 | `project_setup` | Idempotent assess-and-setup engine: prerequisites, repair, parse/analyze gating, `last-parsed-prd.json`, launch PRD-change / new-tag flow |
 | `workflow_gen` | PRD-aware workflow file generation; staleness heuristics (`detect_stale_workflow_files`, `refresh_stale_workflow_files`); `install_cyclopsctl_cursor_rules()` for `.cursor/rules/cyclopsctl/` |
-| `task_selection` | Per-cycle task source (`handover`, `sequential`), `--task-id` pin |
+| `task_selection` | Per-cycle task source (`handover`, `sequential`), `--task-id` pin; `pending` and `in-progress` are runnable; `TaskQueueBlockedError` when nothing is runnable but pending tasks remain |
 | `models` | `Cursor.models.list()` capability discovery (Opus/Composer presets) |
 | `routing` | Complexity report lookup + model selection via `ModelRouter` |
 | `prompt` | Handover read/hash, `compose_agent_prompt` (ai-context injection) |
@@ -98,14 +99,14 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | `launcher` | Interactive pre-run setup (`cyclopsctl` / `launch`), PRD-change detection, auto handover repair, cycles-only default prompt, inferred resume/routing, `LaunchDispatch` argv assembly |
 | `alignment` | Pre-agent handover Task ID vs selected task (warn / strict) |
 | `verify` | Pre/post update snapshot compare |
-| `runner` | SDK agent lifecycle, run wait, activity stream parsing (`TodoWrite` / `todo_write` plan updates + activity lines), error handling (`AgentRunError` carries `phase`), transient-failure classification |
-| `sdk_bridge` | Windows `cursor-sdk-bridge` bootstrap (blocking discovery); installs an env-fallback default `Client` so run-scoped RPCs (`wait`/`observe`/`cancel`) authenticate |
+| `runner` | SDK agent lifecycle, run wait, activity stream parsing (`TodoWrite` / `todo_write` plan updates + activity lines), budget watchdog with tool-aware idle clock (open tool call ≠ idle), error handling (`AgentRunError` carries `phase`), transient-failure classification |
+| `sdk_bridge` | Windows `cursor-sdk-bridge` bootstrap (blocking discovery); installs an env-fallback default `Client` so run-scoped RPCs (`wait`/`observe`/`cancel`) authenticate; RPC timeout floor derived from the run budget |
 | `failure_report` | Actionable `AgentRunError` report: project-slug → local transcript path resolution, stderr report formatting |
 | `session` | New agent per implementation; same agent for update |
-| `loop` | Main cycle orchestration; optional transient retry; calls verify after each update |
+| `loop` | Main cycle orchestration; marks the task `in-progress` at cycle start; optional transient retry; calls verify after each update; update-phase budget breach degrades to orchestrator bookkeeping; refuses "queue empty" while runnable tasks remain |
 | `interrupt` | SIGINT controller, `RunInterruptedError`, exit code 130 |
-| `state` | Crash-recovery run state file, `RunStateTracker`, `cyclopsctl status` |
-| `history` | Cross-invocation run history, resume warnings, `--fresh`, `--resume` task skip (does **not** select cycle-1 prompt when handover is ready) |
+| `state` | Crash-recovery run state file (`pid`, `tag`), `RunStateTracker`, stale `running` → `interrupted` recovery at startup, `cyclopsctl status` |
+| `history` | Cross-invocation run history scoped by `tag`; reconciled against the task store at startup (queue wins, stale ids dropped); `--fresh`, `--resume` skips only ids that are `done` in the store (does **not** select cycle-1 prompt when handover is ready) |
 | `logging` | Cycle logs (text / optional durable JSONL via `--cycle-log` / `[run] cycle_log`) |
 | `tui` | Rich live dashboard (incl. stall heartbeat), launch overview, post-run summary (`RunDashboardState`, `RichCycleLogger`, `render_heartbeat`) |
 | `cli` | Default `launch`, `run`, `doctor`/`check`, `models`, `status`, `bootstrap`, `init`; `--version` from package metadata |
@@ -176,12 +177,14 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | Post-task workspace update rules | `update-handover-prompt.md` |
 | Doc map | `docs/index.md` |
 | Tasks & complexity | `.cyclopsctl/tasks/tasks.json`, `.cyclopsctl/reports/complexity-report.json` |
+| Project facts | `.cyclopsctl/memory/facts.jsonl`, `cyclopsctl memory add` / `memory list` |
 | Manual testing runbook | `docs/guides/testing-guide.md` |
 | Brownfield pytest fixtures / regression | `tests/fixtures/brownfield-*`, `tests/test_brownfield_integration.py`, `docs/testing/brownfield-regression.md` |
 | Brownfield readiness diagnostics | `src/cyclopsctl/doctor.py` (`run_brownfield_readiness_checks`), `alignment.py` (`compare_handover_to_backend_next`), `launcher.py` (`format_launch_summary_line`), `docs/testing/brownfield-readiness.md` |
 | Launch attach readiness | `project_setup.py` (`is_project_initialized_for_launch`, `handover_launch_ready`), `launcher.py` (`prepare_launch_workspace`), `docs/cli/launch-attach-readiness.md` |
 
 ## Project Memory
+- After each update phase, cyclopsctl overwrites `current-handover-prompt.md` from `tasks next`. Update agents append facts with `cyclopsctl memory add`; implementation prompts receive a capped relevant subset, not the whole fact log.
 - `TaskBackend` lives in `tasks/backend.py`; shared dataclasses in `tasks/types.py`; factory is **native-only**.
 - `tasks/store.py` owns native `.cyclopsctl/tasks/` persistence: tag-keyed `tasks.json`, tag state, complexity report paths, atomic writes via `state.write_atomic`, and `CircularDependencyError` on save.
 - `tasks/cli.py` implements native CRUD and `cyclopsctl tasks`; `NativeTaskBackend` lazy-imports `cli` to avoid circular imports.

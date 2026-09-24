@@ -15,6 +15,7 @@ from rich.table import Table
 from dataclasses import dataclass
 
 from cyclopsctl.config import resolve_project_root
+from cyclopsctl.tasks.lock import TaskStoreLockTimeout, task_store_lock
 from cyclopsctl.tasks.store import (
     TaskStore,
     TaskStoreCorruptError,
@@ -26,6 +27,13 @@ from cyclopsctl.tasks.store import (
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult, TaskShowDetail
 
 DONE_STATUS = "done"
+IN_PROGRESS_STATUS = "in-progress"
+# A cancelled dependency no longer gates its dependents; treating it as
+# unsatisfied would block the queue forever with no way to recover.
+DEPENDENCY_SATISFIED_STATUSES: frozenset[str] = frozenset({DONE_STATUS, "cancelled"})
+# Statuses ``next`` may select, in order of preference. A task left
+# ``in-progress`` by a crashed cycle is resumed before new pending work.
+NEXT_SELECTABLE_STATUSES: tuple[str, ...] = (IN_PROGRESS_STATUS, "pending")
 ALLOWED_STATUSES: frozenset[str] = frozenset(
     {
         "pending",
@@ -123,9 +131,27 @@ def _dependencies_satisfied(
         dep_task = tasks_by_id.get(dep)
         if dep_task is None:
             return False
-        if _task_status(dep_task) != DONE_STATUS:
+        if _task_status(dep_task) not in DEPENDENCY_SATISFIED_STATUSES:
             return False
     return True
+
+
+def _unsatisfied_dependencies(
+    task: dict[str, Any],
+    *,
+    tasks_by_id: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Describe each dependency that blocks ``task`` (for diagnostics)."""
+    blockers: list[str] = []
+    for dep in _dependencies(task):
+        dep_task = tasks_by_id.get(dep)
+        if dep_task is None:
+            blockers.append(f"{dep} (missing)")
+            continue
+        status = _task_status(dep_task)
+        if status not in DEPENDENCY_SATISFIED_STATUSES:
+            blockers.append(f"{dep} ({status})")
+    return blockers
 
 
 def _summary_task_dict(task: dict[str, Any]) -> dict[str, Any]:
@@ -234,6 +260,7 @@ def _task_show_detail(task: dict[str, Any]) -> TaskShowDetail:
     description = task.get("description")
     details = task.get("details")
     test_strategy = task.get("testStrategy")
+    manual_verification = task.get("manualVerification")
     status = task.get("status")
     priority = task.get("priority")
 
@@ -247,6 +274,11 @@ def _task_show_detail(task: dict[str, Any]) -> TaskShowDetail:
         dependencies=tuple(_dependencies(task)),
         status=str(status) if status is not None else None,
         complexity=complexity,
+        manual_verification=(
+            str(manual_verification).strip()
+            if manual_verification is not None and str(manual_verification).strip()
+            else None
+        ),
     )
 
 
@@ -292,28 +324,109 @@ def list_pending_task_results(
     return [task_to_next_result(task, tag=active_tag) for task in tasks]
 
 
+def pending_task_dependencies_satisfied(
+    project_root: Path,
+    task_id: int,
+    *,
+    tag: str | None = None,
+) -> bool:
+    """Return whether a stored task's dependencies are all done.
+
+    Missing storage or an unknown task is treated as satisfied so callers that
+    only have a handover id can still select it.
+    """
+    try:
+        store = TaskStore(project_root.resolve())
+        _active_tag, tasks = _load_tag_tasks(store, tag)
+    except (TaskStoreNotFoundError, TasksCliError):
+        return True
+    task = _find_task(tasks, str(task_id))
+    if task is None:
+        return True
+    return _dependencies_satisfied(task, tasks_by_id=_tasks_by_id(tasks))
+
+
 def get_next_task(
     project_root: Path,
     *,
     tag: str | None = None,
+    exclude_task_ids: set[int] | None = None,
 ) -> NextTaskLookup:
-    """Return the lowest pending task whose dependencies are all done."""
+    """Return the next runnable task.
+
+    Preference order: the lowest ``in-progress`` task (resume work a crashed
+    cycle left behind), then the lowest ``pending`` task. Dependencies count as
+    satisfied when ``done`` or ``cancelled``. When nothing is eligible the
+    returned lookup carries a ``reason`` describing why.
+    """
     store = TaskStore(project_root.resolve())
     active_tag, tasks = _load_tag_tasks(store, tag)
     indexed = _tasks_by_id(tasks)
-    eligible = [
-        task
-        for task in tasks
-        if isinstance(task, dict)
-        and _task_status(task) == "pending"
-        and _dependencies_satisfied(task, tasks_by_id=indexed)
+    exclude = exclude_task_ids or set()
+    records = [task for task in tasks if isinstance(task, dict)]
+
+    for status in NEXT_SELECTABLE_STATUSES:
+        eligible = [
+            task
+            for task in records
+            if _task_status(task) == status
+            and _numeric_id(task) not in exclude
+            and _dependencies_satisfied(task, tasks_by_id=indexed)
+        ]
+        if eligible:
+            selected = min(eligible, key=_numeric_id)
+            return NextTaskLookup.from_task(
+                task_to_next_result(selected, tag=active_tag),
+                tag=active_tag,
+            )
+
+    return _explain_empty_next(records, tasks_by_id=indexed, exclude=exclude, tag=active_tag)
+
+
+def _explain_empty_next(
+    records: list[dict[str, Any]],
+    *,
+    tasks_by_id: dict[str, dict[str, Any]],
+    exclude: set[int],
+    tag: str,
+) -> NextTaskLookup:
+    """Build an empty lookup whose ``reason`` says why nothing is runnable."""
+    if not records:
+        return NextTaskLookup.empty(tag=tag, reason=f"no tasks in tag {tag!r}")
+
+    selectable = [t for t in records if _task_status(t) in NEXT_SELECTABLE_STATUSES]
+    if not selectable:
+        counts: dict[str, int] = {}
+        for task in records:
+            counts[_task_status(task)] = counts.get(_task_status(task), 0) + 1
+        summary = ", ".join(f"{count} {status}" for status, count in sorted(counts.items()))
+        return NextTaskLookup.empty(
+            tag=tag, reason=f"no pending or in-progress tasks in tag {tag!r} ({summary})"
+        )
+
+    excluded = [t for t in selectable if _numeric_id(t) in exclude]
+    blocked = [
+        t
+        for t in selectable
+        if _numeric_id(t) not in exclude
+        and not _dependencies_satisfied(t, tasks_by_id=tasks_by_id)
     ]
-    if not eligible:
-        return NextTaskLookup.empty(tag=active_tag)
-    selected = min(eligible, key=_numeric_id)
-    return NextTaskLookup.from_task(
-        task_to_next_result(selected, tag=active_tag),
-        tag=active_tag,
+    parts: list[str] = []
+    if blocked:
+        described = "; ".join(
+            f"task {_numeric_id(t)} waits on "
+            + ", ".join(_unsatisfied_dependencies(t, tasks_by_id=tasks_by_id))
+            for t in sorted(blocked, key=_numeric_id)[:5]
+        )
+        parts.append(f"{len(blocked)} blocked by unsatisfied dependencies ({described})")
+    if excluded:
+        ids = ", ".join(str(_numeric_id(t)) for t in sorted(excluded, key=_numeric_id))
+        parts.append(f"{len(excluded)} excluded by the caller (ids: {ids})")
+    reason = "; ".join(parts) if parts else "no eligible task"
+    return NextTaskLookup.empty(
+        tag=tag,
+        reason=reason,
+        blocked_task_ids=tuple(sorted(_numeric_id(t) for t in blocked)),
     )
 
 
@@ -366,26 +479,29 @@ def set_task_status(
         )
 
     store = TaskStore(project_root.resolve())
-    active_tag, tasks = _load_tag_tasks(store, tag)
-    task = _find_task(tasks, task_id)
-    if task is None:
-        raise TasksCliError(f"task not found: {task_id}")
-
-    updated = dict(task)
-    updated["status"] = normalized_status
-    updated["updatedAt"] = _utc_timestamp()
-
-    replaced: list[dict[str, Any]] = []
-    normalized_id = str(task_id).strip()
-    for item in tasks:
-        if str(_numeric_id(item)) == normalized_id:
-            replaced.append(updated)
-        else:
-            replaced.append(item)
-
+    # Hold the advisory lock across load → modify → save so a concurrent
+    # set-status (agent shell vs orchestrator) cannot drop either update.
     try:
-        store.save_tag_tasks(replaced, tag=active_tag, merge=True)
-    except (TaskStoreCorruptError, TaskStoreValidationError) as exc:
+        with task_store_lock(store.tasks_path):
+            active_tag, tasks = _load_tag_tasks(store, tag)
+            task = _find_task(tasks, task_id)
+            if task is None:
+                raise TasksCliError(f"task not found: {task_id}")
+
+            updated = dict(task)
+            updated["status"] = normalized_status
+            updated["updatedAt"] = _utc_timestamp()
+
+            replaced: list[dict[str, Any]] = []
+            normalized_id = str(task_id).strip()
+            for item in tasks:
+                if str(_numeric_id(item)) == normalized_id:
+                    replaced.append(updated)
+                else:
+                    replaced.append(item)
+
+            store.save_tag_tasks(replaced, tag=active_tag, merge=True)
+    except (TaskStoreCorruptError, TaskStoreValidationError, TaskStoreLockTimeout) as exc:
         raise TasksCliError(str(exc)) from exc
 
 
@@ -420,6 +536,8 @@ def format_next_json(lookup: NextTaskLookup) -> str:
         }
     else:
         payload["task"] = None
+        payload["reason"] = lookup.reason
+        payload["blocked_task_ids"] = list(lookup.blocked_task_ids)
     return json.dumps(payload, indent=2)
 
 
@@ -512,7 +630,10 @@ def format_list_plain(
 def format_next_plain(lookup: NextTaskLookup) -> str:
     if not lookup.found or lookup.task is None:
         tag = lookup.tag or "master"
-        return f"No eligible next task for tag {tag!r}."
+        message = f"No eligible next task for tag {tag!r}."
+        if lookup.reason:
+            message += f" Reason: {lookup.reason}"
+        return message
     task = lookup.task
     return f"Next task: {task.task_id} — {task.title} [{task.status}]"
 

@@ -261,7 +261,8 @@ def test_analyze_complexity_skips_when_report_exists(
     monkeypatch.setenv("CURSOR_API_KEY", "test-key")
     ensure_native_layout(project_root)
     store = TaskStore(project_root, backend="native")
-    store.save_tag_tasks([_sample_task(1)], tag="master", merge=True)
+    # A scored task (backfilled complexity) plus an existing report -> skip.
+    store.save_tag_tasks([{**_sample_task(1), "complexity": 6}], tag="master", merge=True)
     existing = build_complexity_report([_analysis_item(1, score=6)])
     store.save_complexity_report(existing)
 
@@ -278,6 +279,40 @@ def test_analyze_complexity_skips_when_report_exists(
     assert ran is False
     assert agents == []
     assert store.load_complexity_report() == existing
+
+
+def test_analyze_complexity_reruns_when_tag_has_unscored_tasks(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A report left by another tag (colliding ids) must not suppress analysis."""
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    ensure_native_layout(project_root)
+    store = TaskStore(project_root, backend="native")
+    store.save_tag_tasks([_sample_task(1)], tag="phase-2", merge=True)
+    stale = build_complexity_report([_analysis_item(1, score=9)])
+    store.save_complexity_report(stale)  # global file from an earlier tag
+
+    fake_create, fake_send, agents, _prompts = _make_sdk_mocks(
+        [json.dumps({"complexityAnalysis": [_analysis_item(1, score=3)]})]
+    )
+
+    ran = analyze_complexity_with_cursor(
+        project_root,
+        tag="phase-2",
+        config=AnalyzeComplexityConfig(analyze_model="composer-2.5"),
+        create_agent=fake_create,
+        send_fn=fake_send,
+    )
+
+    assert ran is True
+    per_tag = store.tag_complexity_report_path("phase-2")
+    assert per_tag.is_file()
+    assert json.loads(per_tag.read_text(encoding="utf-8"))["complexityAnalysis"][0]["complexityScore"] == 3
+    # global mirror follows the most recently analyzed tag
+    assert store.load_complexity_report()["complexityAnalysis"][0]["complexityScore"] == 3
+    # per-tag path is now preferred for that tag
+    assert store.complexity_report_path(tag="phase-2") == per_tag
 
 
 def test_analyze_complexity_skip_analyze_flag(

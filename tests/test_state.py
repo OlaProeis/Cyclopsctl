@@ -60,6 +60,32 @@ def test_write_atomic_creates_file(project_root: Path):
     path = project_root / ".cyclopsctl" / "state.json"
     write_atomic(path, '{"ok": true}')
     assert path.read_text(encoding="utf-8") == '{"ok": true}'
+    assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_write_atomic_replaces_existing_file(project_root: Path):
+    path = project_root / ".cyclopsctl" / "state.json"
+    write_atomic(path, "original")
+    write_atomic(path, "replaced")
+    assert path.read_text(encoding="utf-8") == "replaced"
+    assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_write_atomic_keeps_destination_when_replace_fails(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    path = project_root / ".cyclopsctl" / "state.json"
+    write_atomic(path, "original")
+
+    def fail_replace(self: Path, target: Path) -> Path:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        write_atomic(path, "new")
+    assert path.read_text(encoding="utf-8") == "original"
+    assert list(path.parent.glob("*.tmp")) == []
 
 
 def test_write_read_clear_lifecycle(project_root: Path):

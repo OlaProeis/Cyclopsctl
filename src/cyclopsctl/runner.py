@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -12,7 +14,15 @@ from typing import Any
 
 from cursor_sdk import Agent, CursorAgentError, LocalAgentOptions, ModelSelection, RunResult
 
+from cyclopsctl.budget import RunBudget
+
 logger = logging.getLogger(__name__)
+
+# How often the budget watchdog wakes up while the run worker thread blocks in
+# the activity stream / ``run.wait()``. Also bounds how quickly a Ctrl+C is
+# honored on Windows, where a blocking socket read defers signal delivery.
+BUDGET_POLL_SECONDS = 1.0
+StopRequestedFn = Callable[[], bool]
 
 DEFAULT_ACTIVITY_FILE_MAX_LEN = 48
 DEFAULT_ACTIVITY_SUMMARY_MAX_LEN = 60
@@ -124,6 +134,9 @@ class AgentRunError(RuntimeError):
         phase: str | None = None,
         cause: BaseException | None = None,
         same_agent_continued: bool = False,
+        budget_exceeded: bool = False,
+        interrupted: bool = False,
+        work_in_progress: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
@@ -143,6 +156,18 @@ class AgentRunError(RuntimeError):
         # empty-detail run error. Fresh-agent cycle retry is then skipped for
         # productive mid-work drops (long test suites / last agent output).
         self.same_agent_continued = same_agent_continued
+        # The orchestrator cancelled the run because a wall-clock or idle
+        # budget was exceeded. Never retried, never continued: the task is
+        # left pending and a runtime fact records what happened.
+        self.budget_exceeded = budget_exceeded
+        # The orchestrator cancelled the run because the operator requested a
+        # stop (SIGINT). The loop converts this into ``RunInterruptedError``.
+        self.interrupted = interrupted
+        # Set by the loop after the failure: did the working tree change since
+        # the cycle started? ``True`` means the agent was mid-work when the run
+        # dropped, so a fresh agent would redo (and likely re-trigger) that
+        # work. ``None`` means unknown (no git).
+        self.work_in_progress = work_in_progress
 
 
 @dataclass(frozen=True)
@@ -590,17 +615,65 @@ def iter_run_activity_events(run: Any) -> Iterator[Any]:
     yield  # pragma: no cover - makes this an Iterator for type checkers
 
 
+_TOOL_CALL_STARTED_UPDATE_TYPES = frozenset({"tool-call-started", "partial-tool-call"})
+_TOOL_CALL_COMPLETED_UPDATE_TYPES = frozenset({"tool-call-completed"})
+_TOOL_CALL_RUNNING_STATUSES = frozenset({"running", "started", "pending", ""})
+
+
+def classify_tool_call_event(event: Any) -> str | None:
+    """Return ``"started"`` / ``"completed"`` for tool-call events, else ``None``.
+
+    Used by the idle watchdog: a shell command that runs for 40 minutes emits
+    one *started* event and then nothing until it returns, which is not the
+    same as an agent that stopped doing anything.
+    """
+    sdk_message = getattr(event, "sdk_message", None)
+    if sdk_message is not None:
+        return classify_tool_call_event(sdk_message)
+
+    interaction_update = getattr(event, "interaction_update", None)
+    if interaction_update is not None:
+        update_type = str(getattr(interaction_update, "type", ""))
+        if update_type in _TOOL_CALL_STARTED_UPDATE_TYPES:
+            return "started"
+        if update_type in _TOOL_CALL_COMPLETED_UPDATE_TYPES:
+            return "completed"
+        return None
+
+    if isinstance(event, Mapping):
+        if _string_field(event, "type") != "tool_call":
+            return None
+        status = _string_field(event, "status").lower()
+    else:
+        if str(getattr(event, "type", "")) != "tool_call":
+            return None
+        status = str(getattr(event, "status", "") or "").lower()
+    if status in _TOOL_CALL_RUNNING_STATUSES:
+        return "started"
+    return "completed"
+
+
+EventCallback = Callable[[Any], None]
+
+
 def consume_run_activity(
     run: Any,
     on_activity: ActivityCallback,
     *,
     on_plan_update: PlanUpdateCallback | None = None,
+    on_event: EventCallback | None = None,
 ) -> None:
-    """Push formatted activity lines and optional plan updates from ``run``."""
+    """Push formatted activity lines and optional plan updates from ``run``.
+
+    ``on_event`` receives every raw stream event before formatting (used by
+    the budget watchdog to track activity and open tool calls).
+    """
     if not run_has_activity_stream(run):
         return
     try:
         for event in iter_run_activity_events(run):
+            if on_event is not None:
+                on_event(event)
             if on_plan_update is not None:
                 plan_update = parse_todo_write_from_event(event)
                 if plan_update is not None:
@@ -644,6 +717,182 @@ def create_local_agent(
     return agent
 
 
+def cancel_run(run: Any) -> bool:
+    """Best-effort ``run.cancel()``; returns whether the RPC was attempted."""
+    cancel = getattr(run, "cancel", None)
+    if not callable(cancel):
+        return False
+    try:
+        cancel()
+    except Exception:
+        logger.debug("run.cancel() failed", exc_info=True)
+        return False
+    return True
+
+
+class _ActivityClock:
+    """Thread-safe timestamp of the last observed stream event.
+
+    While a tool call is open (started, not yet completed) the run is *busy*,
+    not idle: a long ``cargo test`` or VM build produces no stream events until
+    it returns. ``idle_seconds`` reports ``0`` in that window so only the
+    wall-clock deadline bounds it.
+    """
+
+    def __init__(self) -> None:
+        self._last = time.monotonic()
+        self._tool_in_flight = False
+        self._lock = threading.Lock()
+
+    def touch(self) -> None:
+        with self._lock:
+            self._last = time.monotonic()
+            self._tool_in_flight = False
+
+    def observe(self, event: Any) -> None:
+        kind = classify_tool_call_event(event)
+        with self._lock:
+            self._last = time.monotonic()
+            if kind == "started":
+                self._tool_in_flight = True
+            elif kind == "completed":
+                self._tool_in_flight = False
+            # Any other event (text, thinking, status) also means the tool
+            # result must have arrived; treat it as idle-eligible again.
+            else:
+                self._tool_in_flight = False
+
+    @property
+    def tool_in_flight(self) -> bool:
+        with self._lock:
+            return self._tool_in_flight
+
+    def idle_seconds(self) -> float:
+        with self._lock:
+            if self._tool_in_flight:
+                return 0.0
+            return time.monotonic() - self._last
+
+
+def _stream_then_wait(
+    run: Any,
+    *,
+    wait_fn: WaitFn | None,
+    on_activity: ActivityCallback | None,
+    on_plan_update: PlanUpdateCallback | None,
+    on_event: EventCallback | None = None,
+) -> RunResult:
+    """Drain the activity stream (if any) and then wait for the terminal result."""
+    if on_activity is not None or on_plan_update is not None or on_event is not None:
+        consume_run_activity(
+            run,
+            on_activity or (lambda _line: None),
+            on_plan_update=on_plan_update,
+            on_event=on_event,
+        )
+    return wait_fn(run) if wait_fn is not None else run.wait()
+
+
+def _wait_with_watchdog(
+    run: Any,
+    *,
+    agent_id: str,
+    run_id: str,
+    phase: str,
+    wait_fn: WaitFn | None,
+    on_activity: ActivityCallback | None,
+    on_plan_update: PlanUpdateCallback | None,
+    budget: RunBudget | None,
+    stop_requested: StopRequestedFn | None,
+    poll_seconds: float = BUDGET_POLL_SECONDS,
+) -> RunResult:
+    """Run the stream + wait on a worker thread while enforcing budgets.
+
+    The main thread wakes every ``poll_seconds`` to check the wall-clock
+    deadline, the idle window (time since the last stream event), and the
+    operator stop flag. On a breach it cancels the run and raises an
+    ``AgentRunError`` that carries a non-empty ``result_detail`` (so the
+    retry/continue logic never treats it as a transient drop).
+    """
+    clock = _ActivityClock()
+    outcome: dict[str, Any] = {}
+    track_idle = budget is not None and budget.idle_seconds is not None
+
+    def _worker() -> None:
+        try:
+            outcome["result"] = _stream_then_wait(
+                run,
+                wait_fn=wait_fn,
+                on_activity=on_activity,
+                on_plan_update=on_plan_update,
+                # Only drain the stream for the clock when idle is enforced;
+                # otherwise keep the previous behaviour (no stream consumption
+                # unless a caller asked for activity).
+                on_event=clock.observe if track_idle else None,
+            )
+        except BaseException as exc:  # propagate to the main thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f"cyclopsctl-{phase}-wait",
+        daemon=True,
+    )
+    started = time.monotonic()
+    thread.start()
+
+    while True:
+        thread.join(poll_seconds)
+        if not thread.is_alive():
+            break
+        reason: str | None = None
+        budget_exceeded = False
+        interrupted = False
+        if stop_requested is not None and stop_requested():
+            reason = f"interrupted by operator during the {phase} phase"
+            interrupted = True
+        elif (
+            budget is not None
+            and budget.deadline_seconds is not None
+            and time.monotonic() - started > budget.deadline_seconds
+        ):
+            reason = budget.deadline_reason()
+            budget_exceeded = True
+        elif (
+            budget is not None
+            and budget.idle_seconds is not None
+            and clock.idle_seconds() > budget.idle_seconds
+        ):
+            reason = budget.idle_reason()
+            budget_exceeded = True
+        if reason is None:
+            continue
+        cancelled = cancel_run(run)
+        logger.warning(
+            "Cancelling %s run %s (agent=%s): %s (cancel_rpc=%s)",
+            phase,
+            run_id,
+            agent_id,
+            reason,
+            cancelled,
+        )
+        raise AgentRunError(
+            f"{phase} run cancelled: agent={agent_id} run={run_id}: {reason}",
+            kind=RunFailureKind.RUN,
+            exit_code=RUN_FAILURE_EXIT_CODE,
+            agent_id=agent_id,
+            run_id=run_id,
+            result_detail=reason,
+            phase=phase,
+            budget_exceeded=budget_exceeded,
+            interrupted=interrupted,
+        )
+
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
+
+
 def send_and_wait(
     agent: Agent,
     prompt: str,
@@ -653,6 +902,9 @@ def send_and_wait(
     wait_fn: WaitFn | None = None,
     on_activity: ActivityCallback | None = None,
     on_plan_update: PlanUpdateCallback | None = None,
+    budget: RunBudget | None = None,
+    stop_requested: StopRequestedFn | None = None,
+    on_run_started: Callable[[Any], None] | None = None,
 ) -> SendRunResult:
     """
     Send ``prompt`` unchanged and wait synchronously for terminal status.
@@ -660,6 +912,11 @@ def send_and_wait(
     Raises ``AgentRunError`` with ``RunFailureKind.STARTUP`` for
     ``CursorAgentError`` (auth/config/network) and ``RunFailureKind.RUN``
     when ``result.status == "error"``.
+
+    When ``budget`` has any limit or ``stop_requested`` is given, the wait
+    runs on a worker thread under a watchdog (see ``_wait_with_watchdog``).
+    ``on_run_started`` receives the live ``Run`` handle right after ``send``
+    so callers (interrupt controller) can cancel it.
     """
     try:
         run = send_fn(agent, prompt) if send_fn is not None else agent.send(prompt)
@@ -674,14 +931,29 @@ def send_and_wait(
         ) from exc
 
     run_id = getattr(run, "id", None) or getattr(run, "run_id", "unknown")
-    if on_activity is not None or on_plan_update is not None:
-        consume_run_activity(
-            run,
-            on_activity or (lambda _line: None),
-            on_plan_update=on_plan_update,
-        )
+    if on_run_started is not None:
+        on_run_started(run)
+    use_watchdog = (budget is not None and budget.enabled) or stop_requested is not None
     try:
-        result = wait_fn(run) if wait_fn is not None else run.wait()
+        if use_watchdog:
+            result = _wait_with_watchdog(
+                run,
+                agent_id=agent.agent_id,
+                run_id=run_id,
+                phase=phase,
+                wait_fn=wait_fn,
+                on_activity=on_activity,
+                on_plan_update=on_plan_update,
+                budget=budget,
+                stop_requested=stop_requested,
+            )
+        else:
+            result = _stream_then_wait(
+                run,
+                wait_fn=wait_fn,
+                on_activity=on_activity,
+                on_plan_update=on_plan_update,
+            )
     except CursorAgentError as exc:
         raise AgentRunError(
             f"{phase} wait failed for run {run_id}: {exc}",
@@ -806,6 +1078,8 @@ def should_retry_with_composer_after_opus_failure(exc: AgentRunError) -> bool:
     """
     if exc.kind != RunFailureKind.RUN:
         return False
+    if exc.budget_exceeded or exc.interrupted:
+        return False
     detail = exc.result_detail or str(exc)
     return is_opus_billing_failure(detail)
 
@@ -860,7 +1134,15 @@ def looks_like_productive_run_drop(exc: AgentRunError) -> bool:
     full ``cargo test`` / e2e suite) and frequently re-triggers the same
     host drop or OOM. Same-agent continue is the recovery; if that also
     fails, stop and let the operator relaunch.
+
+    The authoritative signal is ``exc.work_in_progress`` (git working tree
+    changed since cycle start, set by the loop). The text hints below remain
+    as a fallback for projects without git.
     """
+    if exc.work_in_progress is True:
+        return True
+    if exc.work_in_progress is False:
+        return False
     haystack = " ".join(
         part
         for part in (
@@ -888,16 +1170,21 @@ def is_transient_agent_failure(exc: BaseException) -> bool:
 
     Not retried:
 
-    - Run failures that carry an SDK detail (e.g. billing/credits).
-    - Empty-detail run errors after a same-agent continue already ran **and**
-      the diagnostic shows the agent was mid-work (test suite / last prose).
-      Another fresh agent would repeat that work and often OOM again.
+    - Run failures that carry an SDK detail (e.g. billing/credits, budget).
+    - Empty-detail run errors when the agent was already mid-work (working
+      tree changed since cycle start, or the diagnostic shows a test suite /
+      last prose). The same-agent continue already ran; another fresh agent
+      would repeat that work and often OOM again.
     - Non-agent errors.
     """
     if not isinstance(exc, AgentRunError):
         return False
+    if exc.budget_exceeded or exc.interrupted:
+        return False
     if exc.kind == RunFailureKind.RUN:
         if (exc.result_detail or "").strip():
+            return False
+        if exc.work_in_progress is True:
             return False
         if exc.same_agent_continued and looks_like_productive_run_drop(exc):
             return False
@@ -910,6 +1197,21 @@ def is_transient_agent_failure(exc: BaseException) -> bool:
     if isinstance(cause, CursorAgentError):
         return is_transient_cursor_agent_error(cause)
     return False
+
+
+# Fresh-agent attempts allowed for an errored run with no SDK detail: the
+# original plus one retry. Such drops rarely resolve on a third identical
+# attempt, and each attempt may re-run the whole test suite.
+MAX_EMPTY_DETAIL_RUN_ATTEMPTS = 2
+
+
+def is_empty_detail_run_failure(exc: BaseException) -> bool:
+    """``status == "error"`` with no SDK ``result`` (an infrastructure-style drop)."""
+    return (
+        isinstance(exc, AgentRunError)
+        and exc.kind == RunFailureKind.RUN
+        and not (exc.result_detail or "").strip()
+    )
 
 
 def retry_delay_seconds(
@@ -933,9 +1235,15 @@ def should_retry_transient_failure(
     failed_attempt: int,
     max_attempts: int,
 ) -> bool:
-    """Whether to sleep and retry after ``exc`` on the current cycle."""
+    """Whether to sleep and retry after ``exc`` on the current cycle.
+
+    Empty-detail run drops are capped at ``MAX_EMPTY_DETAIL_RUN_ATTEMPTS``
+    total attempts regardless of ``max_attempts``.
+    """
     if not retry_on_transient:
         return False
     if failed_attempt >= max_attempts:
+        return False
+    if is_empty_detail_run_failure(exc) and failed_attempt >= MAX_EMPTY_DETAIL_RUN_ATTEMPTS:
         return False
     return is_transient_agent_failure(exc)

@@ -6,6 +6,7 @@
 
 - **Path:** `CyclopsctlConfig.complexity_report` (default `.cyclopsctl/reports/complexity-report.json`).
 - **`load_complexity_report(path)`** — reads JSON; returns empty scores if the file is missing or invalid.
+- **`inspect_complexity_report(path)`** — same scores plus `problem` of `missing` or `invalid`. When the active tag has tasks, `run_cycles` logs that problem once and shows it on the dashboard. Routing still falls back to Composer. A project with no tasks stays quiet.
 - **`parse_complexity_payload`** — builds `taskId` → `complexityScore` from `complexityAnalysis` (parent task ids only).
 
 ## Default routing (no `[routing]` rules)
@@ -34,7 +35,7 @@ Copy from `cyclopsctl.toml.example`. Loaded into `CyclopsctlConfig.routing` via 
 | `grok_tier` | `"standard"` (default), `"fast"`, or explicit model id |
 | `fable_enabled` | `false` forces fallback for high-complexity Fable rules / default band |
 | `opus_enabled` | `false` disables Opus when a custom rule selects Opus |
-| `rules_file` | Optional JSON file with `rules` / `fallback` keys (merged with inline TOML) |
+| `rules_file` | Optional JSON file with `rules` / `fallback` keys (merged with inline TOML; inline keys win). File rules are re-serialized to plain tables before the merged config is validated |
 | `[[routing.rules]]` | Score bands: `min_score`, `max_score`, `model` |
 | `[routing.fallback]` | `model` and/or `missing_score` for unmatched or missing scores |
 

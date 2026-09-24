@@ -83,8 +83,21 @@ def resolve_task_backend(
     *,
     project_root: Path | None = None,
 ) -> TaskBackendKind:
-    """Resolve backend; always native."""
-    _ = (cli, file_cfg, project_root)
+    """Resolve backend; always native.
+
+    Explicit values are still validated so a typo (or a legacy value such as
+    ``"taskmaster"``) fails loudly instead of being silently ignored.
+    """
+    _ = project_root
+    explicit = cli.get("task_backend")
+    if explicit is None:
+        tasks_section = file_cfg.get("tasks")
+        if isinstance(tasks_section, dict):
+            explicit = tasks_section.get("backend")
+    if explicit is None:
+        explicit = file_cfg.get("task_backend")
+    if explicit is not None:
+        return normalize_task_backend(str(explicit))
     return DEFAULT_TASK_BACKEND
 
 

@@ -139,6 +139,35 @@ class WorkflowRefreshResult:
 
     updated_paths: tuple[str, ...]
     skipped_paths: tuple[str, ...]
+    # ``<file>.bak`` copies written before each overwrite (same order as
+    # ``updated_paths``).
+    backup_paths: tuple[str, ...] = ()
+    # Stale-looking files left alone because they do not appear to be
+    # cyclopsctl-generated (use ``--force-workflow`` to overwrite).
+    foreign_paths: tuple[str, ...] = ()
+
+
+WORKFLOW_BACKUP_SUFFIX = ".bak"
+
+# Files whose *name* is generic enough that a user may own one for another
+# tool. ``update-handover-prompt.md`` is a cyclopsctl artifact by name and is
+# not checked.
+FOREIGN_CHECK_RELATIVE_PATHS: frozenset[str] = frozenset({"ai-context.md"})
+
+
+def workflow_backup_path(target: Path) -> Path:
+    return target.with_name(target.name + WORKFLOW_BACKUP_SUFFIX)
+
+
+def looks_cyclopsctl_generated(content: str) -> bool:
+    """Heuristic: every bundled workflow template mentions cyclopsctl or handover.
+
+    A file with neither marker is most likely user-authored for another tool
+    and must not be replaced by a refresh, even if it trips the staleness
+    heuristics (which were designed for *older cyclopsctl* output).
+    """
+    lowered = content.lower()
+    return "cyclopsctl" in lowered or "handover" in lowered
 
 
 def _read_text(path: Path) -> str:
@@ -492,6 +521,47 @@ def _generic_stub_content(relative_path: str) -> str:
     return _read_text(stub_path)
 
 
+_TEST_NEGATION_RE = re.compile(
+    r"\b(not|never|don'?t|do\s+not|without|skip(?:ped)?|already\s+ran)\b",
+    re.IGNORECASE,
+)
+# Characters that glue a match into a larger path/identifier token
+# (``pytest-of-user``, ``/pytest/``, ``my_pytest``): not a command.
+_TOKEN_GLUE = set("/\\-_.")
+
+
+def _line_mentions_test_command(line: str) -> bool:
+    for pattern, _label in TEST_CMD_PATTERNS:
+        for match in pattern.finditer(line):
+            before = line[match.start() - 1] if match.start() > 0 else ""
+            after = line[match.end()] if match.end() < len(line) else ""
+            if before in _TOKEN_GLUE or after in _TOKEN_GLUE:
+                continue
+            return True
+    return False
+
+
+def update_prompt_runs_tests(content: str) -> bool:
+    """Return True when an update prompt tells the agent to run a test command.
+
+    Older generated ``update-handover-prompt.md`` files carried a checklist
+    item such as ``- [ ] cargo test passes``. On large projects that re-runs a
+    30-60 minute suite inside the 20-minute update budget and the phase is
+    cancelled. A test command on a line that also negates it ("was **not**
+    re-run", "do not run") is the current template and is fine.
+    """
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not _line_mentions_test_command(line):
+            continue
+        if _TEST_NEGATION_RE.search(line):
+            continue
+        return True
+    return False
+
+
 def workflow_file_staleness_reasons(content: str, relative_path: str) -> tuple[str, ...]:
     """Return human-readable staleness reasons for a workflow file."""
     if relative_path not in WORKFLOW_STALENESS_RELATIVE_PATHS:
@@ -511,6 +581,15 @@ def workflow_file_staleness_reasons(content: str, relative_path: str) -> tuple[s
             reasons.append("missing cyclopsctl tasks CLI references")
         if not CYCLOPSCTL_SET_STATUS_RE.search(content):
             reasons.append("missing cyclopsctl tasks set-status command")
+        if "lowest numeric" in content.lower():
+            reasons.append(
+                "selects the lowest numeric task id instead of cyclopsctl tasks next"
+            )
+        if update_prompt_runs_tests(content):
+            reasons.append(
+                "runs the test suite in the update phase (tests belong to "
+                "implementation only; the update phase has a short time budget)"
+            )
     elif relative_path == "current-handover-prompt.md":
         return tuple(reasons)
 
@@ -815,6 +894,10 @@ def refresh_stale_workflow_files(config: WorkflowGenConfig) -> WorkflowRefreshRe
 
     Non-stale files are preserved even when customized. Never writes
     ``current-handover-prompt.md``.
+
+    Safety: every overwritten file is first copied to ``<file>.bak`` so a
+    heuristic false positive is recoverable, and files that do not look
+    cyclopsctl-generated are skipped unless ``config.force_workflow`` is set.
     """
     if not TEMPLATES_DIR.is_dir():
         raise WorkflowGenError(f"Bundled workflow templates missing: {TEMPLATES_DIR}")
@@ -835,6 +918,8 @@ def refresh_stale_workflow_files(config: WorkflowGenConfig) -> WorkflowRefreshRe
 
     updated: list[str] = []
     skipped: list[str] = []
+    backups: list[str] = []
+    foreign: list[str] = []
 
     for template_name, relative_path in WORKFLOW_TEMPLATE_MAP.items():
         if relative_path == "current-handover-prompt.md":
@@ -856,12 +941,30 @@ def refresh_stale_workflow_files(config: WorkflowGenConfig) -> WorkflowRefreshRe
             continue
 
         content = _render_workflow_template(template_name, inputs)
+        if existing == content:
+            skipped.append(relative_path)
+            continue
+
+        if (
+            relative_path in FOREIGN_CHECK_RELATIVE_PATHS
+            and not config.force_workflow
+            and not looks_cyclopsctl_generated(existing)
+        ):
+            foreign.append(relative_path)
+            skipped.append(relative_path)
+            continue
+
+        backup = workflow_backup_path(target)
+        _write_text(backup, existing)
+        backups.append(relative_path + WORKFLOW_BACKUP_SUFFIX)
         _write_text(target, content)
         updated.append(relative_path)
 
     return WorkflowRefreshResult(
         updated_paths=tuple(updated),
         skipped_paths=tuple(skipped),
+        backup_paths=tuple(backups),
+        foreign_paths=tuple(foreign),
     )
 
 

@@ -18,7 +18,11 @@ from cyclopsctl.doctor import (
     run_launch_diagnostics,
 )
 from cyclopsctl.errors import GENERAL_EXIT_CODE
-from cyclopsctl.history import handover_ready_for_implementation, resolve_startup
+from cyclopsctl.history import (
+    StartupResolution,
+    handover_ready_for_implementation,
+    resolve_startup,
+)
 from cyclopsctl.profiles import list_profile_names
 from cyclopsctl.project_setup import (
     ATTACH_LAUNCH_INFO_MESSAGE,
@@ -427,6 +431,25 @@ def resolve_routing_defaults(
     )
 
 
+def history_resume_applies(startup: StartupResolution, active_tag: str | None) -> bool:
+    """Whether launch may infer ``--resume`` from run history.
+
+    A handover Task ID that matches ``last_handover_task_id`` is not enough:
+    task ids restart at 1 on every PRD, so the record must carry the active
+    tag. Untagged (pre-tag) records and records from another phase never turn
+    resume on by themselves; the run loop still reconciles them against the
+    queue when ``--resume`` is passed explicitly.
+    """
+    if not startup.resumed or startup.history is None:
+        return False
+    history_tag = startup.history.tag
+    if not history_tag:
+        return False
+    if active_tag is None:
+        return True
+    return history_tag == active_tag
+
+
 def gather_launch_status(
     config: LaunchConfig,
     *,
@@ -488,7 +511,7 @@ def gather_launch_status(
         next_task=next_task,
         pending_count=pending_count,
         suggested_cycles=suggest_cycles(pending_count),
-        resume_available=startup.resumed,
+        resume_available=history_resume_applies(startup, active_tag),
         profile_names=tuple(discover_profile_names(config)),
         default_composer_tier=routing_defaults.composer_tier,
         default_grok_tier=routing_defaults.grok_tier,

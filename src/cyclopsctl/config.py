@@ -7,6 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Mapping
 
+from cyclopsctl.budget import BudgetConfig, BudgetConfigError, parse_budget_config
+from cyclopsctl.resources import (
+    ResourcesConfig,
+    ResourcesConfigError,
+    parse_resources_config,
+)
+
 if TYPE_CHECKING:
     from cyclopsctl.routing import RoutingConfig
     from cyclopsctl.tasks.backend import TaskBackendKind
@@ -50,6 +57,89 @@ class ConfigError(ValueError):
     """Invalid or incomplete cyclopsctl configuration."""
 
 
+DEFAULT_MEMORY_NUDGE_MIN_COMPLEXITY = 5
+
+
+@dataclass(frozen=True)
+class MemoryConfig:
+    """``[memory]`` settings: orchestrator-side memory automation."""
+
+    # After the update phase, if no fact was appended and the task complexity
+    # is at least ``nudge_min_complexity``, send one short same-agent
+    # follow-up asking for 1-3 durable facts (or NONE).
+    nudge: bool = True
+    nudge_min_complexity: int = DEFAULT_MEMORY_NUDGE_MIN_COMPLEXITY
+    # Record runtime observations (budget breaches, drops, fallbacks) as facts.
+    auto_runtime_facts: bool = True
+
+
+def _parse_strict_bool(key: str, raw: Any) -> bool:
+    """Accept TOML booleans and common string spellings; reject anything else."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in {"true", "yes", "on", "1"}:
+            return True
+        if lowered in {"false", "no", "off", "0", ""}:
+            return False
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    raise ConfigError(f"{key} must be a boolean (got: {raw!r})")
+
+
+def parse_memory_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> MemoryConfig:
+    """Parse ``[memory]`` with CLI overrides."""
+    section_raw = file_cfg.get("memory")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("memory section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    allowed = {"nudge", "nudge_min_complexity", "auto_runtime_facts"}
+    unknown = sorted(set(section) - allowed)
+    if unknown:
+        raise ConfigError(
+            "unknown memory key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(allowed))
+        )
+
+    def _pick_key(key: str) -> Any:
+        if cli.get(key) is not None:
+            return cli[key]
+        return section.get(key)
+
+    defaults = MemoryConfig()
+    nudge_raw = _pick_key("nudge")
+    nudge = defaults.nudge if nudge_raw is None else _parse_strict_bool("memory.nudge", nudge_raw)
+    auto_raw = _pick_key("auto_runtime_facts")
+    auto_runtime_facts = (
+        defaults.auto_runtime_facts
+        if auto_raw is None
+        else _parse_strict_bool("memory.auto_runtime_facts", auto_raw)
+    )
+    min_raw = _pick_key("nudge_min_complexity")
+    if min_raw is None:
+        nudge_min_complexity = defaults.nudge_min_complexity
+    else:
+        try:
+            nudge_min_complexity = int(min_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"memory.nudge_min_complexity must be an integer 1-10 (got: {min_raw!r})"
+            ) from exc
+        if not 1 <= nudge_min_complexity <= 10:
+            raise ConfigError(
+                f"memory.nudge_min_complexity must be between 1 and 10 (got: {nudge_min_complexity})"
+            )
+    return MemoryConfig(
+        nudge=nudge,
+        nudge_min_complexity=nudge_min_complexity,
+        auto_runtime_facts=auto_runtime_facts,
+    )
+
+
 @dataclass(frozen=True)
 class TasksConfig:
     """Task backend and bootstrap model settings from ``[tasks]`` in cyclopsctl.toml."""
@@ -60,6 +150,21 @@ class TasksConfig:
     max_tasks: int | None = None
 
 
+def _resolve_task_backend_or_raise(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+    *,
+    project_root: Path | None,
+):
+    """Resolve and validate the task backend, mapping errors to ``ConfigError``."""
+    from cyclopsctl.tasks.backend import TaskBackendError, resolve_task_backend
+
+    try:
+        return resolve_task_backend(cli, file_cfg, project_root=project_root)
+    except TaskBackendError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
 def parse_tasks_config(
     cli: Mapping[str, Any],
     file_cfg: Mapping[str, Any],
@@ -67,13 +172,12 @@ def parse_tasks_config(
     project_root: Path | None = None,
 ) -> TasksConfig:
     """Parse ``[tasks]`` settings with CLI overrides."""
-    from cyclopsctl.tasks.backend import resolve_task_backend
     from cyclopsctl.tasks.models import (
         DEFAULT_ANALYZE_MODEL,
         DEFAULT_PARSE_MODEL,
     )
 
-    backend = resolve_task_backend(cli, file_cfg, project_root=project_root)
+    backend = _resolve_task_backend_or_raise(cli, file_cfg, project_root=project_root)
 
     tasks_section = file_cfg.get("tasks")
     section: Mapping[str, Any] = (
@@ -140,6 +244,7 @@ class DoctorConfig:
     plain: bool = False
     fix: bool = False
     state_file: Path | None = None
+    resources_configured: bool = False
 
 
 @dataclass(frozen=True)
@@ -201,6 +306,9 @@ class CyclopsctlConfig:
     cycle_log: Path | None = None
     routing: RoutingConfig | None = None
     task_backend: TaskBackendKind = "native"  # type: ignore[assignment]
+    budget: BudgetConfig = BudgetConfig()
+    resources: ResourcesConfig = ResourcesConfig()
+    memory: MemoryConfig = MemoryConfig()
 
     @property
     def retry_transient_enabled(self) -> bool:
@@ -472,10 +580,18 @@ def _apply_routing_cli_overrides(
             raise ConfigError("grok-tier must be a non-empty string")
         updates["grok_tier"] = tier
     if opus_enabled_raw is not None:
-        updates["opus_enabled"] = bool(opus_enabled_raw)
+        updates["opus_enabled"] = _parse_strict_bool("opus-enabled", opus_enabled_raw)
     if fable_enabled_raw is not None:
-        updates["fable_enabled"] = bool(fable_enabled_raw)
+        updates["fable_enabled"] = _parse_strict_bool("fable-enabled", fable_enabled_raw)
     return replace(base, **updates)
+
+
+def _pick_bool(key: str, cli: Mapping[str, Any], file_values: Mapping[str, Any]) -> bool:
+    """Resolve an optional boolean setting with strict parsing (default False)."""
+    raw = _pick(key, cli, file_values)
+    if raw is None:
+        return False
+    return _parse_strict_bool(key.replace("_", "-"), raw)
 
 
 def _parse_routing_section(
@@ -509,7 +625,16 @@ def _parse_routing_section(
             file_rules = load_routing_config_from_json(candidate)
         except RoutingConfigError as exc:
             raise ConfigError(str(exc)) from exc
-        merged.setdefault("rules", list(file_rules.rules))
+        # ``parse_routing_config`` expects plain tables, so serialize the
+        # already-parsed dataclasses back to dicts (previously the dataclass
+        # objects were injected directly and rejected as "must be a table").
+        merged.setdefault(
+            "rules",
+            [
+                {"min_score": rule.min_score, "max_score": rule.max_score, "model": rule.model}
+                for rule in file_rules.rules
+            ],
+        )
         if file_rules.fallback is not None and "fallback" not in merged:
             fallback = file_rules.fallback
             merged["fallback"] = {
@@ -541,9 +666,31 @@ def resolve_default_complexity_report_path(
     project_root: Path,
     *,
     task_backend: str = "native",
+    tag: str | None = None,
 ) -> Path:
-    """Pick an existing complexity report path or the native default."""
+    """Pick the complexity report path: per-tag file when present, else global.
+
+    ``tag`` may be ``None``; the active tag from ``.cyclopsctl/tasks/state.json``
+    is used in that case so a project with several phases routes on the scores
+    of the phase actually being run.
+    """
     _ = task_backend
+    from cyclopsctl.tasks.store import (
+        TaskStore,
+        TaskStoreError,
+        tag_complexity_report_path,
+    )
+
+    effective_tag = tag
+    if effective_tag is None:
+        try:
+            effective_tag = TaskStore(project_root).current_tag()
+        except (TaskStoreError, OSError, ValueError):
+            effective_tag = None
+    if effective_tag:
+        per_tag = tag_complexity_report_path(project_root, effective_tag)
+        if per_tag.is_file():
+            return per_tag
     return (project_root / DEFAULT_COMPLEXITY_REPORT).resolve()
 
 
@@ -552,11 +699,13 @@ def _resolve_optional_report(
     project_root: Path,
     *,
     task_backend: str = "native",
+    tag: str | None = None,
 ) -> Path:
     if value is None:
         candidate = resolve_default_complexity_report_path(
             project_root,
             task_backend=task_backend,
+            tag=tag,
         )
     else:
         candidate = value.expanduser()
@@ -615,19 +764,18 @@ def build_run_config(
         Path(update_raw), project_root, "update-handover"
     )
 
-    from cyclopsctl.tasks.backend import resolve_task_backend
+    task_backend = _resolve_task_backend_or_raise(cli, file_values, project_root=project_root)
 
-    task_backend = resolve_task_backend(cli, file_values, project_root=project_root)
+    tag_raw = _pick("tag", cli, file_values)
+    tag = str(tag_raw).strip() if tag_raw is not None and str(tag_raw).strip() else None
 
     report_raw = _pick("complexity_report", cli, file_values)
     complexity_report = _resolve_optional_report(
         Path(report_raw) if report_raw is not None else None,
         project_root,
         task_backend=task_backend,
+        tag=tag,
     )
-
-    tag_raw = _pick("tag", cli, file_values)
-    tag = str(tag_raw).strip() if tag_raw is not None and str(tag_raw).strip() else None
 
     model_raw = _pick("default_model", cli, file_values)
     default_model = (
@@ -640,7 +788,7 @@ def build_run_config(
         project_root,
     )
 
-    require_ai_context = bool(_pick("require_ai_context", cli, file_values))
+    require_ai_context = _pick_bool("require_ai_context", cli, file_values)
 
     max_chars_raw = _pick("ai_context_max_chars", cli, file_values)
     if max_chars_raw is None:
@@ -660,10 +808,9 @@ def build_run_config(
     if require_ai_context and not ai_context.is_file():
         raise ConfigError(f"ai-context not found (required): {ai_context}")
 
-    plain_raw = _pick("plain", cli, file_values)
-    plain = bool(plain_raw) if plain_raw is not None else False
+    plain = _pick_bool("plain", cli, file_values)
 
-    strict_handover = bool(_pick("strict_handover", cli, file_values))
+    strict_handover = _pick_bool("strict_handover", cli, file_values)
 
     task_source_raw = _pick("task_source", cli, file_values)
     if task_source_raw is None:
@@ -725,16 +872,16 @@ def build_run_config(
     history_file_raw = _pick("history_file", cli, file_values)
     history_file = _resolve_history_file_setting(history_file_raw, project_root)
 
-    fresh = bool(_pick("fresh", cli, file_values))
-    resume = bool(_pick("resume", cli, file_values))
+    fresh = _pick_bool("fresh", cli, file_values)
+    resume = _pick_bool("resume", cli, file_values)
 
     if resume and fresh:
         raise ConfigError("--resume and --fresh are mutually exclusive")
     if resume and history_file is None:
         raise ConfigError("--resume requires run history persistence; do not use --no-history")
 
-    dry_run = bool(_pick("dry_run", cli, file_values))
-    git_summary = bool(_pick("git_summary", cli, file_values))
+    dry_run = _pick_bool("dry_run", cli, file_values)
+    git_summary = _pick_bool("git_summary", cli, file_values)
     export_transcript_dir = _resolve_export_transcript_dir(
         _pick("export_transcript_dir", cli, file_values),
         project_root,
@@ -746,6 +893,16 @@ def build_run_config(
 
     routing = _parse_routing_section(file_values, project_root)
     routing = _apply_routing_cli_overrides(routing, cli)
+
+    try:
+        budget = parse_budget_config(cli, file_values)
+    except BudgetConfigError as exc:
+        raise ConfigError(str(exc)) from exc
+    try:
+        resources = parse_resources_config(cli, file_values)
+    except ResourcesConfigError as exc:
+        raise ConfigError(str(exc)) from exc
+    memory = parse_memory_config(cli, file_values)
 
     return CyclopsctlConfig(
         project_root=project_root,
@@ -776,6 +933,9 @@ def build_run_config(
         cycle_log=cycle_log,
         routing=routing,
         task_backend=task_backend,
+        budget=budget,
+        resources=resources,
+        memory=memory,
     )
 
 
@@ -817,9 +977,7 @@ def build_launch_config(
         project_root,
         DEFAULT_UPDATE_HANDOVER,
     )
-    from cyclopsctl.tasks.backend import resolve_task_backend
-
-    task_backend = resolve_task_backend(cli, file_values, project_root=project_root)
+    task_backend = _resolve_task_backend_or_raise(cli, file_values, project_root=project_root)
 
     complexity_report_raw = _pick("complexity_report", cli, file_values)
     if complexity_report_raw is not None:
@@ -843,8 +1001,7 @@ def build_launch_config(
     tag_raw = _pick("tag", cli, file_values)
     tag = str(tag_raw).strip() if tag_raw is not None and str(tag_raw).strip() else None
 
-    plain_raw = _pick("plain", cli, file_values)
-    plain = bool(plain_raw) if plain_raw is not None else False
+    plain = _pick_bool("plain", cli, file_values)
 
     state_file_raw = _pick("state_file", cli, file_values)
     state_file = _resolve_state_file_setting(state_file_raw, project_root)
@@ -889,9 +1046,7 @@ def build_doctor_config(
         DEFAULT_CURRENT_HANDOVER,
     )
 
-    from cyclopsctl.tasks.backend import resolve_task_backend
-
-    task_backend = resolve_task_backend(cli, file_values, project_root=project_root)
+    task_backend = _resolve_task_backend_or_raise(cli, file_values, project_root=project_root)
 
     report_raw = _pick("complexity_report", cli, file_values)
     if report_raw is not None:
@@ -909,11 +1064,8 @@ def build_doctor_config(
     tag_raw = _pick("tag", cli, file_values)
     tag = str(tag_raw).strip() if tag_raw is not None and str(tag_raw).strip() else None
 
-    plain_raw = _pick("plain", cli, file_values)
-    plain = bool(plain_raw) if plain_raw is not None else False
-
-    fix_raw = _pick("fix", cli, file_values)
-    fix = bool(fix_raw) if fix_raw is not None else False
+    plain = _pick_bool("plain", cli, file_values)
+    fix = _pick_bool("fix", cli, file_values)
 
     state_file_raw = _pick("state_file", cli, file_values)
     state_file = _resolve_state_file_setting(state_file_raw, project_root)
@@ -927,6 +1079,7 @@ def build_doctor_config(
         plain=plain,
         fix=fix,
         state_file=state_file,
+        resources_configured=isinstance(file_values.get("resources"), dict),
     )
 
 
@@ -1072,6 +1225,13 @@ def load_run_config(
     grok_tier: str | None = None,
     opus_enabled: bool | None = None,
     fable_enabled: bool | None = None,
+    implementation_timeout_minutes: int | None = None,
+    update_timeout_minutes: int | None = None,
+    idle_timeout_minutes: int | None = None,
+    test_timeout_minutes: int | None = None,
+    max_build_jobs: int | None = None,
+    max_test_threads: int | None = None,
+    max_memory_gb: float | None = None,
 ) -> CyclopsctlConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
     file_cfg = load_effective_config(config_path, profile)
@@ -1106,5 +1266,12 @@ def load_run_config(
         "grok_tier": grok_tier,
         "opus_enabled": opus_enabled,
         "fable_enabled": fable_enabled,
+        "implementation_timeout_minutes": implementation_timeout_minutes,
+        "update_timeout_minutes": update_timeout_minutes,
+        "idle_timeout_minutes": idle_timeout_minutes,
+        "test_timeout_minutes": test_timeout_minutes,
+        "max_build_jobs": max_build_jobs,
+        "max_test_threads": max_test_threads,
+        "max_memory_gb": max_memory_gb,
     }
     return build_run_config(cli_values, file_cfg)

@@ -27,6 +27,7 @@
 ## Workflow & Handover
 - `workflow/prompt-handover.md` - Handover file read, Task ID parsing, normalization, and content hashing.
 - `workflow/ai-context-injection.md` - Cyclopsctl-side prepending of `ai-context.md` to implementation prompts only; update sends handover template unchanged.
+- `workflow/memory-automation.md` - Self-maintaining `facts.jsonl`: agent adds, same-agent fact nudge, orchestrator runtime facts (budget/drop/fallback), dedup, `memory list --task`, `[memory]` config.
 - `workflow/handover-verification.md` - Pre/post update handover snapshots, advancement rules, and `HandoverVerificationError`.
 - `workflow/handover-alignment.md` - Pre-agent handover Task ID vs selected task check, warn/strict modes, and `HandoverAlignmentError`.
 - `workflow/workflow-generation.md` - PRD-aware generation of `ai-context.md` (Context7, test cmd, phase rules), `update-handover-prompt.md`, and `docs/index.md` via `--with-workflow`.
@@ -62,7 +63,9 @@
 - `runtime/crash-recovery-state.md` - Atomic `.cyclopsctl/state.json` persistence, `cyclopsctl status`, `failed` status on agent failure, and post-crash inspection lifecycle.
 - `runtime/failure-diagnostics.md` - Actionable `AgentRunError` report on exit: result detail, optional `context:` from `diagnostic_detail` (conversation scrape), `recovery:` after same-agent continue, transcript path (`encode_project_slug`), `AgentRunError.phase`, and `failed` state persistence.
 - `runtime/run-history.md` - Cross-invocation `.cyclopsctl/run-history.json`, cycle-1 handover vs bootstrap prompt selection, `--fresh`, `--resume` task-level skip, partial history on mid-run failure/interrupt, and handover validation (history warns only; does not gate handover use).
-- `runtime/transient-retry.md` - Default-on `retry_on = "transient"` for SDK send/wait blips and errored runs with no SDK detail, same-agent continue before a fresh-agent retry, skip fresh retry after mid-work drops (`cargo test` / last agent output), backoff config, `--retry-on off`, and non-retryable failure boundaries.
+- `runtime/transient-retry.md` - Default-on `retry_on = "transient"` for SDK send/wait blips and errored runs with no SDK detail, same-agent continue before a fresh-agent retry, git-based productive-drop guard, capped fresh retries for empty-detail run errors, backoff config, `--retry-on off`, and non-retryable failure boundaries.
+- `runtime/run-budget.md` - `[budget]` per-phase wall-clock/idle deadlines enforced by a `run.wait()` watchdog with `run.cancel()`, non-retryable budget breaches, advisory test budget and the handover `Test & Resource Budget` block.
+- `runtime/resource-caps.md` - `[resources]` env caps (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `MAKEFLAGS`, `NODE_OPTIONS`, …) applied before bridge launch, operator-value precedence, and the doctor heavy-build/WSL warning.
 
 ## CLI
 - `cli/model-inspection-cli.md` - `cyclopsctl models` diagnostic subcommand and routing preset report.

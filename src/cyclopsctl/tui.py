@@ -313,6 +313,7 @@ class RunDashboardState:
     )
     last_activity_monotonic: float | None = None
     phase_started_monotonic: float | None = None
+    complexity_warning: str = ""
 
     def note_activity(self, now: float) -> None:
         """Record the monotonic time of the most recent agent activity."""
@@ -720,6 +721,13 @@ def render_dashboard(
         progress,
         Text(""),
     ]
+    if state.complexity_warning:
+        sections.extend(
+            [
+                Text(state.complexity_warning, style="yellow"),
+                Text(""),
+            ]
+        )
     heartbeat = render_heartbeat(state, now=now)
     if heartbeat is not None:
         sections.extend([heartbeat, Text("")])

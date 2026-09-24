@@ -50,10 +50,10 @@ Requires **Python 3.10+** and a `CURSOR_API_KEY`.
 **From GitHub (no clone needed):**
 
 ```bash
-pip install "cyclopsctl @ git+https://github.com/OlaProeis/Cyclopsctl.git@v0.1.9"
+pip install "cyclopsctl @ git+https://github.com/OlaProeis/Cyclopsctl.git@v0.1.10"
 ```
 
-To track `master` instead of a release tag, omit `@v0.1.9`.
+To track `master` instead of a release tag, omit `@v0.1.10`.
 
 **Or use the install scripts (after cloning):**
 
@@ -108,12 +108,15 @@ If the project is already initialized and has pending tasks, `launch` alone is e
 | `init`: scaffold, PRD parse, complexity scoring, handover sync | Rewrite handover templates |
 | Interactive `launch` and direct `run` | Choose the next task (the update agent does that) |
 | Route models by complexity score | Manage nested task hierarchies |
-| Inject `ai-context.md` into implementation prompts | Replace the update agent's handover or doc duties |
-| Recover empty-detail run errors on the same agent before retrying | |
+| Inject `ai-context.md` and project facts into implementation prompts | Replace the update agent's handover or doc duties |
+| Recover empty-detail run errors on the same agent before retrying | Run tests or builds itself |
+| Enforce per-phase time budgets and cap build/test parallelism and memory | |
+| Treat the task queue as the source of truth on resume; recover unclean exits | |
+| Collect durable project facts automatically (`.cyclopsctl/memory/facts.jsonl`) | |
 | Preflight via `doctor`, Rich dashboard, resume history | |
 | `bootstrap`: explicit PRD re-parse when needed | |
 
-Task planning and workflow rules live in your prompt files. The update agent marks tasks done, updates docs, and writes the next handover.
+Task planning and workflow rules live in your prompt files. The update agent marks tasks done, updates docs, and writes the next handover. If the update agent overruns its budget, cyclopsctl finishes that bookkeeping itself rather than re-implementing the task.
 
 ---
 
@@ -126,7 +129,7 @@ Task planning and workflow rules live in your prompt files. The update agent mar
 
 On **Windows**, cyclopsctl bootstraps the Cursor SDK bridge automatically (`managed_sdk_bridge`) for `launch`, `run`, `init`, `bootstrap`, `models`, and `analyze-complexity`. This avoids Python 3.11 crashes when `cursor-sdk` auto-launches its local bridge (`os.get_blocking` / pipe discovery).
 
-Task state lives under `.cyclopsctl/tasks/` and `.cyclopsctl/reports/`. Use `cyclopsctl tasks` to inspect and manage the queue.
+Task state lives under `.cyclopsctl/tasks/` (with a `tasks.json.lock` sidecar so the agent's `set-status` and the orchestrator never interleave writes) and per-tag complexity reports under `.cyclopsctl/reports/<tag>/`. Use `cyclopsctl tasks` to inspect and manage the queue.
 
 ---
 
@@ -143,8 +146,9 @@ Task state lives under `.cyclopsctl/tasks/` and `.cyclopsctl/reports/`. Use `cyc
 | `cyclopsctl analyze-complexity` | Score pending tasks on the active tag (no PRD parse) |
 | `cyclopsctl run` | Run N verified implement → update cycles |
 | `cyclopsctl doctor` / `check` | Preflight diagnostics |
-| `cyclopsctl tasks` | Task queue CRUD: `list`, `list pending` / `done`, `show`, `next`, `set-status` |
-| `cyclopsctl status` | Crash-recovery state and run history summary |
+| `cyclopsctl tasks` | Task queue CRUD: `list`, `list pending` / `done`, `show`, `next`, `set-status`, `tags`, `use-tag` |
+| `cyclopsctl memory` | Project facts: `add --task-id N --text "…"`, `list [--task N] [--tag T]` |
+| `cyclopsctl status` | Crash-recovery state (pid, phase, tag) and run history summary |
 | `cyclopsctl models` | List Cursor models and routing preset availability |
 
 Shared flags on most commands: `--no-env`, `--config`, `--project-root` (defaults to cwd), `--plain`.
@@ -173,7 +177,7 @@ Shared flags on most commands: `--no-env`, `--config`, `--project-root` (default
 
 ### `analyze-complexity`
 
-Score pending tasks via Cursor SDK and write `.cyclopsctl/reports/complexity-report.json`. Does **not** parse a PRD — use after a new phase tag when tasks lack complexity, or when `init` refuses with *PRD changed — run `cyclopsctl launch`*.
+Score pending tasks via Cursor SDK and write `.cyclopsctl/reports/<tag>/complexity-report.json` (mirrored to `.cyclopsctl/reports/complexity-report.json`), so a new phase never inherits the previous phase's scores through colliding ids. Does **not** parse a PRD — use after a new phase tag when tasks lack complexity, or when `init` refuses with *PRD changed — run `cyclopsctl launch`*.
 
 ```bash
 cyclopsctl tasks use-tag phase-2   # if needed
@@ -201,13 +205,40 @@ By default this command **re-runs** analysis and replaces a stale report (e.g. f
 | `--task-source MODE` | `handover` (default) or `sequential` |
 | `--task-id N` | Pin the next cycle to a specific pending task |
 | `--strict-handover` | Fail when handover Task ID differs from selected task |
-| `--resume` | Skip completed parent tasks from run history |
+| `--resume` | Skip tasks from run history **that the queue also says are `done`** (see [Recovery](#recovery-resume-and-run-history)) |
 | `--fresh` | Force first-prompt bootstrap; ignore ready handover |
 | `--plain` | Disable Rich dashboard; plain text logs |
 | `--retry-on off` | Disable default transient retry (SDK blips, same-agent continue, and fresh-agent retry on empty-detail run errors) |
+| `--implementation-timeout-minutes N` / `--update-timeout-minutes N` | Wall-clock budget per phase (defaults 120 / 20; `0` disables) |
+| `--idle-timeout-minutes N` / `--test-timeout-minutes N` | Idle budget (default 30) and advisory per-test-command budget rendered into the handover (default 15) |
+| `--max-build-jobs N` / `--max-test-threads N` | Cap build parallelism (`CARGO_BUILD_JOBS`, `MAKEFLAGS`, `GOFLAGS`, …) and test threads for everything the agent runs |
+| `--max-memory-gb GB` | Hard memory ceiling for the whole agent process tree (Windows Job Object) |
+| `--no-state` / `--no-history` | Disable `state.json` / `run-history.json` persistence |
 | `--dry-run` | Resolve task and model without starting an agent |
 
-See [`cyclopsctl.toml.example`](cyclopsctl.toml.example) for full TOML options including `[routing]` rules, `[profile.*]` presets, `[tasks]` parse/analyze models, and `task_source`.
+See [`cyclopsctl.toml.example`](cyclopsctl.toml.example) for full TOML options including `[routing]` rules, `[profile.*]` presets, `[tasks]` parse/analyze models, `[budget]`, `[resources]`, `[memory]`, and `task_source`.
+
+### Run budgets and resource caps
+
+Big projects have test suites and builds that run for 30–60 minutes. Cyclopsctl is built so that is survivable:
+
+- **Per-phase budgets** (`[budget]`): the implementation run gets 120 min and the update run 20 min by default. A watchdog cancels the agent on breach, leaves the task pending, records a runtime fact so the next attempt knows, and never retries that attempt.
+- **Tool-aware idle detection**: the idle budget (30 min) only counts time with no agent activity **and no tool call in flight**. A long `cargo test` or VM build inside a tool call is not "idle"; only the wall-clock deadline bounds it.
+- **Update phase is bookkeeping only.** Tests belong in the implementation phase. If the update agent overruns its budget anyway (usually by re-running the suite), cyclopsctl marks the task done and writes the next handover itself instead of failing the cycle. `cyclopsctl init` / `doctor` flag an `update-handover-prompt.md` that still tells the agent to run tests.
+- **Bridge timeout follows the budget**: on Windows the SDK bridge RPC timeout is raised to the longest phase deadline + 15 min automatically, so the transport never gives up before the budget does (explicit `CYCLOPSCTL_BRIDGE_TIMEOUT_SECONDS` wins).
+- **Resource caps** (`[resources]`): before the agent is spawned, cyclopsctl exports `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `GOFLAGS`, `PYTEST_XDIST_AUTO_NUM_WORKERS` and `NODE_OPTIONS` (defaults: half the CPUs for builds, 2 test threads, 4 GB Node heap). Operator-exported values win. `max_memory_gb` adds a hard Windows Job Object ceiling over bridge → agent → every child; the offending process dies instead of the host swapping. `doctor` warns when a Cargo/CMake/Make/Go project has no `[resources]` section.
+
+The effective budgets and caps are logged at run start and rendered into the handover's **Test & Resource Budget** block so the agent does not override them. Details: [`docs/runtime/run-budget.md`](docs/runtime/run-budget.md), [`docs/runtime/resource-caps.md`](docs/runtime/resource-caps.md).
+
+### Project memory
+
+Durable facts about the project (`.cyclopsctl/memory/facts.jsonl`) are injected into implementation prompts alongside `ai-context.md`, preferring facts recorded for the same task. No human step is needed:
+
+- the update agent adds facts with `cyclopsctl memory add --task-id N --text "…"` (deduplicated);
+- after the update phase, if no fact was added and the task is complex enough, one short follow-up on the same agent asks for 1–3 facts (`[memory] nudge`);
+- the orchestrator records runtime facts itself: budget breaches, productive run drops, premium-model fallbacks, handover-restore violations.
+
+Inspect with `cyclopsctl memory list [--task N] [--tag runtime]`. See [`docs/workflow/memory-automation.md`](docs/workflow/memory-automation.md).
 
 ### `tasks`
 
@@ -220,7 +251,7 @@ Inspect and update the native queue under `.cyclopsctl/tasks/`. Run from the pro
 | `cyclopsctl tasks list done` | Completed tasks only |
 | `cyclopsctl tasks list <status>` | Filter by status (`in-progress`, `review`, `cancelled`, `blocked`, `deferred`) |
 | `cyclopsctl tasks show <id>` | Full task record (`--format json` for scripts) |
-| `cyclopsctl tasks next` | Lowest pending task whose dependencies are all done |
+| `cyclopsctl tasks next` | Lowest `in-progress` task (work a crashed cycle left behind), else lowest `pending` task whose dependencies are done; explains why when nothing is eligible |
 | `cyclopsctl tasks set-status --id=<id> --status=done` | Update status |
 | `cyclopsctl tasks tags` | List tags/phases with total / done / pending counts |
 | `cyclopsctl tasks use-tag <name>` | Switch the active tag context |
@@ -245,7 +276,19 @@ Reads `.cyclopsctl/reports/complexity-report.json`:
 
 Configure via `[routing]` in `cyclopsctl.toml` (`composer_tier`, `grok_tier`, `fable_enabled`, score-band `[[routing.rules]]`), CLI flags (`--composer-tier`, `--grok-tier`, `--no-fable`), or interactive `cyclopsctl launch` prompts. Full guide: [`docs/runtime/model-routing.md`](docs/runtime/model-routing.md). Inspect presets with `cyclopsctl models`.
 
-**Transient recovery:** by default, empty-detail run errors (infrastructure drops with no SDK message) trigger one **same-agent continue** on the live handle before a fresh-agent cycle retry. If diagnostics show the agent was already mid-work (e.g. a full test suite), cyclopsctl stops instead of starting over — see [`docs/runtime/transient-retry.md`](docs/runtime/transient-retry.md).
+**Transient recovery:** by default, empty-detail run errors (infrastructure drops with no SDK message) trigger one **same-agent continue** on the live handle before a fresh-agent cycle retry. Cyclopsctl fingerprints the git worktree at cycle start; if the tree changed before the drop, the agent was mid-work (work is already on disk) and the fresh-agent retry is suppressed instead of re-running the whole implementation. Fresh retries for empty-detail errors are capped at one — see [`docs/runtime/transient-retry.md`](docs/runtime/transient-retry.md).
+
+### Recovery, resume, and run history
+
+The task queue (`.cyclopsctl/tasks/tasks.json`) is the source of truth. History and state files are caches that cyclopsctl reconciles against it; you never edit them by hand.
+
+- **Run history is scoped by tag.** `run-history.json` records which tasks a verified cycle finished **for which phase**. Task ids restart at 1 on every PRD, so a record from an earlier phase can never skip work in the next one. Legacy untagged records are intersected with the queue and stamped at startup.
+- **`--resume` skips only what the queue confirms.** An id in history is skipped only when `tasks show` says the task is `done` on the active tag; otherwise the task runs and the stale id is dropped. Ids are written per verified cycle, after the store says `done`. `launch` turns `--resume` on by itself only when the history record is tagged for the active phase.
+- **Nothing runnable ≠ phase complete.** If pending tasks remain but none is runnable (excluded by resume, or blocked on dependencies), the run stops with `TaskQueueBlockedError` (exit `2`) naming the excluded and blocked ids. It never reports "Task queue empty" while work remains.
+- **Unclean exits are recovered as interrupted.** `state.json` records the orchestrator pid. On the next launch a `running` record whose process is gone becomes `interrupted`, and the task — which was set to `in-progress` at cycle start — is picked up first by `tasks next` and handover selection.
+- **Ctrl+C** cancels the in-flight run and closes the agent (exit `130`); a second Ctrl+C hard-kills the whole bridge process tree.
+
+`cyclopsctl status` shows both files. Details: [`docs/runtime/run-history.md`](docs/runtime/run-history.md), [`docs/runtime/crash-recovery-state.md`](docs/runtime/crash-recovery-state.md), [`docs/tasks/empty-queue-completion.md`](docs/tasks/empty-queue-completion.md).
 
 ### Exit codes
 
@@ -253,7 +296,7 @@ Configure via `[routing]` in `cyclopsctl.toml` (`composer_tier`, `grok_tier`, `f
 |------|---------|
 | `0` | Completed cycles, empty queue stop, or successful doctor/status |
 | `1` | Startup / configuration failure |
-| `2` | Agent run failure or handover verification failure |
+| `2` | Agent run failure, handover verification failure, budget breach, or queue blocked with pending tasks |
 | `130` | Interrupted (Ctrl+C): agent closed, state preserved |
 
 ---
@@ -263,8 +306,9 @@ Configure via `[routing]` in `cyclopsctl.toml` (`composer_tier`, `grok_tier`, `f
 | File | Role |
 |------|------|
 | `current-handover-prompt.md` | Next implementation task; must include `# Task ID: <n>`; rewritten by the update agent each cycle |
-| `update-handover-prompt.md` | Fixed template; passed through unchanged by the orchestrator |
+| `update-handover-prompt.md` | Fixed template; passed through unchanged by the orchestrator. Bookkeeping only: must not run tests or builds (`doctor` flags it if it does) |
 | `ai-context.md` | Prepended to implementation prompts; carries phase rules and project context for agents |
+| `.cyclopsctl/memory/facts.jsonl` | Durable project facts, injected into implementation prompts; maintained by agents and the orchestrator |
 | `.cursor/skills/cyclopsctl/SKILL.md` | Cursor agent skill for ad-hoc task/CLI help outside runs; installed on `init`, commit in your repo |
 
 See `ai-context.md` in this repo for the canonical rule set.
@@ -322,8 +366,9 @@ For manual validation on a fresh directory or an existing repository, follow [`d
 1. **Orchestrate runs, not plans.** Sequence agent cycles, routing, and verification; task content lives in prompts and the native queue.
 2. **Scenario-first adoption.** `init` and `launch` are the default path; `run` and flags are there for automation and power users.
 3. **File-based continuity.** Prompts, handovers, and `ai-context.md` are the workflow contract between sessions.
-4. **Two-phase discipline.** Implementation agents implement; update agents mark done and advance handovers.
+4. **Two-phase discipline.** Implementation agents implement (and test); update agents mark done and advance handovers.
 5. **Fail closed on stuck handovers.** Better to stop than to silently loop the same task.
+6. **The queue is the truth.** History and state files are caches; when they disagree with `tasks.json`, cyclopsctl heals them and never declares a phase complete while tasks remain.
 
 Full product requirements: [`docs/prd.md`](docs/prd.md).
 

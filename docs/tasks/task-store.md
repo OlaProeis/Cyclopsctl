@@ -10,7 +10,9 @@ Native backend persistence lives under `.cyclopsctl/` with tag-keyed JSON.
     tasks.json          # tag-keyed queue (e.g. master.tasks[])
     state.json          # { "currentTag", "lastSwitched" }
   reports/
-    complexity-report.json
+    complexity-report.json        # mirror of the last analyzed tag
+    <tag>/complexity-report.json  # authoritative per-tag report
+  tasks/tasks.json.lock           # advisory lock sidecar (empty)
 ```
 
 ## Module
@@ -23,11 +25,16 @@ Native backend persistence lives under `.cyclopsctl/` with tag-keyed JSON.
 | `load_tasks_document` / `save_tasks_document` | Full tag-keyed document read/write |
 | `load_tag_tasks` / `save_tag_tasks` | Per-tag queue helpers with merge support |
 | `load_tag_state` / `save_tag_state` / `set_current_tag` | Active tag pointer (defaults to `master` when missing) |
-| `load_complexity_report` / `save_complexity_report` | Complexity report JSON |
+| `load_complexity_report` / `save_complexity_report` | Complexity report JSON; `save_complexity_report(report, tag=...)` writes `reports/<tag>/` plus the global mirror |
+| `tag_complexity_report_path` / `tag_has_unscored_tasks` | Per-tag report path (tag name sanitized) and "needs analyze" check |
 | `validate_no_circular_dependencies` | Rejects cycles before persist |
 | `TaskStore` | Dataclass wrapper binding `project_root` + backend |
 
 Atomic writes reuse `write_atomic` from `state.py` (temp file + rename) for tasks, tag state, and reports.
+
+## Advisory lock
+
+`tasks/lock.py` provides `task_store_lock(tasks_json_path, timeout=10)`: a re-entrant, cross-process advisory lock (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows) on the `tasks.json.lock` sidecar. Every read-modify-write path holds it — `save_tag_tasks`, `set_task_status`, and the analyze complexity backfill — so a `cyclopsctl tasks set-status` run by the agent cannot interleave with the orchestrator writing the same file. Contention past the timeout raises `TaskStoreLockTimeout`.
 
 ## Errors
 
@@ -52,6 +59,7 @@ tag-keyed document never has a list under `tasks`, so the detection is unambiguo
 ## Tests
 
 `tests/test_task_store.py` — round-trips, atomic writes, path resolution, circular dependency rejection, corruption/missing-file handling.
+`tests/test_phase3_structural.py` — per-tag report resolution, lock re-entrancy/contention, concurrent `set_task_status`.
 
 ## Consumers
 

@@ -219,7 +219,7 @@ def test_run_cycles_interrupt_prevents_next_cycle(project_tree: Path):
         )
 
     assert exc_info.value.phase == "update"
-    assert calls["next"] == 1
+    assert calls["next"] == 2
     partial = exc_info.value.partial_result
     assert partial is not None
     assert partial.completed_cycles == 0

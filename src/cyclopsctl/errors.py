@@ -10,7 +10,7 @@ from cyclopsctl.interrupt import INTERRUPT_EXIT_CODE, RunInterruptedError
 from cyclopsctl.runner import AgentRunError, RUN_FAILURE_EXIT_CODE, STARTUP_EXIT_CODE
 from cyclopsctl.sdk_bridge import SdkBridgeError
 from cyclopsctl.session import SessionError
-from cyclopsctl.task_selection import TaskSelectionError
+from cyclopsctl.task_selection import TaskQueueBlockedError, TaskSelectionError
 from cyclopsctl.tasks.cli import TasksCliError
 from cyclopsctl.alignment import HandoverAlignmentError
 from cyclopsctl.verify import (
@@ -34,6 +34,7 @@ KNOWN_RUN_ERRORS = (
     RunInterruptedError,
     SdkBridgeError,
     SessionError,
+    TaskQueueBlockedError,
     TaskSelectionError,
     TasksCliError,
 )

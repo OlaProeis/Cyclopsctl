@@ -16,6 +16,7 @@ from cyclopsctl.routing import ComplexityReport, ModelRouter
 from cyclopsctl.session import EMPTY_RUN_ERROR_CONTINUE_PROMPT, CycleSession
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
 from cyclopsctl.verify import HandoverVerificationError
+from tests.conftest import scripted_next_task
 
 
 class _FakeRun:
@@ -250,7 +251,7 @@ def test_run_cycles_retries_transient_failure_and_completes(project_tree: Path):
 
     result = run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_task(),
+        get_next_task_fn=scripted_next_task(8, 8, 9),
         router=_router(),
         session_factory=_make_session_factory(
             project_tree,
@@ -312,7 +313,7 @@ def test_run_cycles_continues_same_agent_on_empty_run_error(project_tree: Path):
 
     result = run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_task(),
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=_make_session_factory(
             project_tree,
@@ -378,7 +379,7 @@ def test_run_cycles_does_not_retry_verification_failure(project_tree: Path):
     cfg = _config(project_tree, retry_on="transient", retry_max_attempts=3)
     sleeps: list[float] = []
 
-    with pytest.raises(HandoverVerificationError, match="unchanged"):
+    with pytest.raises(HandoverVerificationError, match="same task"):
         run_cycles(
             cfg,
             get_next_task_fn=lambda _root, tag=None: _next_task(),
@@ -568,7 +569,7 @@ def test_run_cycles_recovers_bridge_during_transient_retry(
 
     result = run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_task(),
+        get_next_task_fn=scripted_next_task(8, 8, 9),
         router=_router(),
         session_factory=_make_session_factory(
             project_tree,

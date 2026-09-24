@@ -23,6 +23,7 @@ from cyclopsctl.routing import (
     RoutingConfigError,
     RoutingFallback,
     RoutingRule,
+    inspect_complexity_report,
     load_complexity_report,
     load_routing_config_from_json,
     parse_complexity_payload,
@@ -102,6 +103,17 @@ def test_load_complexity_report_missing_file(tmp_path: Path):
     missing = tmp_path / "missing.json"
     report = load_complexity_report(missing)
     assert report.scores == {}
+    loaded = inspect_complexity_report(missing)
+    assert loaded.problem == "missing"
+    assert loaded.report.scores == {}
+
+
+def test_inspect_complexity_report_invalid_json(tmp_path: Path):
+    path = tmp_path / "complexity-report.json"
+    path.write_text("{", encoding="utf-8")
+    loaded = inspect_complexity_report(path)
+    assert loaded.problem == "invalid"
+    assert loaded.report.scores == {}
 
 
 def test_route_low_complexity_uses_composer():

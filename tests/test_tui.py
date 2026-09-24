@@ -231,6 +231,21 @@ def test_render_dashboard_produces_panel():
     assert rendered is not None
 
 
+def test_render_dashboard_shows_complexity_warning():
+    from rich.console import Console
+
+    state = RunDashboardState(
+        cycle_number=1,
+        total_cycles=1,
+        complexity_warning=(
+            "Complexity report is missing; unscored tasks route to Composer"
+        ),
+    )
+    console = Console(record=True, width=100)
+    console.print(render_dashboard(state))
+    assert "Complexity report is missing" in console.export_text()
+
+
 @pytest.mark.parametrize(
     ("seconds", "expected"),
     [

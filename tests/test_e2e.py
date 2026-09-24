@@ -18,6 +18,7 @@ from cyclopsctl.routing import ComplexityReport, ModelRouter
 from cyclopsctl.runner import AgentRunError, RunFailureKind, RUN_FAILURE_EXIT_CODE
 from cyclopsctl.session import CycleSession
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
+from tests.conftest import scripted_next_task
 from cyclopsctl.task_selection import TaskSelectionError
 
 
@@ -207,9 +208,6 @@ def test_e2e_missing_first_prompt_ok_when_handover_ready(
     (project_tree / "prompts" / "first.md").unlink()
     advance = {"count": 0}
 
-    def get_next(_root: Path, *, tag: str | None = None) -> NextTaskLookup:
-        return _next_tasks(8)[0]
-
     def on_update(_prompt: str) -> None:
         advance["count"] += 1
         (project_tree / "current-handover-prompt.md").write_text(
@@ -219,7 +217,7 @@ def test_e2e_missing_first_prompt_ok_when_handover_ready(
 
     def run_with_router(*args, **kwargs):
         kwargs["router"] = _router()
-        kwargs["get_next_task_fn"] = get_next
+        kwargs["get_next_task_fn"] = scripted_next_task(8, 9)
         kwargs["session_factory"] = _session_factory(project_tree, on_update=on_update)
         return run_cycles(*args, **kwargs)
 
@@ -342,12 +340,11 @@ def test_e2e_verification_failure_stops_before_next_cycle(
     capsys,
 ):
     _pass_preflight(monkeypatch)
-    next_queue = _next_tasks(8, 9)
     next_calls = {"count": 0}
 
     def get_next(_root: Path, *, tag: str | None = None) -> NextTaskLookup:
         next_calls["count"] += 1
-        return next_queue[next_calls["count"] - 1]
+        return _next_tasks(8)[0]
 
     def run_without_handover_advance(*args, **kwargs):
         kwargs["get_next_task_fn"] = get_next
@@ -360,17 +357,13 @@ def test_e2e_verification_failure_stops_before_next_cycle(
 
     captured = capsys.readouterr()
     assert code == GENERAL_EXIT_CODE
-    assert next_calls["count"] == 1
-    assert "unchanged" in captured.err.lower() or "verification" in captured.err.lower()
+    assert next_calls["count"] == 3
+    assert "same task" in captured.err.lower() or "verification" in captured.err.lower()
 
 
 def test_e2e_success_stops_after_configured_cycles(project_tree: Path, monkeypatch, capsys):
     _pass_preflight(monkeypatch)
-    next_queue = _next_tasks(8, 9, 10)
     advance = {"count": 0}
-
-    def get_next(_root: Path, *, tag: str | None = None) -> NextTaskLookup:
-        return next_queue.pop(0)
 
     def on_update(_prompt: str) -> None:
         advance["count"] += 1
@@ -380,7 +373,7 @@ def test_e2e_success_stops_after_configured_cycles(project_tree: Path, monkeypat
         )
 
     def run_success(*args, **kwargs):
-        kwargs["get_next_task_fn"] = get_next
+        kwargs["get_next_task_fn"] = scripted_next_task(8, 9, 9, 10)
         kwargs["router"] = _router()
         kwargs["session_factory"] = _session_factory(project_tree, on_update=on_update)
         return run_cycles(*args, **kwargs)
@@ -393,7 +386,6 @@ def test_e2e_success_stops_after_configured_cycles(project_tree: Path, monkeypat
     assert "Completed 2 verified cycle(s)" in captured.err
     assert "Run summary" in captured.err
     assert "Task ID" in captured.err
-    assert len(next_queue) == 1
 
 
 def test_e2e_run_summary_appears_in_plain_mode_after_success(
@@ -402,11 +394,7 @@ def test_e2e_run_summary_appears_in_plain_mode_after_success(
     capsys,
 ):
     _pass_preflight(monkeypatch)
-    next_queue = _next_tasks(8)
     advance = {"count": 0}
-
-    def get_next(_root: Path, *, tag: str | None = None) -> NextTaskLookup:
-        return next_queue.pop(0)
 
     def on_update(_prompt: str) -> None:
         advance["count"] += 1
@@ -416,7 +404,7 @@ def test_e2e_run_summary_appears_in_plain_mode_after_success(
         )
 
     def run_success(*args, **kwargs):
-        kwargs["get_next_task_fn"] = get_next
+        kwargs["get_next_task_fn"] = scripted_next_task(8, 9)
         kwargs["router"] = _router()
         kwargs["session_factory"] = _session_factory(project_tree, on_update=on_update)
         return run_cycles(*args, **kwargs)

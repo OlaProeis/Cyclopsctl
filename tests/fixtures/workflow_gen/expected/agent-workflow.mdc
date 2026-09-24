@@ -15,13 +15,14 @@ When working from `current-handover-prompt.md`:
 - Implement and test **only** the current parent task.
 - **Do not** mark tasks done, edit handover files, or update docs.
 - **Do not** run `cyclopsctl tasks set-status`, `list`, or `show` during implementation.
-- Run the project test command before finishing.
+- Test within the handover's **Test & Resource Budget**: targeted tests first, the full project test command **at most once** before finishing. No VMs, containers, e2e/soak suites, or background servers unless the Test Strategy names them as the deliverable; skip "Manual Verification" items.
 
 ## Update phase
 
 When `update-handover-prompt.md` is provided (same session, after implementation):
 
 - Follow every step in `update-handover-prompt.md`.
+- **Do not** re-run the test suite; the update phase is bookkeeping only.
 - Use **`cyclopsctl tasks` CLI only** for task queue operations.
 - Use `--project-root` from the handover `## Environment` section (or `{ROOT}` when shown in generated templates).
 
@@ -33,24 +34,18 @@ Mark the completed task done:
 cyclopsctl tasks set-status --id=<current-task-id> --status=done --project-root <project-root>
 ```
 
-List pending tasks (pick the **lowest numeric parent id**, not priority ordering):
+Do not pick the next task or rewrite `current-handover-prompt.md`. Cyclopsctl writes that file from `cyclopsctl tasks next` after the update phase.
+
+Append durable facts when the task taught something worth keeping:
 
 ```bash
-cyclopsctl tasks list pending --format json --project-root <project-root>
+cyclopsctl memory add --text "<durable fact>" --tag <area> --task-id <current-task-id> --project-root <project-root>
 ```
-
-Load the next task details for handover rewrite:
-
-```bash
-cyclopsctl tasks show <next-task-id> --format json --project-root <project-root>
-```
-
-After marking done and selecting the next task, rewrite `current-handover-prompt.md` with the new `# Task ID:` and update `ai-context.md` project memory per the update handover instructions.
 
 ## Handover files
 
 | File | Who may edit | When |
 |------|----------------|------|
-| `current-handover-prompt.md` | Update-phase agent only | After implementation |
+| `current-handover-prompt.md` | Cyclopsctl | After the update phase, from `tasks next` |
 | `update-handover-prompt.md` | Human / template only | Never edited by agents |
-| `ai-context.md` | Update-phase agent only | Every update phase |
+| `ai-context.md` | Update-phase agent only | Only when architecture/conventions change (additive); durable facts go to `cyclopsctl memory add` (`.cyclopsctl/memory/facts.jsonl`), not here |

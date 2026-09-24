@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -38,6 +42,11 @@ class RunState:
     updated_at: str
     project_root: str
     version: int = STATE_VERSION
+    # Process id of the cyclopsctl run that wrote this state. Lets the next
+    # launch tell "still running" from "killed / rebooted mid-run".
+    pid: int | None = None
+    # Phase tag the recorded task belongs to.
+    tag: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -64,6 +73,8 @@ class RunState:
             updated_at=str(data.get("updated_at", "")),
             project_root=str(data.get("project_root", "")),
             version=int(data.get("version", STATE_VERSION)),
+            pid=_optional_int(data.get("pid")),
+            tag=_optional_str(data.get("tag")),
         )
 
 
@@ -95,13 +106,31 @@ def resolve_state_path(value: Path | None, project_root: Path) -> Path | None:
 
 
 def write_atomic(path: Path, content: str) -> None:
-    """Write ``content`` to ``path`` via a temp file and atomic rename."""
+    """Write ``content`` to ``path`` via a unique temp file and atomic replace.
+
+    The destination is replaced in place. A failed replace leaves the previous
+    file intact and removes only the temp file.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
-    tmp_path.write_text(content, encoding="utf-8")
-    if path.exists():
-        path.unlink()
-    tmp_path.replace(path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    tmp_path = Path(tmp_name)
+    owned_fd: int | None = fd
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            owned_fd = None
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.replace(path)
+    except Exception:
+        if owned_fd is not None:
+            os.close(owned_fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def serialize_state(state: RunState) -> str:
@@ -190,10 +219,20 @@ def format_state_summary(result: StateReadResult) -> str:
         lines.append(f"Last event: {state.last_event}")
     if state.updated_at:
         lines.append(f"Updated: {state.updated_at}")
+    if state.pid is not None:
+        lines.append(f"PID: {state.pid}")
+    if state.tag:
+        lines.append(f"Tag: {state.tag}")
     if state.status is RunStateStatus.RUNNING:
-        lines.append(
-            "Note: status is 'running'; the process may still be active or may have crashed."
-        )
+        if state.pid is not None and not process_is_alive(state.pid):
+            lines.append(
+                "Note: status is 'running' but that process is gone (killed or rebooted); "
+                "the next launch will record it as interrupted and continue the task."
+            )
+        else:
+            lines.append(
+                "Note: status is 'running'; the process may still be active or may have crashed."
+            )
     elif state.status is RunStateStatus.FAILED:
         phase = state.phase or "the run"
         lines.append(
@@ -203,12 +242,126 @@ def format_state_summary(result: StateReadResult) -> str:
     return "\n".join(lines)
 
 
+def process_is_alive(pid: int) -> bool:
+    """Return whether a process with ``pid`` currently exists.
+
+    On Windows ``os.kill(pid, 0)`` is *not* a probe (any signal other than the
+    CTRL events terminates the target), so the check goes through
+    ``OpenProcess`` + ``GetExitCodeProcess``. Elsewhere signal 0 is the
+    standard existence probe; ``EPERM`` means the process exists but belongs
+    to another user.
+    """
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":  # pragma: no cover - exercised only on Windows
+        return _windows_process_is_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _windows_process_is_alive(pid: int) -> bool:  # pragma: no cover - Windows only
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        # ERROR_ACCESS_DENIED (5): the process exists but we cannot query it.
+        return ctypes.get_last_error() == 5
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+@dataclass(frozen=True)
+class StaleRunRecovery:
+    """A ``running`` state whose process no longer exists, now marked interrupted."""
+
+    previous: RunState
+    recovered: RunState
+
+
+def recover_stale_running_state(
+    path: Path | None,
+    *,
+    is_alive: Callable[[int], bool] = process_is_alive,
+) -> StaleRunRecovery | None:
+    """Turn a ``running`` state left by a dead process into ``interrupted``.
+
+    A reboot or hard kill never reaches the Python interrupt handler, so the
+    file keeps saying ``running``. On the next launch this rewrites it as
+    ``interrupted`` (``last_event`` names the cause) so the record reflects
+    what happened and the loop can continue the in-progress task for the tag.
+    Returns ``None`` when there is nothing to recover: no file, not
+    ``running``, or the recorded pid is still alive (another run is active).
+    A ``running`` record without a pid predates pid tracking and is treated
+    as stale: the writer would have recorded its pid.
+    """
+    if path is None:
+        return None
+    result = read_state(path)
+    if result.kind != "ok" or result.state is None:
+        return None
+    state = result.state
+    if state.status is not RunStateStatus.RUNNING:
+        return None
+    if state.pid is not None and is_alive(state.pid):
+        return None
+    cause = (
+        f"process {state.pid} is gone" if state.pid is not None else "no process id recorded"
+    )
+    recovered = RunState(
+        cycle_number=state.cycle_number,
+        total_cycles=state.total_cycles,
+        phase=state.phase,
+        task_id=state.task_id,
+        task_title=state.task_title,
+        agent_id=state.agent_id,
+        run_id=state.run_id,
+        last_event=f"recovered after unclean exit ({cause}) during {state.phase}",
+        status=RunStateStatus.INTERRUPTED,
+        updated_at=_utc_now_iso(),
+        project_root=state.project_root,
+        version=state.version,
+        pid=state.pid,
+        tag=state.tag,
+    )
+    write_state(path, recovered)
+    return StaleRunRecovery(previous=state, recovered=recovered)
+
+
 class RunStateTracker:
     """Persist cyclopsctl progress to disk during a run."""
 
-    def __init__(self, path: Path | None, *, project_root: Path) -> None:
+    def __init__(
+        self,
+        path: Path | None,
+        *,
+        project_root: Path,
+        tag: str | None = None,
+    ) -> None:
         self.path = path
         self.project_root = project_root.resolve()
+        self.tag = tag
         self._current: RunState | None = None
 
     @property
@@ -242,6 +395,8 @@ class RunStateTracker:
             status=status,
             updated_at=_utc_now_iso(),
             project_root=str(self.project_root),
+            pid=os.getpid(),
+            tag=self.tag,
         )
         write_state(self.path, state)
         self._current = state
@@ -298,11 +453,14 @@ __all__ = [
     "RunState",
     "RunStateStatus",
     "RunStateTracker",
+    "StaleRunRecovery",
     "StateReadResult",
     "clear_state",
     "default_state_path",
     "format_state_summary",
+    "process_is_alive",
     "read_state",
+    "recover_stale_running_state",
     "resolve_state_path",
     "serialize_state",
     "write_atomic",

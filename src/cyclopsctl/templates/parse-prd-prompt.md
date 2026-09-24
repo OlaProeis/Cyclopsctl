@@ -61,9 +61,19 @@ Each task must include ALL fields below. Vague tasks fail; specific tasks succee
   - explicitly what is OUT of scope for this task (to stop scope bleed).
   Write enough that an implementer does not have to re-design the architecture,
   but do not paste the PRD verbatim.
-- `testStrategy` (string) — concrete, verifiable checks: specific test
-  files/commands to run, what to assert, and any manual verification steps.
-  Never "make sure it works."
+- `testStrategy` (string) — concrete, verifiable checks the implementation agent
+  runs itself: specific test files/commands and what to assert. Never "make sure
+  it works." It MUST be **automated, local, and bounded**:
+  - runs with the project's normal unit/integration test command in well under
+    ~10 minutes on a developer laptop, with no network or external services;
+  - no virtual machines, containers, images, emulators, or bare-metal boots;
+    no end-to-end, soak, load, or benchmark suites; no background servers left
+    running — unless the PRD makes that infrastructure *the deliverable* of this
+    task, in which case say so explicitly and keep it minimal;
+  - no manual steps.
+- `manualVerification` (string, optional) — anything heavier or human-driven
+  (VM/hardware runs, full e2e, performance, UX review). A human runs this later;
+  the agent never does. Omit when not needed.
 - `priority` (one of: `high`, `medium`, `low`).
 - `dependencies` (array of task id strings this task depends on; use `[]` when
   none). Reflect real ordering; no cycles; foundation tasks come first. A task must
@@ -84,7 +94,8 @@ Re-read your task list and revise until ALL are true:
 - No task bundles multiple endpoints/models/screens/integrations.
 - No task would plausibly score 7+ in implementation complexity.
 - Every `details` names concrete files/modules and an approach.
-- Every `testStrategy` is concretely verifiable.
+- Every `testStrategy` is concretely verifiable, automated, local, and fast;
+  anything heavier was moved to `manualVerification`.
 - Dependencies are acyclic and foundation-first.
 
 ## Output shape
@@ -100,7 +111,8 @@ after the JSON. Return a JSON object with a single `tasks` array:
       "title": "Imperative, component-specific title",
       "description": "What this task delivers and why.",
       "details": "Files/modules to touch, approach, patterns, out-of-scope.",
-      "testStrategy": "Specific commands/assertions to verify.",
+      "testStrategy": "Specific fast, local commands/assertions to verify.",
+      "manualVerification": "Optional: heavier checks a human runs later.",
       "priority": "high",
       "dependencies": [],
       "status": "pending"

@@ -28,7 +28,7 @@ Shared flags: `--project-root` (default cwd), `--tag` (default from `.cyclopsctl
 | `list done` | Only `done` tasks (same table) |
 | `list <status>` | Exact status match (`in-progress`, `review`, `cancelled`, `blocked`, `deferred`) |
 | `list all` | Same as bare `list` |
-| `next` | Lowest `pending` task whose dependencies are all `done` |
+| `next` | Lowest `in-progress` task (resumes work a crashed cycle left behind), else lowest `pending` task, whose dependencies are all `done` or `cancelled`. When nothing is eligible, plain output appends `Reason: …` and JSON carries `reason` + `blocked_task_ids` (blocked deps with their statuses, caller exclusions, or all-done counts) |
 | `show` | Full task record JSON (`found` + `task`) for handover sync |
 | `set-status` | Validates allowed statuses, updates `updatedAt` (UTC ISO), persists via `TaskStore` |
 | `tags` | Every tag (phase) with total / done / pending counts; marks the active tag |
@@ -49,3 +49,5 @@ JSON shapes use shared parsers in `tasks/types.py` (`parse_list_payload`, `parse
 ## Tests
 
 `tests/test_tasks_cli.py` — CLI integration, parser compatibility, dependency-aware `next`, exit codes, tag selection.
+
+`tests/test_task_queue_fixes.py` — `in-progress` preference, cancelled deps, empty-result reasons, post-update `done` reconciliation (`loop._reconcile_task_status_after_update`: warn + auto-set, or fail under `--strict-handover`), bootstrap `--replace` guard, parse/analyze error taxonomy.

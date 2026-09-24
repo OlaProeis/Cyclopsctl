@@ -22,6 +22,7 @@ from cyclopsctl.models import COMPOSER_MODEL_ID, ModelCapabilities
 from cyclopsctl.routing import ComplexityReport, ModelRouter
 from cyclopsctl.session import CycleSession
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
+from tests.conftest import scripted_next_task
 from cyclopsctl.verify import HandoverVerificationError
 
 
@@ -228,7 +229,7 @@ def test_run_cycles_logs_snapshots_for_initial_cycle(project_tree: Path, caplog)
     with caplog.at_level(logging.INFO, logger="cyclopsctl.cycle"):
         run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_task(8),
+            get_next_task_fn=scripted_next_task(8, 8, 9),
             router=_router(),
             session_factory=lambda **kwargs: _Session(
                 project_root=project_tree,
@@ -261,12 +262,10 @@ def test_run_cycles_logs_snapshots_for_later_cycle(project_tree: Path, caplog):
             on_update(prompt)
             return super().run_update(prompt)
 
-    next_queue = [_next_task(8), _next_task(9)]
-
     with caplog.at_level(logging.INFO, logger="cyclopsctl.cycle"):
         run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: next_queue.pop(0),
+            get_next_task_fn=scripted_next_task(8, 9, 9, 10),
             router=_router(),
             session_factory=lambda **kwargs: _Session(
                 project_root=project_tree,

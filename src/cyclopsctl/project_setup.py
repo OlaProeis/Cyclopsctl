@@ -1384,6 +1384,7 @@ def run_project_setup(
             WorkflowGenConfig(
                 project_root=config.project_root,
                 prd_path=prd_path,
+                force_workflow=config.force_all,
             )
         )
         if refresh_result.updated_paths:
@@ -1393,6 +1394,17 @@ def run_project_setup(
             )
             repairs.extend(
                 f"workflow refresh: {path}" for path in refresh_result.updated_paths
+            )
+        if refresh_result.backup_paths:
+            _print_setup_progress(
+                "Workflow refresh backed up previous versions to: "
+                + ", ".join(refresh_result.backup_paths)
+            )
+        if refresh_result.foreign_paths:
+            _print_setup_progress(
+                "Workflow refresh left files that do not look cyclopsctl-generated "
+                "(pass --force-workflow to overwrite): "
+                + ", ".join(refresh_result.foreign_paths)
             )
         if refresh_result.skipped_paths:
             _print_setup_progress(

@@ -20,7 +20,7 @@ Cycle 1: when the before snapshot is `missing=True`, verification passes once th
 
 ## Integration
 
-`loop.run_cycles` captures before update (after implementation), runs update, reads after snapshot, then calls verify with `project_root`, `tag`, and `get_next_task_fn` for the secondary check.
+`loop.run_cycles` captures before update (after implementation), runs update, overwrites `current-handover-prompt.md` from `tasks next`, reads the after snapshot, then calls verify with `project_root`, `tag`, and `get_next_task_fn` for the secondary check. If the current task is still pending, that write keeps the same task id and verification fails.
 
 ## Prompt discipline (cyclopsctl + ai-context)
 

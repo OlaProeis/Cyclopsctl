@@ -44,8 +44,8 @@ Shared flags: `--tag <name>`, `--format json|plain`.
 | Show pending work | `tasks list pending` |
 | Mark task done | `tasks set-status --id=N --status=done` |
 | Task details | `tasks show N --format json` |
-| Handover / "next task to implement" | `list pending --format json`, then **lowest numeric parent id** |
-| Cyclopsctl run selection | `tasks next` (dependency-aware; may differ from lowest id) |
+| Handover / "next task to implement" | `tasks next` (lowest `in-progress`, else lowest `pending`, whose dependencies are done or cancelled; when empty, `Reason:` explains what blocks) |
+| Cyclopsctl run selection | `tasks next` (same dependency-aware choice; cyclopsctl writes the handover) |
 
 Storage: `.cyclopsctl/tasks/tasks.json`, active tag in `.cyclopsctl/tasks/state.json`.
 
@@ -79,7 +79,7 @@ cyclopsctl bootstrap --from-prd prd.md --project-root {{PROJECT_ROOT}}
 cyclopsctl analyze-complexity --project-root {{PROJECT_ROOT}}
 ```
 
-Bootstrap may refuse destructive re-parse — use `cyclopsctl launch --prd <file>` for a new phase tag.
+Bootstrap refuses to re-parse into a tag that already has tasks (it would reset statuses) — use `cyclopsctl launch --prd <file>` for a new phase tag, `--append` to add tasks, or `--replace` only when overwriting is intended.
 
 ## Starting runs
 

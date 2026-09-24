@@ -23,6 +23,21 @@ Store or backend errors are reserved for corrupt JSON, missing required files, o
 
 `cyclopsctl run` exits **0** and prints how many verified cycles completed in the run, e.g. `Task queue empty (tag='master'). Completed 2 verified cycle(s) in this run at ...`
 
+## Not runnable is not complete
+
+Before accepting an empty `next`, the loop lists the tag's non-done tasks (`list_pending`) and keeps those with a runnable status (`pending` / `in-progress`) that are not in the resume exclude set. If any remain, it raises `TaskQueueBlockedError` (`task_selection.py`) with:
+
+| Field | Meaning |
+|-------|---------|
+| `pending_ids` | Runnable tasks that were never offered |
+| `excluded_ids` | Ids skipped this run (`--resume` skips of tasks that are `done` in the store) |
+| `blocked_ids` | `NextTaskLookup.blocked_task_ids` from the backend (tasks waiting on unfinished dependencies), else `pending_ids` |
+| `reason` | The backend's own explanation (`NextTaskLookup.reason`) |
+
+The run stops with that error: no `Task queue empty` message, `empty_queue` stays `False`, the state file is **not** cleared (`tracker.mark_completed()` is not called), and history is not written. The same guard runs after each cycle when `write_next_handover` would otherwise write `# Task ID: 0` while runnable work remains. Tasks with parked statuses (`blocked`, `deferred`, `review`, `cancelled`) do not count as remaining work.
+
+Regression: a relaunch mid-phase with a stale resume list used to skip the runnable frontier, find nothing left, and report the phase complete with tasks still pending.
+
 ## Verification
 
 During handover verification, a secondary queue `next` that returns an empty queue is treated as advancement (all work complete).
@@ -31,8 +46,9 @@ During handover verification, a secondary queue `next` that returns an empty que
 
 - `src/cyclopsctl/tasks/types.py` — `NextTaskLookup`, shared dataclasses
 - `src/cyclopsctl/tasks/native_backend.py` — native `get_next`
-- `src/cyclopsctl/loop.py` — early stop on empty queue
-- `src/cyclopsctl/cli.py` — success message and exit 0
+- `src/cyclopsctl/loop.py` — early stop on empty queue; `_raise_if_queue_blocked` / `_remaining_runnable_ids`
+- `src/cyclopsctl/task_selection.py` — `TaskQueueBlockedError`
+- `src/cyclopsctl/cli.py` — success message and exit 0; `TaskQueueBlockedError` is a known run error (exit 2)
 - `src/cyclopsctl/verify.py` — secondary empty-queue handling
 
-Tests: `tests/test_tasks_cli.py`, `tests/test_loop.py`, `tests/test_verify.py`.
+Tests: `tests/test_tasks_cli.py`, `tests/test_loop.py`, `tests/test_verify.py`, `tests/test_queue_recovery.py`, `tests/test_task_resume.py`.

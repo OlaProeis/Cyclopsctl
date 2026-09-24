@@ -18,6 +18,7 @@ from cyclopsctl.routing import ComplexityReport, ModelRouter
 from cyclopsctl.session import CycleSession
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
 from cyclopsctl.tui import format_plain_summary
+from tests.conftest import scripted_next_task
 from tests.test_loop import _FakeAgent, _make_session_factory
 
 
@@ -167,7 +168,7 @@ def test_git_summary_captured_with_mocked_subprocess(project_tree: Path, tmp_pat
             result = run_cycles(
                 cfg,
                 router=_router(),
-                get_next_task_fn=lambda *_a, **_k: _next_task(),
+                get_next_task_fn=scripted_next_task(8, 9),
                 session_factory=_make_session_factory(
                     project_tree,
                     on_update=lambda _prompt: _advance_handover(project_tree, 8),
@@ -203,7 +204,7 @@ def test_export_transcript_dir_writes_sidecar(project_tree: Path, tmp_path: Path
     run_cycles(
         cfg,
         router=_router(),
-        get_next_task_fn=lambda *_a, **_k: _next_task(),
+        get_next_task_fn=scripted_next_task(8, 9),
         session_factory=_make_session_factory(
             project_tree,
             on_update=lambda _prompt: _advance_handover(project_tree, 8),

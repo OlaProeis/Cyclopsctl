@@ -99,6 +99,56 @@ strict_handover = false
 # retry_max_attempts = 3
 # retry_backoff_seconds = [5, 15]
 
+# Per-cycle time budgets (optional). Values are minutes; 0 disables a limit.
+# The orchestrator cancels the agent run when a limit is hit, leaves the task
+# pending, records a runtime fact, and never retries that attempt.
+#   implementation_timeout_minutes: wall clock for the implementation run
+#   update_timeout_minutes:         wall clock for the update run
+#   idle_timeout_minutes:           no agent activity (no stream events)
+#   test_timeout_minutes:           advisory per-test-command budget rendered
+#                                   into the handover for the agent
+# CLI: --implementation-timeout-minutes / --update-timeout-minutes /
+#      --idle-timeout-minutes / --test-timeout-minutes
+# [budget]
+# implementation_timeout_minutes = 120
+# update_timeout_minutes = 20
+# idle_timeout_minutes = 30
+# test_timeout_minutes = 15
+
+# Resource caps for the agent's build/test child processes (optional).
+# Applied as environment variables before the SDK bridge (and thus the agent
+# and every command it runs) is spawned. Existing env values are kept.
+#   max_build_jobs:        CARGO_BUILD_JOBS, MAKEFLAGS=-jN, CMAKE_BUILD_PARALLEL_LEVEL,
+#                          GOFLAGS=-p=N   (default: half the logical CPUs)
+#   max_test_threads:      RUST_TEST_THREADS, PYTEST_XDIST_AUTO_NUM_WORKERS (default: 2)
+#   node_max_old_space_mb: NODE_OPTIONS=--max-old-space-size (default: 4096)
+#   max_memory_gb:         HARD ceiling for the whole agent process tree via a
+#                          Windows Job Object (bridge -> agent -> cargo/node/...).
+#                          Commands exceeding it are killed. Windows only; no-op
+#                          elsewhere. Default: off. On a 32 GB host ~20 is sane.
+#   extra_env:             any additional variables to export
+# Set a value to 0 to leave that knob untouched; enabled = false disables all.
+# CLI: --max-build-jobs / --max-test-threads / --max-memory-gb
+# [resources]
+# enabled = true
+# max_build_jobs = 4
+# max_test_threads = 2
+# node_max_old_space_mb = 4096
+# max_memory_gb = 20
+# [resources.extra_env]
+# CARGO_INCREMENTAL = "0"
+
+# Project memory automation (optional).
+#   nudge:                after the update phase, if no fact was appended and the
+#                         task complexity >= nudge_min_complexity, send one short
+#                         same-agent follow-up asking for 1-3 durable facts
+#   auto_runtime_facts:   record budget breaches, run drops, model fallbacks and
+#                         handover-restore violations as facts automatically
+# [memory]
+# nudge = true
+# nudge_min_complexity = 5
+# auto_runtime_facts = true
+
 # Crash recovery state file (optional).
 # Default: .cyclopsctl/state.json under project_root (gitignored).
 # Set to "" to disable persistence. CLI: --state-file PATH or --no-state

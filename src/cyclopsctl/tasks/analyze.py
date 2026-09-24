@@ -28,12 +28,14 @@ from cyclopsctl.tasks.bootstrap_model import (
     should_fallback_bootstrap_model,
 )
 from cyclopsctl.tasks.models import DEFAULT_ANALYZE_MODEL, resolve_analyze_model
+from cyclopsctl.tasks.lock import task_store_lock
 from cyclopsctl.tasks.parse_prd import ParsePrdError, extract_json_text
 from cyclopsctl.tasks.store import (
     DEFAULT_TAG,
     TaskStore,
     TaskStoreValidationError,
     ensure_native_layout,
+    tag_has_unscored_tasks,
 )
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
@@ -225,7 +227,11 @@ def validate_analysis_items(
     return normalized
 
 
-def parse_analysis_payload(payload: Any) -> list[dict[str, Any]]:
+def parse_analysis_payload(
+    payload: Any,
+    *,
+    expected_task_ids: set[int] | None = None,
+) -> list[dict[str, Any]]:
     """Parse and validate complexity analysis from decoded JSON."""
     if isinstance(payload, list):
         items_raw = payload
@@ -238,11 +244,19 @@ def parse_analysis_payload(payload: Any) -> list[dict[str, Any]]:
     else:
         raise TaskStoreValidationError("parsed JSON must be an object or array")
 
-    return validate_analysis_items(items_raw)
+    return validate_analysis_items(items_raw, expected_task_ids=expected_task_ids)
 
 
-def parse_analysis_response(response_text: str) -> list[dict[str, Any]]:
-    """Extract JSON from an agent response and validate analysis records."""
+def parse_analysis_response(
+    response_text: str,
+    *,
+    expected_task_ids: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract JSON from an agent response and validate analysis records.
+
+    Passing ``expected_task_ids`` makes missing/extra ids part of the first
+    validation so the repair-retry path can ask the model to fix them.
+    """
     try:
         json_text = extract_json_text(response_text)
     except ParsePrdError as exc:
@@ -252,7 +266,7 @@ def parse_analysis_response(response_text: str) -> list[dict[str, Any]]:
     except json.JSONDecodeError as exc:
         raise AnalyzeComplexityError(f"invalid JSON in agent response: {exc}") from exc
     try:
-        return parse_analysis_payload(payload)
+        return parse_analysis_payload(payload, expected_task_ids=expected_task_ids)
     except TaskStoreValidationError as exc:
         raise AnalyzeComplexityError(str(exc)) from exc
 
@@ -262,7 +276,10 @@ def merge_analysis_chunks(chunks: Sequence[Sequence[dict[str, Any]]]) -> list[di
     merged: list[dict[str, Any]] = []
     for chunk in chunks:
         merged.extend(chunk)
-    return validate_analysis_items(merged)
+    try:
+        return validate_analysis_items(merged)
+    except TaskStoreValidationError as exc:
+        raise AnalyzeComplexityError(f"merged complexity analysis is invalid: {exc}") from exc
 
 
 def build_complexity_report(
@@ -308,11 +325,21 @@ def should_skip_analyze(
     *,
     skip_analyze: bool = False,
     skip_if_exists: bool = True,
+    tasks: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Return True when analysis should be skipped."""
+    """Return True when analysis should be skipped.
+
+    ``skip_if_exists`` only applies when the tag's tasks are already scored;
+    a report left behind by another tag (colliding ids) or a partially
+    scored tag must not suppress analysis.
+    """
     if skip_analyze:
         return True
-    return skip_if_exists and report_path.is_file()
+    if not skip_if_exists or not report_path.is_file():
+        return False
+    if tasks is not None and tag_has_unscored_tasks(tasks):
+        return False
+    return True
 
 
 def _resolve_api_key(explicit: str | None) -> str:
@@ -434,9 +461,9 @@ def _analyze_task_chunk(
     )
 
     try:
-        items = parse_analysis_response(response)
+        items = parse_analysis_response(response, expected_task_ids=expected_ids)
     except AnalyzeComplexityError as first_error:
-        _log_analyze_progress("invalid JSON from agent; retrying once with repair prompt")
+        _log_analyze_progress("invalid analysis from agent; retrying once with repair prompt")
         repair_prompt = render_analyze_repair_prompt(
             invalid_response=response,
             error_message=str(first_error),
@@ -452,13 +479,13 @@ def _analyze_task_chunk(
             list_models=list_models,
         )
         try:
-            items = parse_analysis_response(repair_response)
+            items = parse_analysis_response(repair_response, expected_task_ids=expected_ids)
         except AnalyzeComplexityError as second_error:
             raise AnalyzeComplexityError(
                 f"complexity analysis failed after repair retry: {second_error}"
             ) from second_error
 
-    return validate_analysis_items(items, expected_task_ids=expected_ids)
+    return items
 
 
 def analyze_complexity_with_cursor(
@@ -481,17 +508,21 @@ def analyze_complexity_with_cursor(
     store = TaskStore(resolved_root, backend="native")
     store.ensure_native_layout()
 
-    report_path = store.complexity_report_path()
+    active_tag, pending_tasks = list_pending_tasks(resolved_root, tag=tag)
+    active_tag = tag or active_tag or store.current_tag() or DEFAULT_TAG
+
+    # Per-tag report when present; legacy projects only have the global file.
+    report_path = store.complexity_report_path(tag=active_tag)
     if should_skip_analyze(
         report_path,
         skip_analyze=cfg.skip_analyze,
         skip_if_exists=cfg.skip_if_exists,
+        tasks=pending_tasks,
     ):
-        _log_analyze_progress("skipping complexity analysis (report exists or --skip-analyze)")
+        _log_analyze_progress(
+            f"skipping complexity analysis (tag {active_tag!r} already scored or --skip-analyze)"
+        )
         return False
-
-    active_tag, pending_tasks = list_pending_tasks(resolved_root, tag=tag)
-    active_tag = tag or active_tag or store.current_tag() or DEFAULT_TAG
 
     if not pending_tasks:
         _log_analyze_progress(f"no non-done tasks to analyze in tag {active_tag!r}")
@@ -542,12 +573,16 @@ def analyze_complexity_with_cursor(
 
     analysis = merge_analysis_chunks(chunk_results)
     report = build_complexity_report(analysis)
-    store.save_complexity_report(report)
+    # Per-tag file plus the global mirror (see TaskStore.save_complexity_report).
+    store.save_complexity_report(report, tag=active_tag)
 
     if cfg.backfill_complexity:
-        all_tasks = store.load_tag_tasks(active_tag)
-        updated_tasks = backfill_task_complexity(all_tasks, analysis)
-        store.save_tag_tasks(updated_tasks, tag=active_tag, merge=True)
+        # Lock across load → backfill → save so a concurrent set-status from
+        # the agent is not overwritten with stale statuses.
+        with task_store_lock(store.tasks_path):
+            all_tasks = store.load_tag_tasks(active_tag)
+            updated_tasks = backfill_task_complexity(all_tasks, analysis)
+            store.save_tag_tasks(updated_tasks, tag=active_tag, merge=True)
 
     _log_analyze_progress(
         f"saved complexity report for {len(analysis)} tasks to {report_path.name}"

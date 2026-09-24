@@ -10,12 +10,12 @@ Score pending native parent tasks for model routing and handover display using o
 | Backend API | `NativeTaskBackend.analyze_complexity()` → `analyze_complexity_with_cursor()` |
 | Core module | `src/cyclopsctl/tasks/analyze.py` |
 | Prompt template | `src/cyclopsctl/templates/analyze-complexity-prompt.md` |
-| Report path | `.cyclopsctl/reports/complexity-report.json` (single file per project; replaced on new-phase analyze) |
+| Report path | `.cyclopsctl/reports/<tag>/complexity-report.json` per tag, mirrored to `.cyclopsctl/reports/complexity-report.json` (last analyzed tag) for older consumers |
 | Tests | `tests/test_analyze.py`, `tests/test_cli_analyze_complexity.py` |
 
 ## Flow
 
-1. Skip when `skip_analyze=True` or when a report already exists and `skip_if_exists=True`. **Defaults:** pipeline callers (`bootstrap`, `init` repair) skip if the report exists; **`cyclopsctl analyze-complexity`** and **launch PRD-change** pass `skip_if_exists=False` so new tags always get scored.
+1. Skip when `skip_analyze=True`, or when the **tag's** report already exists, `skip_if_exists=True`, and every task in the tag already carries a `complexity` score (`tag_has_unscored_tasks`). A second tag therefore never inherits the first tag's scores through colliding ids. **Defaults:** pipeline callers (`bootstrap`, `init` repair) skip if the report exists; **`cyclopsctl analyze-complexity`** and **launch PRD-change** pass `skip_if_exists=False` so new tags always get scored.
 2. Load non-done parent tasks via `list_pending_tasks()` for the active tag.
 3. Batch tasks: one agent call when count ≤ 15; larger queues split into 15-task chunks.
 4. Render template with `{{TASKS_JSON}}` (id, title, description, details per task).
@@ -24,8 +24,10 @@ Score pending native parent tasks for model routing and handover display using o
 7. Extract and validate `complexityAnalysis` items (scores 1–10, required metadata fields).
 8. On parse failure: one repair prompt retry, then `AnalyzeComplexityError`.
 9. Merge chunk results, build report with `meta.generatedAt`, `tasksAnalyzed`, `usedResearch`.
-10. Persist report via `TaskStore.save_complexity_report()`.
-11. Optionally backfill `complexity` onto task records in `tasks.json` (`backfill_complexity=True` by default).
+10. Persist report via `TaskStore.save_complexity_report(report, tag=...)` — writes the per-tag file and the global mirror.
+11. Optionally backfill `complexity` onto task records in `tasks.json` (`backfill_complexity=True` by default) under the `tasks.json` advisory lock.
+
+`config.py` resolves `complexity_report` tag-aware as well: when the active (or `--tag`) tag has its own report it is preferred over the global mirror, so routing sees the right scores.
 
 ## Report shape
 

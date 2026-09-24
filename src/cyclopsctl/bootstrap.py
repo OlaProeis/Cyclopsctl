@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from cyclopsctl.config import (
@@ -14,7 +15,7 @@ from cyclopsctl.config import (
     load_config_file,
 )
 from cyclopsctl.env import load_project_env
-from cyclopsctl.prompt import render_synced_handover
+from cyclopsctl.prompt import HandoverTestBudget, render_synced_handover
 from cyclopsctl.routing import ComplexityReport, load_complexity_report
 from cyclopsctl.tasks.backend import (
     TaskBackend,
@@ -22,8 +23,8 @@ from cyclopsctl.tasks.backend import (
     get_task_backend,
 )
 from cyclopsctl.tasks.cli import TasksCliError
-from cyclopsctl.tasks.store import NATIVE_COMPLEXITY_REPORT_REL
-from cyclopsctl.tasks.types import TaskShowDetail
+from cyclopsctl.tasks.store import NATIVE_COMPLEXITY_REPORT_REL, TaskStoreError
+from cyclopsctl.tasks.types import NextTaskResult, TaskShowDetail, call_get_next_task
 from cyclopsctl.workflow_gen import (
     WorkflowGenError,
     generate_workflow_from_bootstrap,
@@ -46,40 +47,39 @@ class BootstrapError(RuntimeError):
 
 def _guard_destructive_reparse(config: "BootstrapConfig") -> None:
     """
-    Refuse a destructive re-parse that would overwrite an existing task list.
+    Refuse a re-parse that would overwrite an existing task list.
 
-    When the PRD differs (by path or content) from the last parse and tasks
-    already exist in the target tag, replacing them would discard finished work.
-    Direct the user to the non-destructive options instead.
+    Replacing the tag resets every ``done`` status, so it is only allowed with
+    an explicit ``--replace``. This applies regardless of whether the PRD
+    changed: re-running ``bootstrap`` with an *unchanged* PRD previously
+    slipped through and wiped progress.
     """
     # Lazy import: project_setup imports from this module.
     from cyclopsctl.project_setup import (
         DEFAULT_TAG,
         load_last_parsed_prd,
-        prd_source_changed,
         tasks_exist_in_tag,
     )
 
-    last = load_last_parsed_prd(config.project_root)
-    if last is None:
+    if config.replace:
         return
-    effective_tag = config.tag or last.tag or DEFAULT_TAG
+    last = load_last_parsed_prd(config.project_root)
+    effective_tag = config.tag or (last.tag if last is not None else None) or DEFAULT_TAG
     if not tasks_exist_in_tag(config.project_root, tag=effective_tag):
         return
-    prd_path = resolve_prd_path(config)
-    if not prd_source_changed(config.project_root, prd_path, last=last):
-        return
 
+    prd_path = resolve_prd_path(config)
     try:
         prd_display = prd_path.relative_to(config.project_root).as_posix()
     except ValueError:
         prd_display = prd_path.name
     raise BootstrapError(
-        f"PRD differs from the last parse and tasks already exist in tag "
-        f"{effective_tag!r}. Re-parsing would replace them. Run "
-        f"`cyclopsctl launch --prd {prd_display}` to start a new phase tag "
-        f"(keeps history), pass `--tag <name>` to target a fresh tag, or "
-        f"`--append` to add to the existing queue."
+        f"Tasks already exist in tag {effective_tag!r}; re-parsing would replace "
+        f"them and reset their statuses. Run `cyclopsctl launch --prd "
+        f"{prd_display}` to start a new phase tag (keeps history), pass "
+        f"`--tag <name>` to target a fresh tag, `--append` to add to the "
+        f"existing queue, or `--replace` to overwrite deliberately. Use "
+        f"`--sync-handover-only` to regenerate the handover without re-parsing."
     )
 
 
@@ -96,6 +96,8 @@ class BootstrapConfig:
     skip_analyze: bool = False
     sync_handover_only: bool = False
     append: bool = False
+    # Explicit opt-in to overwrite an existing tag (resets statuses).
+    replace: bool = False
     with_workflow: bool = False
     force_workflow: bool = False
     force_workflow_paths: frozenset[str] = frozenset()
@@ -123,6 +125,7 @@ def resolve_bootstrap_config(
     skip_analyze: bool = False,
     sync_handover_only: bool = False,
     append: bool = False,
+    replace: bool = False,
     with_workflow: bool = False,
     force_workflow: bool = False,
     force_workflow_paths: list[str] | None = None,
@@ -132,6 +135,8 @@ def resolve_bootstrap_config(
     root = (project_root or Path.cwd()).resolve()
     if not root.is_dir():
         raise BootstrapError(f"Project root is not a directory: {root}")
+    if append and replace:
+        raise BootstrapError("--append and --replace are mutually exclusive")
 
     if complexity_report is not None:
         resolved_report = complexity_report.expanduser().resolve()
@@ -148,6 +153,7 @@ def resolve_bootstrap_config(
         skip_analyze=skip_analyze,
         sync_handover_only=sync_handover_only,
         append=append,
+        replace=replace,
         with_workflow=with_workflow,
         force_workflow=force_workflow,
         force_workflow_paths=normalize_force_paths(root, force_workflow_paths),
@@ -215,6 +221,37 @@ def _tech_stack_from_existing_handover(handover_path: Path) -> str | None:
     return None
 
 
+DEFAULT_VERIFICATION_COMMAND = "python -m pytest"
+
+
+def _verification_command_from_existing_handover(handover_path: Path) -> str | None:
+    """Read the command inside the ``## Verification`` fenced block, if any."""
+    if not handover_path.is_file():
+        return None
+    try:
+        text = handover_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    in_section = False
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_section = stripped == "## Verification"
+            in_fence = False
+            continue
+        if not in_section:
+            continue
+        if stripped.startswith("```"):
+            if in_fence:
+                return None
+            in_fence = True
+            continue
+        if in_fence and stripped:
+            return stripped
+    return None
+
+
 def _detect_git_branch(project_root: Path) -> str:
     try:
         completed = subprocess.run(
@@ -260,51 +297,118 @@ def copy_workflow_templates(project_root: Path) -> tuple[str, ...]:
     return tuple(copied)
 
 
-def sync_current_handover(
-    config: BootstrapConfig,
+def task_show_from_next_result(task: NextTaskResult) -> TaskShowDetail:
+    """Build a minimal show record when the task queue has no full detail."""
+    return TaskShowDetail(
+        task_id=task.task_id,
+        title=task.title,
+        description=task.description,
+        details=None,
+        test_strategy=None,
+        priority=task.priority,
+        dependencies=(),
+        status=task.status,
+        complexity=task.complexity,
+    )
+
+
+def write_next_handover(
     *,
-    backend: TaskBackend | None = None,
+    project_root: Path,
+    current_handover: Path,
+    complexity_report: Path,
+    tag: str | None,
+    get_next_task_fn: Callable[..., object],
+    show_task_fn: Callable[..., TaskShowDetail] | None = None,
+    project_name: str | None = None,
+    tech_stack: str | None = None,
+    branch: str | None = None,
+    verification_command: str | None = None,
+    exclude_task_ids: set[int] | None = None,
+    test_budget: HandoverTestBudget | None = None,
 ) -> tuple[str, int | None]:
-    resolved_backend = backend or resolve_bootstrap_backend(config)
-    next_lookup = resolved_backend.get_next(
-        config.project_root,
-        tag=config.tag,
-    )
-    prd_path = resolve_prd_path(config) if config.from_prd or (config.project_root / DEFAULT_PRD).is_file() else None
-    project_name = (
-        _project_name_from_prd(prd_path)
-        if prd_path is not None
-        else config_project_fallback_name(config.project_root)
-    )
-    tech_stack = _default_tech_stack(config, prd_path)
-    branch = _detect_git_branch(config.project_root)
+    """Write ``current-handover-prompt.md`` for dependency-aware ``tasks next``.
 
-    task_detail = None
-    task_id: int | None = None
-    complexity = None
-
-    if next_lookup.found and next_lookup.task is not None:
-        task_id = next_lookup.task.numeric_id
-        task_detail = resolved_backend.show(
-            config.project_root,
-            str(task_id),
-            tag=config.tag,
+    ``verification_command`` defaults to the command in the existing handover's
+    ``## Verification`` block so the project's test command survives cycles.
+    """
+    if verification_command is None:
+        verification_command = (
+            _verification_command_from_existing_handover(current_handover)
+            or DEFAULT_VERIFICATION_COMMAND
         )
-        report = load_complexity_report(config.complexity_report)
+    lookup = call_get_next_task(
+        get_next_task_fn,
+        project_root,
+        tag=tag,
+        exclude_task_ids=exclude_task_ids,
+    )
+    found = bool(getattr(lookup, "found", False))
+    task = getattr(lookup, "task", None)
+    task_detail: TaskShowDetail | None = None
+    task_id: int | None = None
+    if found and task is not None:
+        task_id = int(task.numeric_id)
+        shown: TaskShowDetail | None = None
+        if show_task_fn is not None:
+            try:
+                shown = show_task_fn(project_root, str(task_id), tag=tag)
+            except (TasksCliError, TaskStoreError):
+                shown = None
+        task_detail = shown or task_show_from_next_result(task)
+        report = load_complexity_report(complexity_report)
         complexity = _complexity_for_task(report, task_detail)
         if complexity is not None and task_detail.complexity != complexity:
             task_detail = _replace_complexity(task_detail, complexity)
 
     handover_text = render_synced_handover(
         task=task_detail,
-        project_name=project_name,
-        project_root=config.project_root,
-        tech_stack=tech_stack,
-        branch=branch,
+        project_name=project_name or config_project_fallback_name(project_root),
+        project_root=project_root,
+        tech_stack=tech_stack
+        or _tech_stack_from_existing_handover(current_handover)
+        or "See ai-context.md",
+        branch=branch or _detect_git_branch(project_root),
+        verification_command=verification_command,
+        test_budget=test_budget,
     )
-    config.current_handover.parent.mkdir(parents=True, exist_ok=True)
-    config.current_handover.write_text(handover_text, encoding="utf-8", newline="\n")
+    current_handover.parent.mkdir(parents=True, exist_ok=True)
+    current_handover.write_text(handover_text, encoding="utf-8", newline="\n")
     return handover_text, task_id
+
+
+def sync_current_handover(
+    config: BootstrapConfig,
+    *,
+    backend: TaskBackend | None = None,
+) -> tuple[str, int | None]:
+    resolved_backend = backend or resolve_bootstrap_backend(config)
+    prd_path = (
+        resolve_prd_path(config)
+        if config.from_prd or (config.project_root / DEFAULT_PRD).is_file()
+        else None
+    )
+    project_name = (
+        _project_name_from_prd(prd_path)
+        if prd_path is not None
+        else config_project_fallback_name(config.project_root)
+    )
+    return write_next_handover(
+        project_root=config.project_root,
+        current_handover=config.current_handover,
+        complexity_report=config.complexity_report,
+        tag=config.tag,
+        get_next_task_fn=lambda root, tag=None, **_kwargs: resolved_backend.get_next(
+            root, tag=tag
+        ),
+        show_task_fn=lambda root, task_id, tag=None: resolved_backend.show(
+            root, task_id, tag=tag
+        ),
+        project_name=project_name,
+        tech_stack=_default_tech_stack(config, prd_path),
+        branch=_detect_git_branch(config.project_root),
+        verification_command=config.test_cmd,
+    )
 
 
 def _complexity_for_task(report: ComplexityReport, task_detail) -> int | None:
@@ -313,18 +417,8 @@ def _complexity_for_task(report: ComplexityReport, task_detail) -> int | None:
     return report.score_for(task_detail.numeric_id)
 
 
-def _replace_complexity(task_detail, complexity: int) -> TaskShowDetail:
-    return TaskShowDetail(
-        task_id=task_detail.task_id,
-        title=task_detail.title,
-        description=task_detail.description,
-        details=task_detail.details,
-        test_strategy=task_detail.test_strategy,
-        priority=task_detail.priority,
-        dependencies=task_detail.dependencies,
-        status=task_detail.status,
-        complexity=complexity,
-    )
+def _replace_complexity(task_detail: TaskShowDetail, complexity: int) -> TaskShowDetail:
+    return replace(task_detail, complexity=complexity)
 
 
 def run_bootstrap(
@@ -375,7 +469,7 @@ def run_bootstrap(
                 force_paths=sorted(config.force_workflow_paths),
             )
             copied = workflow_result.generated_paths
-    except (TasksCliError, WorkflowGenError, ValueError, RuntimeError) as exc:
+    except (TasksCliError, TaskStoreError, WorkflowGenError, ValueError, RuntimeError) as exc:
         raise BootstrapError(str(exc)) from exc
 
     return BootstrapResult(

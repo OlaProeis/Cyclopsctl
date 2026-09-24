@@ -6,19 +6,21 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - **Implementation sessions:** follow **Implementation Phase Rules** below only.
 - **Update sessions:** follow **Update Phase Rules** below only when you receive the update handover prompt.
 - Only do the task specified; do not start the next task or go over scope.
-- Run your project test command before finishing.
+- **Test policy:** targeted tests for what you changed first; the full project test command **at most once** per cycle, at the end of implementation, within the handover's **Test & Resource Budget**. Never in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
 - Follow existing code patterns and conventions.
 - Use Context7 MCP to fetch library documentation when needed (resolve library ID first, then fetch docs). Task operations use **`cyclopsctl tasks` CLI only**.
 
 ## Implementation Phase Rules
 - Implement and test only the current parent task in `current-handover-prompt.md`.
+- Meet the task Test Strategy within the handover's Test & Resource Budget; skip anything listed under "Manual Verification" (a human runs that).
 - Use Context7 MCP for up-to-date library documentation when implementing unfamiliar APIs or frameworks.
 - Do not mark tasks done, rewrite handover files, or edit docs during implementation.
 
 ## Update Phase Rules
 - Follow every step in `update-handover-prompt.md` after implementation.
-- Rewrite `current-handover-prompt.md` for the next task only in the update phase.
-- Update `ai-context.md` as **additive whole-project memory** (never clear prior-phase facts unless obsolete/wrong; soft target ≤ ~1000 lines).
+- Do not rewrite `current-handover-prompt.md`. Cyclopsctl writes the next handover from `cyclopsctl tasks next`.
+- Append durable facts with `cyclopsctl memory add`; facts live in `.cyclopsctl/memory/facts.jsonl`, not in this file.
+- Do not re-run the test suite in the update phase.
 - Use `cyclopsctl tasks list` (all tasks table), `list pending`, `show`, and `set-status` with `--project-root` from the handover Environment section.
 - Document by feature (e.g., `auth-layer.md`), not by task number; update `docs/index.md` when adding documentation.
 
@@ -29,9 +31,9 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 ## Handover Files
 | File | Who may edit | When |
 |------|----------------|------|
-| `current-handover-prompt.md` | Update-phase agent only | After implementation |
+| `current-handover-prompt.md` | Cyclopsctl | After the update phase, from `tasks next` |
 | `update-handover-prompt.md` | Human / template only | Never edited by agents |
-| `ai-context.md` | Update-phase agent only | Every update phase — additive whole-project memory (see update handover step 2) |
+| `ai-context.md` | Update-phase agent only | Only when architecture/conventions change (additive); durable facts go to `cyclopsctl memory add`, not here |
 
 ## Where Things Live
 | Want to... | Look in... |

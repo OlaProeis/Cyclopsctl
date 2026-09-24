@@ -51,8 +51,13 @@ The template at `cyclopsctl.toml.example` documents every supported TOML key wit
 | Strict handover alignment | `strict_handover` | `--strict-handover` | `false` (warn on Task ID mismatch; see `docs/workflow/handover-alignment.md`) |
 | Task source | `task_source` | `--task-source` | `handover` (`sequential`; see `docs/tasks/task-selection.md`) |
 | Pinned next cycle | `task_id` | `--task-id` | — (pending task validated via `cyclopsctl tasks show`) |
+| Run budget | `[budget]` table | `--implementation-timeout-minutes`, `--update-timeout-minutes`, `--idle-timeout-minutes`, `--test-timeout-minutes` | see `docs/runtime/run-budget.md` |
+| Resource caps | `[resources]` table | `--max-build-jobs`, `--max-test-threads`, `--max-memory-gb` | see `docs/runtime/resource-caps.md` |
+| Memory automation | `[memory]` table | — | see `docs/workflow/memory-automation.md` |
 
 Relative paths in TOML or CLI resolve against `project_root`. Missing or non-absolute `project_root` fails fast with `ConfigError`.
+
+Boolean keys (`plain`, `strict_handover`, `fresh`, `resume`, `dry_run`, `git_summary`, `require_ai_context`, `opus_enabled`, `fable_enabled`, `fix`) are parsed strictly: TOML `true`/`false`, or the strings `true/yes/on/1` and `false/no/off/0`. Anything else (`"maybe"`) raises `ConfigError` instead of silently becoming `True`. `task_backend` (or `[tasks] backend`) must be `native`; other values raise `ConfigError`.
 
 ## Cycle-1 prompt selection
 

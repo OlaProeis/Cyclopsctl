@@ -218,12 +218,15 @@ def test_bare_launch_after_phase_switch_does_not_retrigger(
 # --------------------------------------------------------------------------- #
 
 
-def _bootstrap_config(root: Path, *, prd: str = "prd.md", tag=None, append=False) -> BootstrapConfig:
+def _bootstrap_config(
+    root: Path, *, prd: str = "prd.md", tag=None, append=False, replace=False
+) -> BootstrapConfig:
     return resolve_bootstrap_config(
         project_root=root,
         from_prd=root / prd,
         tag=tag,
         append=append,
+        replace=replace,
     )
 
 
@@ -236,11 +239,14 @@ def test_guard_raises_on_changed_prd_with_existing_tasks(tmp_path: Path):
         _guard_destructive_reparse(_bootstrap_config(root))
 
 
-def test_guard_allows_unchanged_prd(tmp_path: Path):
+def test_guard_blocks_unchanged_prd_into_populated_tag(tmp_path: Path):
+    """Re-parsing an unchanged PRD still resets statuses, so it needs --replace."""
     root = tmp_path / "repo"
     _write_initialized_project(root)
-    # No exception when the PRD is unchanged.
-    _guard_destructive_reparse(_bootstrap_config(root))
+    with pytest.raises(BootstrapError, match="--replace"):
+        _guard_destructive_reparse(_bootstrap_config(root))
+    # Explicit opt-in passes.
+    _guard_destructive_reparse(_bootstrap_config(root, replace=True))
 
 
 def test_guard_allows_new_empty_tag(tmp_path: Path):
@@ -265,7 +271,7 @@ def test_run_bootstrap_blocks_destructive_reparse(tmp_path: Path):
 
     from cyclopsctl.bootstrap import run_bootstrap
 
-    with pytest.raises(BootstrapError, match="Re-parsing would replace them"):
+    with pytest.raises(BootstrapError, match="re-parsing would replace them"):
         run_bootstrap(_bootstrap_config(root), backend=_ExplodingBackend())
 
 

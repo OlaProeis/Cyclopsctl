@@ -49,11 +49,17 @@ def test_normalize_task_backend_rejects_unknown_value():
         normalize_task_backend("sqlite")
 
 
-def test_resolve_task_backend_always_native():
+def test_resolve_task_backend_defaults_to_native_and_validates_explicit_values():
+    from cyclopsctl.tasks.backend import TaskBackendError
+
     assert resolve_task_backend({}, {}) == DEFAULT_TASK_BACKEND
-    assert resolve_task_backend({"task_backend": "legacy"}, {}) == "native"
-    file_cfg = {"tasks": {"backend": "legacy"}}
-    assert resolve_task_backend({}, file_cfg) == "native"
+    assert resolve_task_backend({"task_backend": "native"}, {}) == "native"
+    assert resolve_task_backend({}, {"tasks": {"backend": "NATIVE"}}) == "native"
+    # Unknown values fail loudly instead of being silently coerced.
+    with pytest.raises(TaskBackendError, match="task-backend must be one of"):
+        resolve_task_backend({"task_backend": "legacy"}, {})
+    with pytest.raises(TaskBackendError):
+        resolve_task_backend({}, {"tasks": {"backend": "legacy"}})
 
 
 def test_get_task_backend_returns_native_implementation():

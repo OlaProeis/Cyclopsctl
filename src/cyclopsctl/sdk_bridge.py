@@ -44,14 +44,80 @@ DEFAULT_BRIDGE_TIMEOUT_SECONDS = 3600.0
 
 InstallClientFn = Callable[..., Any]
 
+# Optional hard memory ceiling (bytes) applied to the bridge process tree via a
+# Windows Job Object. Set by the CLI from ``[resources] max_memory_gb`` before
+# ``managed_sdk_bridge`` runs; ``None`` means env caps only.
+_BRIDGE_MAX_MEMORY_BYTES: int | None = None
+
+
+def configure_bridge_memory_cap(max_memory_bytes: int | None) -> None:
+    """Set (or clear) the job-object memory ceiling for bridges launched later."""
+    global _BRIDGE_MAX_MEMORY_BYTES
+    _BRIDGE_MAX_MEMORY_BYTES = (
+        int(max_memory_bytes) if max_memory_bytes and max_memory_bytes > 0 else None
+    )
+
+
+def bridge_memory_cap_bytes() -> int | None:
+    return _BRIDGE_MAX_MEMORY_BYTES
+
+
+# Lower bound for the bridge RPC timeout derived from the run budget. A single
+# ``run.wait()`` must be allowed to outlast the longest phase deadline, or the
+# bridge ``ReadTimeout`` fires first and is classified as a transient failure
+# (fresh-agent retry that redoes the work). Set by the CLI before the bridge
+# starts; ``None`` means no budget-derived floor.
+_BRIDGE_TIMEOUT_FLOOR_SECONDS: float | None = None
+# Slack added on top of the longest phase deadline so the watchdog cancels
+# before the transport gives up.
+BRIDGE_TIMEOUT_BUDGET_MARGIN_SECONDS = 15 * 60.0
+
+
+def configure_bridge_timeout_floor(seconds: float | None) -> None:
+    """Set (or clear) the minimum bridge RPC timeout for clients installed later."""
+    global _BRIDGE_TIMEOUT_FLOOR_SECONDS
+    _BRIDGE_TIMEOUT_FLOOR_SECONDS = (
+        float(seconds) if seconds is not None and seconds > 0 else None
+    )
+
+
+def bridge_timeout_floor_seconds() -> float | None:
+    return _BRIDGE_TIMEOUT_FLOOR_SECONDS
+
+
+def bridge_timeout_floor_from_budget(
+    phase_timeouts_minutes: tuple[int | None, ...],
+    *,
+    margin_seconds: float = BRIDGE_TIMEOUT_BUDGET_MARGIN_SECONDS,
+) -> float | None:
+    """Timeout floor covering the longest enabled phase deadline plus margin.
+
+    Returns ``None`` when no phase has a deadline: with unbounded phases the
+    transport timeout cannot be derived and the operator must set
+    ``CYCLOPSCTL_BRIDGE_TIMEOUT_SECONDS`` (or ``0`` to disable) explicitly.
+    """
+    enabled = [minutes for minutes in phase_timeouts_minutes if minutes is not None]
+    if not enabled:
+        return None
+    return max(enabled) * 60.0 + margin_seconds
+
 
 def resolve_bridge_client_timeout(
     *, env: dict[str, str] | None = None
 ) -> float | None:
-    """Resolve the bridge RPC timeout from env; ``None`` disables timeouts."""
+    """Resolve the bridge RPC timeout; ``None`` disables timeouts.
+
+    Precedence: explicit ``CYCLOPSCTL_BRIDGE_TIMEOUT_SECONDS`` wins (including
+    ``0`` to disable). Otherwise the default is the larger of
+    ``DEFAULT_BRIDGE_TIMEOUT_SECONDS`` and the budget-derived floor installed
+    with ``configure_bridge_timeout_floor``.
+    """
     source = env if env is not None else os.environ
     raw = source.get(_BRIDGE_TIMEOUT_ENV, "").strip()
     if not raw:
+        floor = _BRIDGE_TIMEOUT_FLOOR_SECONDS
+        if floor is not None and floor > DEFAULT_BRIDGE_TIMEOUT_SECONDS:
+            return floor
         return DEFAULT_BRIDGE_TIMEOUT_SECONDS
     if raw.lower() in {"0", "none", "off", "disabled", "disable"}:
         return None
@@ -80,6 +146,8 @@ class ManagedBridge:
     url: str
     auth_token: str
     client: Any = None
+    # Windows job object holding the bridge tree (None when not applied).
+    job: Any = field(default=None, repr=False)
     _closed: bool = field(default=False, repr=False)
 
     def is_alive(self) -> bool:
@@ -99,6 +167,13 @@ class ManagedBridge:
         except Exception:
             logger.debug("Graceful bridge shutdown failed", exc_info=True)
         _terminate_process(self.process)
+        if self.job is not None:
+            # KILL_ON_JOB_CLOSE: releasing the handle reaps any survivor in the
+            # tree that ``taskkill /T`` missed (orphans of an exited shell).
+            try:
+                self.job.close()
+            except Exception:
+                logger.debug("Closing bridge job object failed", exc_info=True)
         os.environ.pop(_BRIDGE_URL_ENV, None)
         os.environ.pop(_BRIDGE_TOKEN_ENV, None)
         os.environ.pop(_BRIDGE_AUTH_TOKEN_ENV, None)
@@ -249,10 +324,15 @@ def launch_bridge_for_windows(
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
+        **bridge_spawn_kwargs(),
     )
     if process.stderr is None:
         _terminate_process(process)
         raise SdkBridgeError("Bridge process stderr is unavailable")
+
+    # Assign to a memory-capped job right after spawn so the agent and every
+    # command it runs inherit the ceiling before they allocate anything.
+    job = _assign_bridge_job(process.pid)
 
     deadline = time.monotonic() + timeout
     stderr_lines: list[str] = []
@@ -288,6 +368,7 @@ def launch_bridge_for_windows(
                 url=endpoint.url,
                 auth_token=endpoint.auth_token,
                 client=client,
+                job=job,
             )
             _register_active_bridge(bridge)
             _start_stderr_drain(process)
@@ -296,7 +377,23 @@ def launch_bridge_for_windows(
         raise SdkBridgeError("Timed out waiting for cursor-sdk-bridge discovery")
     except Exception:
         _terminate_process(process)
+        if job is not None:
+            job.close()
         raise
+
+
+def _assign_bridge_job(pid: int) -> Any:
+    """Wrap the bridge in a Windows job object when a memory cap is configured."""
+    cap = bridge_memory_cap_bytes()
+    if cap is None:
+        return None
+    from cyclopsctl.job_object import assign_memory_capped_job
+
+    try:
+        return assign_memory_capped_job(pid, cap)
+    except Exception:
+        logger.warning("Job object memory cap could not be applied", exc_info=True)
+        return None
 
 
 def _start_stderr_drain(process: subprocess.Popen[str]) -> None:
@@ -376,24 +473,82 @@ def managed_sdk_bridge(
                 replacement.close()
 
 
+def bridge_spawn_kwargs() -> dict[str, Any]:
+    """Popen options that isolate the bridge tree from console signals.
+
+    Windows: ``CREATE_NEW_PROCESS_GROUP`` so a console Ctrl+C reaches only
+    cyclopsctl (which then cancels the run and closes the bridge in order)
+    instead of racing node's own handler. POSIX: ``start_new_session`` so the
+    whole tree can be killed with ``killpg``, including grandchildren whose
+    intermediate shell already exited.
+    """
+    if sys.platform == "win32":
+        flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flag} if flag else {}
+    return {"start_new_session": True}
+
+
 def _terminate_process(process: subprocess.Popen[str]) -> None:
     if process.poll() is not None:
         return
     # The bridge spawns child node/npm/test processes; terminating only the
     # bridge PID orphans that tree. On Windows use ``taskkill /T`` to kill the
-    # whole tree; elsewhere fall back to terminate/kill of the bridge process.
+    # whole tree; on POSIX kill the process group created at spawn time.
     if sys.platform == "win32" and _taskkill_tree(process.pid):
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             logger.debug("Bridge process still alive after taskkill tree", exc_info=True)
         return
+    if sys.platform != "win32" and _killpg_tree(process.pid):
+        try:
+            process.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            _killpg_tree(process.pid, force=True)
     process.terminate()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=5)
+
+
+def _killpg_tree(pid: int, *, force: bool = False) -> bool:
+    """Signal the bridge's process group (POSIX). Returns whether it was sent."""
+    killpg = getattr(os, "killpg", None)
+    getpgid = getattr(os, "getpgid", None)
+    if killpg is None or getpgid is None:
+        return False
+    import signal as _signal
+
+    try:
+        pgid = getpgid(pid)
+        if pgid == os.getpgid(0):
+            # Not in its own group (spawned without start_new_session); do
+            # not kill ourselves.
+            return False
+        killpg(pgid, _signal.SIGKILL if force else _signal.SIGTERM)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
+def kill_active_bridges() -> None:
+    """Hard-kill every managed bridge tree (used by the second-SIGINT exit path)."""
+    for bridge in list(_ACTIVE_BRIDGES):
+        try:
+            if bridge.job is not None:
+                # Deterministic: every member of the job dies, orphans included.
+                bridge.job.terminate()
+                bridge.job.close()
+            elif sys.platform == "win32":
+                _taskkill_tree(bridge.process.pid)
+            else:
+                _killpg_tree(bridge.process.pid, force=True) or bridge.process.kill()
+        except Exception:
+            logger.debug("Hard bridge kill failed", exc_info=True)
+        _unregister_active_bridge(bridge)
 
 
 def _taskkill_tree(pid: int) -> bool:

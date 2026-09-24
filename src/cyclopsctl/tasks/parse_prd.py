@@ -134,7 +134,12 @@ def extract_json_text(response_text: str) -> str:
 
     start = min(starts)
     decoder = json.JSONDecoder()
-    _, end = decoder.raw_decode(stripped[start:])
+    try:
+        _, end = decoder.raw_decode(stripped[start:])
+    except json.JSONDecodeError as exc:
+        # Truncated / partial model output: surface as a pipeline error so the
+        # repair-retry path handles it instead of a raw traceback.
+        raise ParsePrdError(f"agent response contains truncated or invalid JSON: {exc}") from exc
     return stripped[start : start + end]
 
 
@@ -183,6 +188,9 @@ def _normalize_task_record(task: Any, *, index: int) -> dict[str, Any]:
         "dependencies": [str(dep) for dep in dependencies],
         "status": normalized_status,
     }
+    manual_verification = str(task.get("manualVerification") or "").strip()
+    if manual_verification:
+        normalized["manualVerification"] = manual_verification
 
     if task.get("complexity") is not None:
         try:
@@ -205,7 +213,28 @@ def validate_parsed_tasks(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         raise TaskStoreValidationError(
             f"task ids must be sequential starting at 1; got {ids}"
         )
+    _validate_dependencies(normalized)
     return normalized
+
+
+def _validate_dependencies(tasks: list[dict[str, Any]]) -> None:
+    """Reject dependencies that can never be satisfied.
+
+    Within a freshly parsed batch every dependency must name another task in
+    the same batch (ids are renumbered from 1, so references outside the batch
+    are model hallucinations) and a task may not depend on itself.
+    """
+    known = {str(task["id"]) for task in tasks}
+    for task in tasks:
+        task_id = str(task["id"])
+        for dep in task["dependencies"]:
+            if dep == task_id:
+                raise TaskStoreValidationError(f"task {task_id} depends on itself")
+            if dep not in known:
+                raise TaskStoreValidationError(
+                    f"task {task_id} depends on unknown task {dep!r} "
+                    f"(valid ids: 1-{len(tasks)})"
+                )
 
 
 def parse_tasks_payload(payload: Any) -> list[dict[str, Any]]:

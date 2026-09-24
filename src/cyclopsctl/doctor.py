@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Mapping
@@ -562,6 +563,54 @@ def check_active_tag_mismatch(
     )
 
 
+def check_resource_caps(
+    project_root: Path,
+    *,
+    resources_configured: bool,
+    which: Callable[[str], str | None] | None = None,
+) -> DiagnosticCheck | None:
+    """Warn when a heavy build system is present and no ``[resources]`` caps are set.
+
+    Defaults already cap build jobs / test threads, but on 32 GB hosts a Rust
+    or C++ workspace usually needs an explicit, lower setting. Also points at
+    ``.wslconfig`` when WSL is available, because VM memory is outside any
+    process-tree cap.
+    """
+    from cyclopsctl.resources import detect_heavy_build_markers
+
+    markers = detect_heavy_build_markers(project_root)
+    if not markers:
+        return None
+    lookup = which or shutil.which
+    wsl_hint = ""
+    if sys.platform == "win32" and lookup("wsl") is not None:
+        wsl_hint = (
+            " WSL detected: cap VM memory in %USERPROFILE%\\.wslconfig "
+            "([wsl2] memory=...) since VMs are outside process-tree limits."
+        )
+    if resources_configured:
+        return DiagnosticCheck(
+            name="Resource caps",
+            passed=True,
+            detail=f"[resources] configured for {', '.join(markers)}.{wsl_hint}",
+            informational=bool(wsl_hint),
+        )
+    return DiagnosticCheck(
+        name="Resource caps",
+        passed=True,
+        detail=(
+            f"Heavy build markers ({', '.join(markers)}) without an explicit "
+            f"[resources] section; defaults cap build jobs at half the CPUs and "
+            f"test threads at 2.{wsl_hint}"
+        ),
+        informational=True,
+        remediation=(
+            "Add [resources] to cyclopsctl.toml (max_build_jobs, max_test_threads, "
+            "node_max_old_space_mb) sized for this machine's RAM."
+        ),
+    )
+
+
 def check_workspace_dirty(project_root: Path) -> DiagnosticCheck | None:
     """Report uncommitted git changes as an informational brownfield warning."""
     try:
@@ -869,10 +918,16 @@ def run_diagnostics(
     include_workspace_dirty: bool = False,
 ) -> list[DiagnosticCheck]:
     """Run all doctor checks and return ordered results."""
-    _ = which
     checks = [check_api_key(env=env)]
     checks.append(check_sdk_bridge(config.project_root, bridge_manager=bridge_manager))
     checks.append(check_native_tasks_directory(config.project_root))
+    resource_check = check_resource_caps(
+        config.project_root,
+        resources_configured=config.resources_configured,
+        which=which,
+    )
+    if resource_check is not None:
+        checks.append(resource_check)
     if native_tasks_storage_exists(config.project_root):
         backend = _resolve_brownfield_backend(config, runner=runner)
         checks.append(

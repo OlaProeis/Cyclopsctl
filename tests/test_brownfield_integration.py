@@ -384,15 +384,18 @@ def test_b4_resume_skips_completed_tasks_in_loop(
             )
         return NextTaskLookup.empty(tag="master")
 
-    lookup, skipped = _resolve_runnable_task(
+    lookup, skipped, dropped = _resolve_runnable_task(
         config,
         resolve_selected=resolve_selected,
-        completed_task_ids=completed,
+        completed_task_ids=set(completed),
         resume_exclude=set(),
+        # Brownfield fixture: tasks 1-5 are done in the store, 6 is pending.
+        task_is_done=lambda task_id: task_id <= 5,
         log=CycleLogger(),
         cycle_number=1,
     )
 
+    assert dropped == []
     assert [task.task_id for task in skipped] == [1, 2, 3, 4, 5]
     assert lookup.found is True
     assert lookup.task is not None

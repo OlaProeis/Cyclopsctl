@@ -14,11 +14,13 @@ from cyclopsctl.config import (
 )
 from cyclopsctl.prompt import snapshot_handover
 from cyclopsctl.tasks.cli import (
+    NEXT_SELECTABLE_STATUSES,
     get_next_task,
     get_task_by_id,
     list_pending_task_results,
+    pending_task_dependencies_satisfied,
 )
-from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
+from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult, call_get_next_task
 
 ListPendingTasksFn = Callable[..., list[NextTaskResult]]
 GetTaskByIdFn = Callable[..., NextTaskLookup]
@@ -30,6 +32,70 @@ QUEUE_COMPLETE_TASK_ID = 0
 
 class TaskSelectionError(RuntimeError):
     """Task selection or validation failed."""
+
+
+class TaskQueueBlockedError(RuntimeError):
+    """Nothing is runnable but pending tasks remain: the phase is not complete.
+
+    Raised instead of reporting "Task queue empty" when the runnable frontier
+    was excluded (``--resume`` skips) or every remaining task waits on a
+    dependency that is not done. The run stops without clearing the state
+    file or writing history, so the pending work is never reported as a
+    finished phase.
+    """
+
+    def __init__(
+        self,
+        *,
+        pending_ids: tuple[int, ...],
+        excluded_ids: tuple[int, ...],
+        blocked_ids: tuple[int, ...],
+        tag: str | None,
+        reason: str | None = None,
+    ) -> None:
+        self.pending_ids = pending_ids
+        self.excluded_ids = excluded_ids
+        self.blocked_ids = blocked_ids
+        self.tag = tag
+        self.reason = reason
+        super().__init__(self._message())
+
+    def _message(self) -> str:
+        tag_part = f" on tag {self.tag!r}" if self.tag else ""
+        parts = [
+            f"Task queue{tag_part} is not complete: {len(self.pending_ids)} pending task(s) "
+            f"remain but none is runnable (ids: {_format_ids(self.pending_ids)})."
+        ]
+        if self.excluded_ids:
+            parts.append(
+                "Excluded from selection this run (--resume / already-finished ids): "
+                f"{_format_ids(self.excluded_ids)}."
+            )
+        if self.blocked_ids:
+            parts.append(
+                f"Blocked on dependencies that are not done: {_format_ids(self.blocked_ids)}."
+            )
+        if self.reason:
+            parts.append(f"Backend: {self.reason}.")
+        parts.append(
+            "Check `cyclopsctl tasks list pending` and the task dependencies; "
+            "the run did not mark the phase complete."
+        )
+        return " ".join(parts)
+
+
+def _format_ids(ids: tuple[int, ...]) -> str:
+    return ", ".join(str(task_id) for task_id in ids) if ids else "none"
+
+
+def task_status_is_runnable(status: str | None) -> bool:
+    """Whether a task with ``status`` may drive a cycle.
+
+    ``pending`` is the normal case. ``in-progress`` is a task cyclopsctl
+    marked at cycle start whose run never reached the update phase (crash,
+    reboot, budget breach); it must be continued, not skipped.
+    """
+    return (status or "").strip() in NEXT_SELECTABLE_STATUSES
 
 
 def format_selection_mismatch_message(
@@ -45,24 +111,6 @@ def format_selection_mismatch_message(
         f"backend next task ID {backend_next_id} "
         f"(task-source: {task_source}; project: {project_root})"
     )
-
-
-def _task_to_lookup(task: NextTaskResult, *, tag: str | None) -> NextTaskLookup:
-    return NextTaskLookup.from_task(task, tag=tag)
-
-
-def _lowest_pending_task(
-    tasks: list[NextTaskResult],
-    *,
-    tag: str | None,
-    exclude_task_ids: set[int] | None = None,
-) -> NextTaskLookup:
-    exclude = exclude_task_ids or set()
-    eligible = [task for task in tasks if task.numeric_id not in exclude]
-    if not eligible:
-        return NextTaskLookup.empty(tag=tag)
-    selected = min(eligible, key=lambda task: task.numeric_id)
-    return _task_to_lookup(selected, tag=tag)
 
 
 def handover_selection_fallback_reason(
@@ -99,10 +147,18 @@ def handover_selection_fallback_reason(
     )
     if not lookup.found or lookup.task is None:
         return f"handover Task ID {snap.task_id} was not found in the task queue"
-    if lookup.task.status != "pending":
+    if not task_status_is_runnable(lookup.task.status):
         return (
             f"handover Task ID {snap.task_id} is not pending "
             f"(status: {lookup.task.status!r})"
+        )
+    if not pending_task_dependencies_satisfied(
+        config.project_root,
+        snap.task_id,
+        tag=tag,
+    ):
+        return (
+            f"handover Task ID {snap.task_id} has dependencies that are not done"
         )
     return None
 
@@ -139,29 +195,42 @@ def _resolve_handover_task(
             if lookup.found and lookup.task is not None:
                 return lookup
 
-    pending_lookup = _resolve_sequential_task(
+    _ = list_pending_tasks_fn
+    return _call_next_task(
+        get_next_task_fn,
         config.project_root,
         tag=tag,
-        list_pending_tasks_fn=list_pending_tasks_fn,
         exclude_task_ids=exclude,
     )
-    if pending_lookup.found:
-        return pending_lookup
-    return get_next_task_fn(config.project_root, tag=tag)
+
+
+def _call_next_task(
+    get_next_task_fn: GetNextTaskFn,
+    project_root: Path,
+    *,
+    tag: str | None,
+    exclude_task_ids: set[int],
+) -> NextTaskLookup:
+    return call_get_next_task(  # type: ignore[return-value]
+        get_next_task_fn,
+        project_root,
+        tag=tag,
+        exclude_task_ids=exclude_task_ids,
+    )
 
 
 def _resolve_sequential_task(
     project_root: Path,
     *,
     tag: str | None,
-    list_pending_tasks_fn: ListPendingTasksFn,
+    get_next_task_fn: GetNextTaskFn,
     exclude_task_ids: set[int] | None = None,
 ) -> NextTaskLookup:
-    pending = list_pending_tasks_fn(project_root, tag=tag)
-    return _lowest_pending_task(
-        pending,
+    return _call_next_task(
+        get_next_task_fn,
+        project_root,
         tag=tag,
-        exclude_task_ids=exclude_task_ids,
+        exclude_task_ids=exclude_task_ids or set(),
     )
 
 
@@ -179,7 +248,7 @@ def _resolve_pinned_task(
         raise TaskSelectionError(f"Pinned task ID {task_id} was not found in the task queue")
 
     task = lookup.task
-    if task.status != "pending":
+    if not task_status_is_runnable(task.status):
         raise TaskSelectionError(
             f"Pinned task ID {task_id} is not pending (status: {task.status!r})"
         )
@@ -220,10 +289,11 @@ def resolve_cycle_task(
         return _resolve_pinned_task(config, tag=tag, get_task_by_id_fn=resolve_show)
 
     if config.task_source == "sequential":
+        _ = resolve_pending
         return _resolve_sequential_task(
             config.project_root,
             tag=tag,
-            list_pending_tasks_fn=resolve_pending,
+            get_next_task_fn=resolve_next,
             exclude_task_ids=exclude_task_ids,
         )
 
@@ -263,7 +333,7 @@ def build_cycle_task_resolver(
         exclude_task_ids: set[int] | None = None,
     ) -> NextTaskLookup:
         call_count["n"] += 1
-        effective_tag = tag if tag is not None else config.tag
+        _ = tag  # config.tag is authoritative for handover-backed selection
         return resolve_cycle_task(
             config,
             allow_missing_handover=call_count["n"] == 1,
@@ -282,10 +352,12 @@ __all__ = [
     "GetTaskByIdFn",
     "ListPendingTasksFn",
     "QUEUE_COMPLETE_TASK_ID",
+    "TaskQueueBlockedError",
     "TaskSelectionError",
     "TaskSelectionState",
     "build_cycle_task_resolver",
     "format_selection_mismatch_message",
     "handover_selection_fallback_reason",
     "resolve_cycle_task",
+    "task_status_is_runnable",
 ]

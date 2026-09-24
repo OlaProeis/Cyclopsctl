@@ -10,6 +10,7 @@ from typing import Any
 
 from cyclopsctl.state import write_atomic
 from cyclopsctl.tasks.backend import TaskBackendKind
+from cyclopsctl.tasks.lock import task_store_lock
 
 DEFAULT_TAG = "master"
 
@@ -87,13 +88,34 @@ def resolve_tag_state_path(
     return (project_root / NATIVE_TAG_STATE_REL).resolve()
 
 
+def _tag_dir_name(tag: str) -> str:
+    """Filesystem-safe directory name for a tag."""
+    cleaned = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in tag.strip())
+    return cleaned or DEFAULT_TAG
+
+
+def tag_complexity_report_path(project_root: Path, tag: str) -> Path:
+    """Per-tag complexity report: ``.cyclopsctl/reports/<tag>/complexity-report.json``.
+
+    Task ids restart at 1 in every tag, so a single project-global report
+    silently mixes scores across phases. Each tag gets its own file; the
+    global path is kept as a mirror of the most recently analyzed tag.
+    """
+    return (project_root / ".cyclopsctl" / "reports" / _tag_dir_name(tag) / "complexity-report.json").resolve()
+
+
 def resolve_complexity_report_path(
     project_root: Path,
     *,
     backend: TaskBackendKind = "native",
     override: Path | None = None,
+    tag: str | None = None,
 ) -> Path:
-    """Return the complexity report path for the selected backend or override."""
+    """Return the complexity report path for the selected backend or override.
+
+    With ``tag`` the per-tag report is returned when it exists (falling back to
+    the global path otherwise, so pre-existing projects keep working).
+    """
     if override is not None:
         candidate = override.expanduser()
         if not candidate.is_absolute():
@@ -102,7 +124,23 @@ def resolve_complexity_report_path(
             candidate = candidate.resolve()
         return candidate
     _ = backend
+    if tag:
+        per_tag = tag_complexity_report_path(project_root, tag)
+        if per_tag.is_file():
+            return per_tag
     return (project_root / NATIVE_COMPLEXITY_REPORT_REL).resolve()
+
+
+def tag_has_unscored_tasks(tasks: list[dict[str, Any]]) -> bool:
+    """True when any non-done task lacks a backfilled ``complexity`` score."""
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        if str(task.get("status", "")).strip() == "done":
+            continue
+        if task.get("complexity") is None:
+            return True
+    return False
 
 
 def ensure_native_layout(project_root: Path) -> None:
@@ -261,22 +299,27 @@ def save_tag_tasks(
     merge: bool = True,
     validate_cycles: bool = True,
 ) -> None:
-    """Persist tasks for one tag, optionally merging with existing tags."""
-    if merge and path.is_file():
-        try:
-            document = load_tasks_document(path)
-        except TaskStoreNotFoundError:
+    """Persist tasks for one tag, optionally merging with existing tags.
+
+    The merge is a read-modify-write, so it runs under the advisory
+    ``tasks.json.lock`` (see ``tasks/lock.py``).
+    """
+    with task_store_lock(path):
+        if merge and path.is_file():
+            try:
+                document = load_tasks_document(path)
+            except TaskStoreNotFoundError:
+                document = {}
+            except TaskStoreCorruptError:
+                raise
+        else:
             document = {}
-        except TaskStoreCorruptError:
-            raise
-    else:
-        document = {}
 
-    if validate_cycles:
-        validate_no_circular_dependencies(tasks)
+        if validate_cycles:
+            validate_no_circular_dependencies(tasks)
 
-    document[tag] = {"tasks": tasks}
-    save_tasks_document(path, document, validate_cycles=False)
+        document[tag] = {"tasks": tasks}
+        save_tasks_document(path, document, validate_cycles=False)
 
 
 def load_tag_state(path: Path) -> TagState:
@@ -337,12 +380,18 @@ class TaskStore:
     def tag_state_path(self) -> Path:
         return resolve_tag_state_path(self.project_root, backend=self.backend)
 
-    def complexity_report_path(self, override: Path | None = None) -> Path:
+    def complexity_report_path(
+        self, override: Path | None = None, *, tag: str | None = None
+    ) -> Path:
         return resolve_complexity_report_path(
             self.project_root,
             backend=self.backend,
             override=override,
+            tag=tag,
         )
+
+    def tag_complexity_report_path(self, tag: str) -> Path:
+        return tag_complexity_report_path(self.project_root, tag)
 
     def ensure_native_layout(self) -> None:
         if self.backend != "native":
@@ -402,5 +451,14 @@ class TaskStore:
         self,
         data: dict[str, Any],
         override: Path | None = None,
+        *,
+        tag: str | None = None,
     ) -> None:
+        """Persist a report. With ``tag`` also write the per-tag file.
+
+        The global file mirrors the most recently analyzed tag so callers that
+        only know the default path keep reading current scores.
+        """
+        if tag:
+            save_complexity_report(self.tag_complexity_report_path(tag), data)
         save_complexity_report(self.complexity_report_path(override), data)

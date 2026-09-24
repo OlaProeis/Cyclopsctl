@@ -11,12 +11,18 @@ The cyclopsctl prepends `ai-context.md` to **implementation** prompts only. Hand
 ```
 # AI Context
 
-<full ai-context file contents>
+<ai-context file contents, with the ## Project Memory section omitted>
+
+# Project Facts
+
+<facts relevant to the current task, when any exist>
 
 ---
 
 <current-handover body>
 ```
+
+Facts live in `.cyclopsctl/memory/facts.jsonl`. The first run copies existing `## Project Memory` bullets into that file (tagged `imported`) and does not edit `ai-context.md`. Injection keeps facts tagged `always`, facts for the current task and its dependencies, then token overlap with the task title, description, and details. The attachment is capped at 12 facts and 6000 characters. Update agents append with `cyclopsctl memory add` and must not shrink the file. Cyclopsctl also appends facts itself (runtime events, same-agent nudge) — see `docs/workflow/memory-automation.md`.
 
 **Update** (`attach_ai_context=False`):
 

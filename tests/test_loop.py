@@ -25,6 +25,7 @@ from cyclopsctl.runner import AgentRunError
 from cyclopsctl.session import CycleSession
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
 from cyclopsctl.task_selection import TaskSelectionError
+from tests.conftest import scripted_next_task
 
 
 class _FakeRun:
@@ -219,7 +220,7 @@ def test_run_cycles_retries_implementation_with_composer_after_opus_billing_fail
 
     result = run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_tasks(9)[0],
+        get_next_task_fn=scripted_next_task(9, 10),
         router=router,
         session_factory=lambda **kwargs: _CountingSession(
             project_root=project_tree,
@@ -248,7 +249,7 @@ def test_run_cycles_executes_n_verified_cycles(project_tree: Path):
 
     result = run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: next_queue.pop(0),
+        get_next_task_fn=scripted_next_task(8, 9, 9, 10),
         router=_router(),
         session_factory=_make_session_factory(project_tree, on_update=on_update),
     )
@@ -303,7 +304,7 @@ def test_run_cycles_injects_ai_context_into_agent_prompts(project_tree: Path):
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=lambda **kwargs: _CaptureSession(
             project_root=project_tree,
@@ -358,7 +359,7 @@ def test_run_cycles_sends_update_handover_template(project_tree: Path):
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=lambda **kwargs: _CaptureSession(
             project_root=project_tree,
@@ -406,7 +407,7 @@ def test_run_cycles_cycle_one_uses_current_handover_when_present(project_tree: P
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=lambda **kwargs: _CaptureSession(
             project_root=project_tree,
@@ -463,11 +464,9 @@ def test_run_cycles_later_cycles_use_current_handover(project_tree: Path):
             )
             return self.update
 
-    next_queue = _next_tasks(8, 9)
-
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: next_queue.pop(0),
+        get_next_task_fn=scripted_next_task(8, 9, 9, 10),
         router=_router(),
         session_factory=lambda **kwargs: _CaptureSession(
             project_root=project_tree,
@@ -476,7 +475,7 @@ def test_run_cycles_later_cycles_use_current_handover(project_tree: Path):
     )
 
     assert "# Task ID: 8\n\nImplement task 8.\n" in impl_prompts[0]
-    assert "# Task ID: 9\n\nNext task.\n" in impl_prompts[1]
+    assert "# Task ID: 9" in impl_prompts[1]
     assert initial_handover == "# Task ID: 8\n\nImplement task 8.\n"
 
 
@@ -499,11 +498,9 @@ def test_run_cycles_same_agent_for_update_different_agent_per_cycle(project_tree
             )
             return result
 
-    next_queue = _next_tasks(8, 9)
-
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: next_queue.pop(0),
+        get_next_task_fn=scripted_next_task(8, 9, 9, 10),
         router=_router(),
         session_factory=lambda **kwargs: _TrackSession(
             project_root=project_tree,
@@ -567,9 +564,9 @@ def test_run_cycles_stops_on_verification_failure(project_tree: Path):
 
     def get_next(_root: Path, *, tag: str | None = None) -> NextTaskLookup:
         calls["next"] += 1
-        return _next_tasks(8, 9)[calls["next"] - 1]
+        return _next_tasks(8)[0]
 
-    with pytest.raises(HandoverVerificationError, match="unchanged"):
+    with pytest.raises(HandoverVerificationError, match="same task"):
         run_cycles(
             cfg,
             get_next_task_fn=get_next,
@@ -577,7 +574,7 @@ def test_run_cycles_stops_on_verification_failure(project_tree: Path):
             session_factory=_make_session_factory(project_tree),
         )
 
-    assert calls["next"] == 1
+    assert calls["next"] == 3
 
 
 def test_run_cycles_snapshot_before_update_uses_allow_missing_on_cycle_one(
@@ -602,7 +599,7 @@ def test_run_cycles_snapshot_before_update_uses_allow_missing_on_cycle_one(
     with patch("cyclopsctl.verify.snapshot_handover", side_effect=tracking_snapshot):
         run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+            get_next_task_fn=scripted_next_task(8, 9),
             router=_router(),
             session_factory=_make_session_factory(project_tree, on_update=on_update),
         )
@@ -657,7 +654,7 @@ def test_run_cycles_restores_handover_when_impl_modifies_it(project_tree: Path):
 
     result = run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=lambda **kwargs: _ImplMutatingSession(
             project_root=project_tree,
@@ -667,9 +664,12 @@ def test_run_cycles_restores_handover_when_impl_modifies_it(project_tree: Path):
     )
 
     assert result.completed_cycles == 1
-    assert (project_tree / "current-handover-prompt.md").read_text(encoding="utf-8") == (
-        "# Task ID: 9\n\nAdvanced by update.\n"
+    handover_after = (project_tree / "current-handover-prompt.md").read_text(
+        encoding="utf-8"
     )
+    assert "# Task ID: 9" in handover_after
+    assert "Advanced by update" not in handover_after
+    assert "Edited by impl agent" not in handover_after
     assert (
         snapshot_handover(update_path).content_hash == update_hash_at_start
     )
@@ -694,7 +694,7 @@ def test_run_cycles_strict_fails_when_impl_modifies_handover(project_tree: Path)
     with pytest.raises(ImplementationHandoverViolationError, match="implementation"):
         run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+            get_next_task_fn=scripted_next_task(8, 9),
             router=_router(),
             session_factory=lambda **kwargs: _ImplMutatingSession(
                 project_root=project_tree,
@@ -765,7 +765,7 @@ def test_run_cycles_empty_queue_after_completed_cycles(project_tree: Path):
 
     seed_native_tasks(project_tree, task_ids=(8, 9))
     cfg = _config(project_tree, cycles=5)
-    next_queue = _next_tasks(8, 9)
+    next_queue = _next_tasks(8, 9, 9)
     advance = {"count": 0}
 
     def on_update(_prompt: str) -> None:
@@ -853,7 +853,7 @@ def test_run_cycles_alignment_mismatch_warns_and_continues(project_tree: Path, c
     with caplog.at_level("WARNING"):
         result = run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+            get_next_task_fn=scripted_next_task(8, 9),
             router=_router(),
             session_factory=_make_session_factory(project_tree, on_update=on_update),
         )
@@ -881,13 +881,16 @@ def test_run_cycles_handover_mode_allows_next_priority_ahead_of_handover(
         }
     )
     agent_created = {"value": False}
+    # Strict mode requires the update agent to mark the task done; the fake
+    # store flips status once the update phase has run.
+    task_status = {"21": "pending"}
 
     def _lookup(task_id: int) -> NextTaskLookup:
         tasks = {
             21: NextTaskResult(
                 task_id="21",
                 title="Task 21",
-                status="pending",
+                status=task_status["21"],
                 priority="medium",
                 complexity=6,
                 tag="master",
@@ -908,6 +911,7 @@ def test_run_cycles_handover_mode_allows_next_priority_ahead_of_handover(
                 "# Task ID: 22\n\nAdvanced.\n",
                 encoding="utf-8",
             )
+            task_status["21"] = "done"
             return super().run_update(prompt)
 
     result = run_cycles(
@@ -952,6 +956,7 @@ def test_run_cycles_alignment_mismatch_strict_fails_before_agent(project_tree: P
     with pytest.raises(HandoverAlignmentError) as exc_info:
         run_cycles(
             cfg,
+            get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
             list_pending_tasks_fn=lambda _root, tag=None: [_task(8)],
             router=_router(),
             session_factory=lambda **kwargs: _NoAgentSession(
@@ -1023,7 +1028,7 @@ def test_run_cycles_cycle_one_missing_handover_skips_alignment(project_tree: Pat
     with caplog.at_level("WARNING"):
         result = run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+            get_next_task_fn=scripted_next_task(8, 9),
             router=_router(),
             session_factory=_make_session_factory(project_tree, on_update=on_update),
         )
@@ -1131,7 +1136,7 @@ def test_run_cycles_sequential_mode_picks_lowest_pending(project_tree: Path):
     )
 
     assert result.completed_cycles == 1
-    assert result.outcomes[0].task_id == 2
+    assert result.outcomes[0].task_id == 7
 
 
 def test_run_cycles_warns_when_selected_differs_from_backend_next(
@@ -1182,7 +1187,7 @@ def test_run_cycles_no_mismatch_warning_when_selected_matches_backend_next(
     with caplog.at_level("WARNING"):
         result = run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _lookup(8),
+            get_next_task_fn=scripted_next_task(8, 9),
             get_task_by_id_fn=lambda _root, task_id, tag=None: _lookup(int(task_id)),
             router=_router(),
             session_factory=_make_session_factory(project_tree, on_update=on_update),
@@ -1204,7 +1209,7 @@ def test_run_cycles_clears_state_on_success(project_tree: Path):
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=_make_session_factory(project_tree, on_update=on_update),
     )
@@ -1250,7 +1255,7 @@ def test_run_cycles_no_state_when_disabled(project_tree: Path):
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+        get_next_task_fn=scripted_next_task(8, 9),
         router=_router(),
         session_factory=_make_session_factory(project_tree, on_update=on_update),
     )
@@ -1293,7 +1298,7 @@ def test_run_cycles_captures_queue_snapshot_from_list_pending(
     with caplog.at_level(logging.INFO, logger="cyclopsctl.cycle"):
         run_cycles(
             cfg,
-            get_next_task_fn=lambda _root, tag=None: _next_tasks(8)[0],
+            get_next_task_fn=scripted_next_task(8, 9),
             list_pending_tasks_fn=list_pending,
             router=_router(),
             session_factory=_make_session_factory(project_tree, on_update=on_update),
@@ -1333,7 +1338,7 @@ def test_run_cycles_queue_snapshot_includes_session_completed_ids(project_tree: 
 
     run_cycles(
         cfg,
-        get_next_task_fn=lambda _root, tag=None: next_queue.pop(0),
+        get_next_task_fn=scripted_next_task(8, 9, 9, 10),
         list_pending_tasks_fn=list_pending,
         router=_router(),
         session_factory=_make_session_factory(project_tree, on_update=on_update),
@@ -1344,3 +1349,35 @@ def test_run_cycles_queue_snapshot_includes_session_completed_ids(project_tree: 
         "Queue: [●8] [9] [10] [11] (4 pending)",
         "Queue: [✓8] [●9] [10] [11] … (4 pending)",
     ]
+
+
+def test_warn_complexity_report_when_tasks_exist(project_tree: Path, caplog: pytest.LogCaptureFixture):
+    import logging
+
+    from cyclopsctl.loop import _warn_complexity_report
+    from cyclopsctl.tui import RichCycleLogger
+
+    router = _router()
+    router.report_problem = "invalid"
+    logger = RichCycleLogger()
+    with caplog.at_level(logging.WARNING):
+        _warn_complexity_report(_config(project_tree, cycles=1), router, logger)
+    assert "Complexity report is invalid" in caplog.text
+    assert logger.state.complexity_warning.startswith("Complexity report is invalid")
+
+
+def test_warn_complexity_report_stays_quiet_without_tasks(
+    project_tree: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    import logging
+
+    from cyclopsctl.loop import _warn_complexity_report
+    from tests.conftest import seed_native_tasks
+
+    seed_native_tasks(project_tree, task_ids=())
+    router = _router()
+    router.report_problem = "missing"
+    with caplog.at_level(logging.WARNING):
+        _warn_complexity_report(_config(project_tree, cycles=1), router, CycleLogger())
+    assert "Complexity report is missing" not in caplog.text

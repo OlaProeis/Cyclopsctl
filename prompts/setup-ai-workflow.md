@@ -137,9 +137,9 @@ Same as the project’s standard update template:
 
 - Update phase only; CLI only; `cyclopsctl tasks set-status`, `list pending`, `show` with `--project-root`
 - Docs + `docs/index.md`; minimal docs for scaffold work
-- Rewrite `current-handover-prompt.md` only here; must change `# Task ID:`
-- Pick next task by **lowest numeric pending parent id** — not `cyclopsctl tasks next` priority ordering
-- If no next task → `# Task ID: 0` completion stub
+- Do not rewrite `current-handover-prompt.md`; cyclopsctl writes the next handover from `cyclopsctl tasks next`
+- Append durable facts with `cyclopsctl memory add` instead of growing a Project Memory section
+- If no next task, cyclopsctl writes `# Task ID: 0`
 - Do not edit `update-handover-prompt.md`
 - Final checklist + cyclopsctl verification note if applicable
 
