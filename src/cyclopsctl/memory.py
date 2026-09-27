@@ -297,17 +297,27 @@ def project_memory_bullets(content: str) -> list[str]:
 
 
 def strip_project_memory_section(content: str) -> str:
-    """Return ai-context text without the Project Memory section."""
-    match = _PROJECT_MEMORY_HEADING_RE.search(content)
-    if match is None:
+    """Return ai-context text without any ``## Project Memory`` section.
+
+    Long-running projects end up with more than one such section (an agent
+    appended a second one at the end of the file); every occurrence is
+    removed so the prompt carries rules and architecture, not the log.
+    """
+    trailing_newline = content.endswith("\n")
+    trimmed = content
+    for _ in range(50):  # bounded: one iteration per section
+        match = _PROJECT_MEMORY_HEADING_RE.search(trimmed)
+        if match is None:
+            break
+        rest = trimmed[match.end() :]
+        next_heading = _NEXT_HEADING_RE.search(rest)
+        if next_heading is None:
+            trimmed = trimmed[: match.start()].rstrip()
+        else:
+            trimmed = (trimmed[: match.start()] + rest[next_heading.start() :]).rstrip()
+    if trimmed == content:
         return content
-    rest = content[match.end() :]
-    next_heading = _NEXT_HEADING_RE.search(rest)
-    if next_heading is None:
-        trimmed = content[: match.start()].rstrip()
-    else:
-        trimmed = (content[: match.start()] + rest[next_heading.start() :]).rstrip()
-    if content.endswith("\n"):
+    if trailing_newline:
         return trimmed + "\n"
     return trimmed
 

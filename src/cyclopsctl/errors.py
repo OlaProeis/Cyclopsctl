@@ -13,6 +13,7 @@ from cyclopsctl.session import SessionError
 from cyclopsctl.task_selection import TaskQueueBlockedError, TaskSelectionError
 from cyclopsctl.tasks.cli import TasksCliError
 from cyclopsctl.alignment import HandoverAlignmentError
+from cyclopsctl.verification import VerificationFailedError
 from cyclopsctl.verify import (
     AiContextVerificationError,
     HandoverVerificationError,
@@ -37,6 +38,7 @@ KNOWN_RUN_ERRORS = (
     TaskQueueBlockedError,
     TaskSelectionError,
     TasksCliError,
+    VerificationFailedError,
 )
 
 __all__ = [

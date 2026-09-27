@@ -41,7 +41,7 @@ class BudgetConfig:
     test_timeout_minutes: int | None = DEFAULT_TEST_TIMEOUT_MINUTES
 
     def phase_timeout_minutes(self, phase: str) -> int | None:
-        if phase == "implementation":
+        if _is_implementation_like(phase):
             return self.implementation_timeout_minutes
         # update, followup/nudge, and any other short same-agent send
         return self.update_timeout_minutes
@@ -96,8 +96,21 @@ class RunBudget:
         )
 
 
+def _is_implementation_like(phase: str) -> bool:
+    """Phases that do real code work and deserve the implementation budget.
+
+    ``verify-fix`` is the same-agent follow-up after cyclopsctl's verification
+    run failed; a 20-minute bookkeeping budget is too short to fix a red suite.
+    """
+    return phase == "implementation" or phase.startswith("verify-fix")
+
+
 def _phase_key(phase: str) -> str:
-    return "implementation_timeout_minutes" if phase == "implementation" else "update_timeout_minutes"
+    return (
+        "implementation_timeout_minutes"
+        if _is_implementation_like(phase)
+        else "update_timeout_minutes"
+    )
 
 
 def _parse_minutes(key: str, raw: Any) -> int | None:

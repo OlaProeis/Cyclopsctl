@@ -22,6 +22,7 @@ from dataclasses import dataclass
 logger = logging.getLogger(__name__)
 
 # winnt.h
+JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
 JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
@@ -120,8 +121,16 @@ class JobHandle:
             logger.debug("CloseHandle(job) failed", exc_info=True)
 
 
-def assign_memory_capped_job(pid: int, max_memory_bytes: int) -> JobHandle | None:
+def assign_memory_capped_job(
+    pid: int,
+    max_memory_bytes: int,
+    *,
+    max_process_memory_bytes: int | None = None,
+) -> JobHandle | None:
     """Put ``pid`` (and all its future children) in a job capped at ``max_memory_bytes``.
+
+    ``max_process_memory_bytes`` additionally caps any single member so one
+    runaway linker or test binary is killed before it starves the tree.
 
     Returns ``None`` (after logging) when unsupported or when any Win32 call
     fails, so callers degrade to environment caps only. Nested jobs are
@@ -139,10 +148,12 @@ def assign_memory_capped_job(pid: int, max_memory_bytes: int) -> JobHandle | Non
         return None
 
     info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-    info.BasicLimitInformation.LimitFlags = (
-        JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    )
+    flags = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     info.JobMemoryLimit = max_memory_bytes
+    if max_process_memory_bytes is not None and 0 < max_process_memory_bytes <= max_memory_bytes:
+        flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        info.ProcessMemoryLimit = max_process_memory_bytes
+    info.BasicLimitInformation.LimitFlags = flags
     ok = _kernel32.SetInformationJobObject(
         job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
     )
@@ -175,7 +186,12 @@ def assign_memory_capped_job(pid: int, max_memory_bytes: int) -> JobHandle | Non
         return None
 
     logger.info(
-        "Assigned pid %s to a job object capped at %.1f GB", pid, max_memory_bytes / (1024**3)
+        "Assigned pid %s to a job object capped at %.1f GB (per process %s)",
+        pid,
+        max_memory_bytes / (1024**3),
+        "off"
+        if max_process_memory_bytes is None
+        else f"{max_process_memory_bytes / (1024**3):.1f} GB",
     )
     return JobHandle(handle=job, max_memory_bytes=max_memory_bytes)
 

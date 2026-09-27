@@ -562,6 +562,59 @@ def update_prompt_runs_tests(content: str) -> bool:
     return False
 
 
+AI_CONTEXT_RULES_HEADING = "## Rules (DO NOT UPDATE)"
+AI_CONTEXT_RULES_END_HEADING = "## Conventions"
+
+# Words that mark a test-command mention as *policy-compliant* in the rules
+# blocks: the line is about targeted tests or about cyclopsctl owning the run.
+_TARGETED_TEST_HINT_RE = re.compile(
+    r"targeted|cyclopsctl runs|run by cyclopsctl|handover'?s rule|at most once",
+    re.IGNORECASE,
+)
+_UPDATE_REWRITES_HANDOVER_RE = re.compile(
+    r"\*\*DO:\*\*\s*Rewrite\s+`?current-handover-prompt\.md`?",
+    re.IGNORECASE,
+)
+
+
+def ai_context_rules_span(content: str) -> tuple[int, int] | None:
+    """Character span of the cyclopsctl-owned rules blocks in ``ai-context.md``.
+
+    Covers ``## Rules (DO NOT UPDATE)`` through the line before
+    ``## Conventions``. ``None`` when either marker is missing or misordered —
+    the caller must then treat the whole file as unstructured.
+    """
+    start = content.find(AI_CONTEXT_RULES_HEADING)
+    if start < 0:
+        return None
+    end = content.find(AI_CONTEXT_RULES_END_HEADING, start + len(AI_CONTEXT_RULES_HEADING))
+    if end < 0:
+        return None
+    return start, end
+
+
+def ai_context_rules_run_full_tests(content: str) -> bool:
+    """True when the rules blocks tell the agent to run the test command itself.
+
+    Older generated ``ai-context.md`` files said "Run `cargo test` after code
+    changes" and "Run `cargo test` before finishing". On a large project that
+    is two to four full-suite runs per cycle. Lines about *targeted* tests, or
+    saying cyclopsctl runs the suite, are the current policy and pass.
+    """
+    span = ai_context_rules_span(content)
+    rules = content if span is None else content[span[0] : span[1]]
+    for raw_line in rules.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not _line_mentions_test_command(line):
+            continue
+        if _TEST_NEGATION_RE.search(line) or _TARGETED_TEST_HINT_RE.search(line):
+            continue
+        return True
+    return False
+
+
 def workflow_file_staleness_reasons(content: str, relative_path: str) -> tuple[str, ...]:
     """Return human-readable staleness reasons for a workflow file."""
     if relative_path not in WORKFLOW_STALENESS_RELATIVE_PATHS:
@@ -576,6 +629,20 @@ def workflow_file_staleness_reasons(content: str, relative_path: str) -> tuple[s
             reasons.append("missing Implementation Phase Rules")
         if "Update Phase Rules" not in content:
             reasons.append("missing Update Phase Rules")
+        if "lowest numeric" in content.lower():
+            reasons.append(
+                "selects the lowest numeric task id instead of cyclopsctl tasks next"
+            )
+        if _UPDATE_REWRITES_HANDOVER_RE.search(content):
+            reasons.append(
+                "tells the update phase to rewrite current-handover-prompt.md "
+                "(cyclopsctl writes the next handover itself)"
+            )
+        if ai_context_rules_run_full_tests(content):
+            reasons.append(
+                "rules tell the agent to run the full test command itself "
+                "(current policy: targeted tests only; cyclopsctl runs the suite)"
+            )
     elif relative_path == "update-handover-prompt.md":
         if not CYCLOPSCTL_TASKS_RE.search(content):
             reasons.append("missing cyclopsctl tasks CLI references")
@@ -888,6 +955,23 @@ def generate_workflow_files(config: WorkflowGenConfig) -> WorkflowGenResult:
     )
 
 
+def merge_ai_context_rules(existing: str, rendered: str) -> str:
+    """Replace only the rules blocks of an existing ``ai-context.md``.
+
+    Everything from ``## Rules (DO NOT UPDATE)`` to just before
+    ``## Conventions`` is taken from the freshly rendered template; the rest
+    of the file (conventions, architecture, project memory) is preserved
+    verbatim. Falls back to the full rendered template when either file lacks
+    the markers.
+    """
+    existing_span = ai_context_rules_span(existing)
+    rendered_span = ai_context_rules_span(rendered)
+    if existing_span is None or rendered_span is None:
+        return rendered
+    new_rules = rendered[rendered_span[0] : rendered_span[1]]
+    return existing[: existing_span[0]] + new_rules + existing[existing_span[1] :]
+
+
 def refresh_stale_workflow_files(config: WorkflowGenConfig) -> WorkflowRefreshResult:
     """
     Regenerate only workflow files that match staleness heuristics.
@@ -941,6 +1025,10 @@ def refresh_stale_workflow_files(config: WorkflowGenConfig) -> WorkflowRefreshRe
             continue
 
         content = _render_workflow_template(template_name, inputs)
+        if relative_path == "ai-context.md":
+            # Whole-project memory lives below the rules blocks; only the
+            # cyclopsctl-owned rules are replaced when the markers exist.
+            content = merge_ai_context_rules(existing, content)
         if existing == content:
             skipped.append(relative_path)
             continue

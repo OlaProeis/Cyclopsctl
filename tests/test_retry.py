@@ -583,6 +583,236 @@ def test_run_cycles_recovers_bridge_during_transient_retry(
     assert recovered == [project_tree]
 
 
+def _bridge_read_error() -> AgentRunError:
+    """The overnight failure: bridge process died mid-request (WinError 10054)."""
+    return AgentRunError(
+        "implementation send failed for agent agent-b623b6c2: Bridge request failed: "
+        "ReadError: [WinError 10054] An existing connection was forcibly closed by the "
+        "remote host",
+        kind=RunFailureKind.STARTUP,
+        exit_code=STARTUP_EXIT_CODE,
+        phase="implementation",
+    )
+
+
+def test_is_bridge_connect_failure_matches_read_error_10054():
+    from cyclopsctl.loop import _is_bridge_connect_failure
+
+    assert _is_bridge_connect_failure(_bridge_read_error()) is True
+
+
+class _BridgeDiesAgent(_FakeAgent):
+    """Every send fails like a bridge that OOM-died under the agent's build."""
+
+    def send(self, prompt: str) -> _FakeRun:
+        self.sent.append(prompt)
+        raise CursorAgentError(
+            "Bridge request failed: ReadError: [WinError 10054] An existing connection "
+            "was forcibly closed by the remote host",
+            is_retryable=True,
+        )
+
+
+def test_repeated_bridge_deaths_stop_the_cycle_early(project_tree: Path, monkeypatch):
+    """Two bridge deaths in one cycle is host pressure: stop, do not start agent #3."""
+    from cyclopsctl import loop
+
+    monkeypatch.setattr(loop, "active_managed_bridge", lambda: _FakeBridge(alive=False))
+    monkeypatch.setattr(loop, "recover_managed_bridge", lambda _root: None)
+    monkeypatch.setattr(loop, "_wait_for_memory_headroom", lambda **_kw: True)
+    cfg = _config(project_tree, retry_on="transient", retry_max_attempts=5)
+    created: list[_FakeAgent] = []
+
+    class _Tracking(_BridgeDiesAgent):
+        def __init__(self) -> None:
+            super().__init__()
+            created.append(self)
+
+    sleeps: list[float] = []
+    with pytest.raises(AgentRunError) as exc_info:
+        run_cycles(
+            cfg,
+            get_next_task_fn=lambda _root, tag=None: _next_task(),
+            router=_router(),
+            session_factory=_make_session_factory(project_tree, agent_factory=_Tracking),
+            sleep_fn=lambda seconds: sleeps.append(seconds),
+        )
+
+    message = str(exc_info.value)
+    assert "died 2 times in this cycle" in message
+    assert "host resource pressure" in message
+    assert "[verification]" in message
+    # Only two agents were created (5 attempts were allowed) and no third backoff.
+    assert len(created) == 2
+    assert len(sleeps) == 1
+    facts = (project_tree / ".cyclopsctl" / "memory" / "facts.jsonl").read_text(encoding="utf-8")
+    assert "cursor-sdk-bridge died during cycle 1" in facts
+
+
+def test_bridge_death_retry_waits_for_memory_headroom(project_tree: Path, monkeypatch):
+    from cyclopsctl import loop
+
+    monkeypatch.setattr(loop, "active_managed_bridge", lambda: _FakeBridge(alive=False))
+    monkeypatch.setattr(loop, "recover_managed_bridge", lambda _root: None)
+    waited: list[int] = []
+
+    def _fake_wait(**kwargs):
+        waited.append(kwargs["cycle_number"])
+        return True
+
+    monkeypatch.setattr(loop, "_wait_for_memory_headroom", _fake_wait)
+
+    class _DiesOnce(_BridgeDiesAgent):
+        remaining = 1
+
+        def send(self, prompt: str) -> _FakeRun:
+            if _DiesOnce.remaining > 0:
+                _DiesOnce.remaining -= 1
+                return super().send(prompt)
+            return _FakeAgent.send(self, prompt)
+
+    def on_update(_prompt: str) -> None:
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 9\n\nAdvanced.\n", encoding="utf-8"
+        )
+
+    cfg = _config(project_tree, retry_on="transient", retry_max_attempts=3)
+    result = run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(
+            project_tree, on_update=on_update, agent_factory=_DiesOnce
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    assert result.completed_cycles == 1
+    assert waited == [1]
+
+
+def test_plain_transient_failure_does_not_wait_for_memory(project_tree: Path, monkeypatch):
+    from cyclopsctl import loop
+
+    monkeypatch.setattr(loop, "active_managed_bridge", lambda: None)
+    monkeypatch.setattr(
+        loop, "_wait_for_memory_headroom", lambda **_kw: pytest.fail("must not wait")
+    )
+
+    def on_update(_prompt: str) -> None:
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 9\n\nAdvanced.\n", encoding="utf-8"
+        )
+
+    cfg = _config(project_tree, retry_on="transient", retry_max_attempts=3)
+    result = run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(
+            project_tree, on_update=on_update, agent_factory=_TransientThenSuccessAgent
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    assert result.completed_cycles == 1
+
+
+def test_wait_for_memory_headroom_polls_until_free(monkeypatch):
+    from cyclopsctl import host, loop
+    from cyclopsctl.host import GiB, MemoryStatus
+
+    readings = iter(
+        [
+            MemoryStatus(total=32 * GiB, available=2 * GiB),
+            MemoryStatus(total=32 * GiB, available=4 * GiB),
+            MemoryStatus(total=32 * GiB, available=12 * GiB),
+        ]
+    )
+    monkeypatch.setattr(host, "memory_status", lambda: next(readings))
+    sleeps: list[float] = []
+    log = _NullLogger()
+    ok = loop._wait_for_memory_headroom(
+        log=log, cycle_number=3, sleep_fn=sleeps.append, poll_seconds=5.0
+    )
+    assert ok is True
+    assert sleeps == [5.0, 5.0]
+    messages = [w["message"] for w in log.warnings]
+    assert any("waiting for headroom" in m for m in messages)
+    assert any("recovered" in m for m in messages)
+
+
+def test_wait_for_memory_headroom_gives_up_after_budget(monkeypatch):
+    from cyclopsctl import host, loop
+    from cyclopsctl.host import GiB, MemoryStatus
+
+    monkeypatch.setattr(
+        host, "memory_status", lambda: MemoryStatus(total=32 * GiB, available=1 * GiB)
+    )
+    sleeps: list[float] = []
+    ok = loop._wait_for_memory_headroom(
+        log=_NullLogger(),
+        cycle_number=1,
+        sleep_fn=sleeps.append,
+        poll_seconds=10.0,
+        max_wait_seconds=30.0,
+    )
+    assert ok is False
+    assert sleeps == [10.0, 10.0, 10.0]
+
+
+def test_wait_for_memory_headroom_unknown_memory_never_blocks(monkeypatch):
+    from cyclopsctl import host, loop
+
+    monkeypatch.setattr(host, "memory_status", lambda: None)
+    assert loop._wait_for_memory_headroom(
+        log=_NullLogger(), cycle_number=1, sleep_fn=lambda _s: pytest.fail("no sleep")
+    )
+
+
+def test_retry_after_drop_with_work_on_disk_prefixes_resume_note(project_tree: Path, monkeypatch):
+    """A fresh agent retrying a task whose files already changed is told to resume."""
+    import subprocess
+
+    from cyclopsctl import loop
+
+    # Work-in-progress detection needs a git working tree.
+    subprocess.run(["git", "init", "-q"], cwd=project_tree, check=True)
+    monkeypatch.setattr(loop, "active_managed_bridge", lambda: None)
+    prompts: list[str] = []
+
+    class _DropsAfterEditing(_FakeAgent):
+        dropped = False
+
+        def send(self, prompt: str) -> _FakeRun:
+            prompts.append(prompt)
+            if not _DropsAfterEditing.dropped:
+                _DropsAfterEditing.dropped = True
+                # Simulate the agent having edited the tree before the drop.
+                (project_tree / "src.py").write_text("print('half done')\n", encoding="utf-8")
+                raise CursorAgentError("network timeout", is_retryable=True)
+            return super().send(prompt)
+
+    def on_update(_prompt: str) -> None:
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 9\n\nAdvanced.\n", encoding="utf-8"
+        )
+
+    cfg = _config(project_tree, retry_on="transient", retry_max_attempts=3)
+    result = run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(
+            project_tree, on_update=on_update, agent_factory=_DropsAfterEditing
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    assert result.completed_cycles == 1
+    assert not prompts[0].startswith("# Resume note")
+    assert prompts[1].startswith("# Resume note from cyclopsctl")
+    assert "git status" in prompts[1]
+    assert "# Task ID: 8" in prompts[1]
+
+
 def test_run_cycles_exhausts_retry_budget(project_tree: Path):
     cfg = _config(
         project_tree,

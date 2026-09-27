@@ -48,18 +48,56 @@ InstallClientFn = Callable[..., Any]
 # Windows Job Object. Set by the CLI from ``[resources] max_memory_gb`` before
 # ``managed_sdk_bridge`` runs; ``None`` means env caps only.
 _BRIDGE_MAX_MEMORY_BYTES: int | None = None
+_BRIDGE_MAX_PROCESS_MEMORY_BYTES: int | None = None
+
+# Optional file that receives every bridge stderr line (discovery, agent
+# process errors, node crashes). Set by the CLI; ``None`` = debug logger only.
+_BRIDGE_LOG_PATH: Path | None = None
 
 
-def configure_bridge_memory_cap(max_memory_bytes: int | None) -> None:
-    """Set (or clear) the job-object memory ceiling for bridges launched later."""
-    global _BRIDGE_MAX_MEMORY_BYTES
+def configure_bridge_memory_cap(
+    max_memory_bytes: int | None,
+    *,
+    max_process_memory_bytes: int | None = None,
+) -> None:
+    """Set (or clear) the job-object memory ceilings for bridges launched later."""
+    global _BRIDGE_MAX_MEMORY_BYTES, _BRIDGE_MAX_PROCESS_MEMORY_BYTES
     _BRIDGE_MAX_MEMORY_BYTES = (
         int(max_memory_bytes) if max_memory_bytes and max_memory_bytes > 0 else None
+    )
+    _BRIDGE_MAX_PROCESS_MEMORY_BYTES = (
+        int(max_process_memory_bytes)
+        if _BRIDGE_MAX_MEMORY_BYTES is not None
+        and max_process_memory_bytes
+        and max_process_memory_bytes > 0
+        else None
     )
 
 
 def bridge_memory_cap_bytes() -> int | None:
     return _BRIDGE_MAX_MEMORY_BYTES
+
+
+def configure_bridge_log_path(path: Path | None) -> None:
+    """Tee bridge stderr into ``path`` (appended) for post-mortem diagnosis."""
+    global _BRIDGE_LOG_PATH
+    _BRIDGE_LOG_PATH = path
+
+
+def bridge_log_path() -> Path | None:
+    return _BRIDGE_LOG_PATH
+
+
+def _append_bridge_log(line: str) -> None:
+    path = _BRIDGE_LOG_PATH
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {line}\n")
+    except OSError:
+        logger.debug("Could not append to bridge log %s", path, exc_info=True)
 
 
 # Lower bound for the bridge RPC timeout derived from the run budget. A single
@@ -362,6 +400,10 @@ def launch_bridge_for_windows(
             endpoint = BridgeEndpoint.from_discovery(discovery)
             _configure_bridge_env(url=endpoint.url, auth_token=endpoint.auth_token)
             logger.info("Started cursor-sdk-bridge at %s for %s", endpoint.url, workspace)
+            _append_bridge_log(
+                f"[pid {process.pid}] started cursor-sdk-bridge at {endpoint.url} "
+                f"for {workspace}"
+            )
             client = install(url=endpoint.url, auth_token=endpoint.auth_token)
             bridge = ManagedBridge(
                 process=process,
@@ -390,7 +432,11 @@ def _assign_bridge_job(pid: int) -> Any:
     from cyclopsctl.job_object import assign_memory_capped_job
 
     try:
-        return assign_memory_capped_job(pid, cap)
+        return assign_memory_capped_job(
+            pid,
+            cap,
+            max_process_memory_bytes=_BRIDGE_MAX_PROCESS_MEMORY_BYTES,
+        )
     except Exception:
         logger.warning("Job object memory cap could not be applied", exc_info=True)
         return None
@@ -414,8 +460,12 @@ def _start_stderr_drain(process: subprocess.Popen[str]) -> None:
                 text = line.rstrip()
                 if text:
                     logger.debug("cursor-sdk-bridge: %s", text)
+                    _append_bridge_log(f"[pid {process.pid}] {text}")
         except Exception:
             logger.debug("Bridge stderr drain stopped", exc_info=True)
+        code = process.poll()
+        if code is not None:
+            _append_bridge_log(f"[pid {process.pid}] bridge process exited with code {code}")
 
     threading.Thread(
         target=_drain,
@@ -490,6 +540,14 @@ def bridge_spawn_kwargs() -> dict[str, Any]:
 
 def _terminate_process(process: subprocess.Popen[str]) -> None:
     if process.poll() is not None:
+        # The bridge died on its own (OOM, killed by an agent command). Its
+        # children — cursor-agent, shells, cargo/rustc/link.exe — are now
+        # orphans that ``taskkill /T`` can no longer reach through the dead
+        # pid, but they still carry it as parent pid: sweep them explicitly
+        # so a retry does not start a second build on top of the first.
+        from cyclopsctl.process_tree import kill_descendants
+
+        kill_descendants(process.pid)
         return
     # The bridge spawns child node/npm/test processes; terminating only the
     # bridge PID orphans that tree. On Windows use ``taskkill /T`` to kill the

@@ -13,6 +13,7 @@ from cursor_sdk import SDKModel
 
 from cyclopsctl.version import get_package_version
 from cyclopsctl.config import (
+    DEFAULT_LOGS_DIR,
     ConfigError,
     load_doctor_config,
     load_launch_config,
@@ -303,6 +304,26 @@ def _build_parser() -> argparse.ArgumentParser:
             "Hard committed-memory ceiling for the agent process tree via a Windows "
             "job object (0 disables; no-op on other platforms)"
         ),
+    )
+    run_parser.add_argument(
+        "--verification-run-by",
+        choices=("orchestrator", "agent", "off"),
+        metavar="WHO",
+        help=(
+            "Who runs the full verification command once per cycle: orchestrator "
+            "(default; agents run targeted tests only), agent (legacy), or off"
+        ),
+    )
+    run_parser.add_argument(
+        "--verification-command",
+        metavar="CMD",
+        help="Full verification command (default: the handover's ## Verification block)",
+    )
+    run_parser.add_argument(
+        "--verification-timeout-minutes",
+        type=int,
+        metavar="MIN",
+        help="Kill the orchestrator-run verification after MIN minutes (0 disables; default: 30)",
     )
 
     path_flags = argparse.ArgumentParser(add_help=False)
@@ -748,6 +769,36 @@ def _log_and_exit_agent_run(
     return code
 
 
+_RUN_FILE_LOG_HANDLER_NAME = "cyclopsctl-run-file-log"
+
+
+def _install_run_file_log(path: Path) -> None:
+    """Append cyclopsctl's own INFO+ log records to ``path`` for the whole run.
+
+    The Rich dashboard swallows terminal scrollback; this keeps bridge
+    recovery, retry decisions, resource caps, and verification results
+    reviewable the morning after. Best effort: an unwritable path is ignored.
+    """
+    import logging
+
+    root = logging.getLogger("cyclopsctl")
+    if any(getattr(h, "name", "") == _RUN_FILE_LOG_HANDLER_NAME for h in root.handlers):
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(path, encoding="utf-8")
+    except OSError:
+        return
+    handler.name = _RUN_FILE_LOG_HANDLER_NAME
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    root.addHandler(handler)
+    if root.level == logging.NOTSET or root.level > logging.INFO:
+        root.setLevel(logging.INFO)
+
+
 def _startup_load_env(*, project_root: Path, no_env: bool) -> None:
     """Load project-root ``.env`` before preflight when enabled."""
     if no_env:
@@ -801,6 +852,9 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             max_build_jobs=getattr(args, "max_build_jobs", None),
             max_test_threads=getattr(args, "max_test_threads", None),
             max_memory_gb=getattr(args, "max_memory_gb", None),
+            verification_run_by=getattr(args, "verification_run_by", None),
+            verification_command=getattr(args, "verification_command", None),
+            verification_timeout_minutes=getattr(args, "verification_timeout_minutes", None),
         )
     except ConfigError as exc:
         return _log_and_exit(exc, message="Configuration failed")
@@ -820,6 +874,7 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     from cyclopsctl.resources import apply_resource_env
     from cyclopsctl.sdk_bridge import (
         bridge_timeout_floor_from_budget,
+        configure_bridge_log_path,
         configure_bridge_memory_cap,
         configure_bridge_timeout_floor,
     )
@@ -827,7 +882,19 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     if not config.dry_run:
         apply_resource_env(config.resources)
         # Hard ceiling for the bridge tree (Windows job object; no-op elsewhere).
-        configure_bridge_memory_cap(config.resources.max_memory_bytes)
+        configure_bridge_memory_cap(
+            config.resources.max_memory_bytes,
+            max_process_memory_bytes=config.resources.max_process_memory_bytes,
+        )
+        # Durable diagnostics next to the cycle log: bridge stderr (node
+        # crashes, agent process errors) and cyclopsctl's own warnings.
+        logs_dir = (
+            config.cycle_log.parent
+            if config.cycle_log is not None
+            else config.project_root / DEFAULT_LOGS_DIR
+        )
+        configure_bridge_log_path(logs_dir / "bridge.log")
+        _install_run_file_log(logs_dir / "cyclopsctl.log")
         # The transport must outlive the longest phase deadline, otherwise a
         # bridge ReadTimeout (classified transient) fires before the watchdog.
         configure_bridge_timeout_floor(

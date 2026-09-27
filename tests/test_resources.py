@@ -34,6 +34,80 @@ def test_defaults_cap_build_jobs_and_test_threads():
     assert env["NODE_OPTIONS"] == "--max-old-space-size=4096"
 
 
+def test_default_build_jobs_is_bounded_by_ram_not_just_cpus():
+    from cyclopsctl.host import GiB
+
+    # 32 CPUs / 32 GB: half the CPUs would be 16, RAM allows 10 at 3 GB/job.
+    assert default_build_jobs(cpus=32, total_memory=32 * GiB) == 10
+    # 8 CPUs / 64 GB: CPU bound wins.
+    assert default_build_jobs(cpus=8, total_memory=64 * GiB) == 4
+    # Tiny host never goes below 1.
+    assert default_build_jobs(cpus=2, total_memory=2 * GiB) == 1
+    # Unknown RAM (gb_per_job=0 disables the memory bound) → CPU heuristic.
+    assert default_build_jobs(cpus=12, total_memory=64 * GiB, gb_per_job=0) == 6
+
+
+def test_default_max_memory_gb_windows_only_and_fraction_of_ram(monkeypatch):
+    from cyclopsctl import resources
+    from cyclopsctl.host import GiB
+    from cyclopsctl.resources import default_max_memory_gb
+
+    assert default_max_memory_gb(total_memory=32 * GiB, platform="win32") == 20.8
+    assert default_max_memory_gb(total_memory=32 * GiB, platform="linux") is None
+    assert default_max_memory_gb(total_memory=4 * GiB, platform="win32") is None
+    # Unknown RAM → no cap rather than a guess.
+    monkeypatch.setattr(resources, "total_memory_bytes", lambda: None)
+    assert default_max_memory_gb(platform="win32") is None
+
+
+def test_project_cargo_config_jobs_clamps_exported_build_jobs(tmp_path: Path):
+    from cyclopsctl.resources import project_build_jobs_limit
+
+    (tmp_path / ".cargo").mkdir()
+    (tmp_path / ".cargo" / "config.toml").write_text(
+        '[build]\njobs = 4\n[env]\nRUST_TEST_THREADS = "8"\n', encoding="utf-8"
+    )
+    assert project_build_jobs_limit(tmp_path) == 4
+
+    cfg = parse_resources_config({}, {"resources": {"max_build_jobs": 12}}, project_root=tmp_path)
+    assert cfg.project_build_jobs == 4
+    assert cfg.effective_build_jobs == 4
+    assert resource_env(cfg)["CARGO_BUILD_JOBS"] == "4"
+    assert "(from .cargo/config.toml)" in format_resource_summary(cfg)
+
+    # A lower explicit cap still wins over the project file.
+    cfg_low = parse_resources_config({"max_build_jobs": 2}, {}, project_root=tmp_path)
+    assert cfg_low.effective_build_jobs == 2
+
+
+def test_project_cargo_config_missing_or_broken_never_raises(tmp_path: Path):
+    from cyclopsctl.resources import project_build_jobs_limit
+
+    assert project_build_jobs_limit(tmp_path) is None
+    (tmp_path / ".cargo").mkdir()
+    (tmp_path / ".cargo" / "config.toml").write_text("[build\njobs = ", encoding="utf-8")
+    assert project_build_jobs_limit(tmp_path) is None
+    (tmp_path / ".cargo" / "config.toml").write_text('[build]\njobs = "many"\n', encoding="utf-8")
+    assert project_build_jobs_limit(tmp_path) is None
+
+
+def test_max_memory_gb_defaults_on_and_zero_disables(monkeypatch):
+    from cyclopsctl import resources
+
+    monkeypatch.setattr(resources, "default_max_memory_gb", lambda: 20.0)
+    cfg = parse_resources_config({}, {})
+    assert cfg.max_memory_gb == 20.0
+    assert cfg.max_memory_bytes == int(20.0 * 1024**3)
+    assert cfg.max_process_memory_bytes == int(cfg.max_memory_bytes * 0.5)
+
+    off = parse_resources_config({}, {"resources": {"max_memory_gb": 0}})
+    assert off.max_memory_gb is None
+    assert off.max_process_memory_bytes is None
+
+    explicit = parse_resources_config({}, {"resources": {"max_memory_gb": 12}})
+    assert explicit.max_memory_gb == 12.0
+
+
 def test_zero_disables_individual_knobs_and_cli_wins():
     cfg = parse_resources_config(
         {"max_build_jobs": 3},

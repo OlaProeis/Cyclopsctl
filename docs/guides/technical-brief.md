@@ -181,7 +181,13 @@ src/cyclopsctl/
 ├── history.py          # Cross-run resume history, --fresh, --resume skip
 ├── logging.py          # CycleLogger, CycleLogRecord, JSONL support
 ├── tui.py              # Rich live dashboard, launch overview, post-run summary
-├── sdk_bridge.py       # Windows cursor-sdk bridge bootstrap
+├── sdk_bridge.py       # Windows cursor-sdk bridge bootstrap, bridge.log, orphan sweep
+├── budget.py           # [budget] phase / idle timeouts
+├── resources.py        # [resources] host-aware build/test/memory caps
+├── host.py             # RAM / CPU detection (ctypes)
+├── process_tree.py     # Process snapshot, kill orphaned descendants
+├── job_object.py       # Windows Job Object memory limits
+├── verification.py     # [verification] orchestrator-run full test command
 ├── installer.py        # Global install helpers, PATH remediation, --verify-only
 ├── version.py          # get_package_version() via importlib.metadata
 └── errors.py           # KNOWN_RUN_ERRORS, exit_code_for()

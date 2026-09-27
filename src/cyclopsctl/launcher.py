@@ -340,6 +340,62 @@ def prepare_launch_workspace(
     return message
 
 
+def refresh_stale_workflow_at_launch(config: LaunchConfig) -> list[str]:
+    """Regenerate stale cyclopsctl-owned workflow files before a run starts.
+
+    The stale template is exactly what the agent reads every cycle, so a
+    doctor warning nobody sees is not enough: an ``update-handover-prompt.md``
+    that still says "cargo test passes" or an ``ai-context.md`` whose rules
+    say "run the suite after every change" makes every overnight cycle run
+    the full suite two to four times. Refresh writes ``<file>.bak`` first,
+    replaces only the rules blocks of ``ai-context.md``, and never touches
+    files that do not look cyclopsctl-generated. Returns user-facing lines.
+    """
+    from cyclopsctl.workflow_gen import (
+        WorkflowGenConfig,
+        WorkflowGenError,
+        detect_stale_workflow_files,
+        refresh_stale_workflow_files,
+    )
+
+    root = config.project_root.resolve()
+    try:
+        stale = detect_stale_workflow_files(
+            root,
+            ai_context=config.ai_context,
+            update_handover=config.update_handover,
+            current_handover=config.current_handover,
+        )
+    except Exception:
+        return []
+    if not stale:
+        return []
+    lines = [
+        "Stale workflow file(s) detected: "
+        + "; ".join(f"{item.relative_path} ({', '.join(item.reasons)})" for item in stale)
+    ]
+    try:
+        result = refresh_stale_workflow_files(WorkflowGenConfig(project_root=root, prd_path=None))
+    except WorkflowGenError as exc:
+        lines.append(f"cyclopsctl: warning: could not refresh workflow files: {exc}")
+        return lines
+    if result.updated_paths:
+        lines.append(
+            "Refreshed from current templates: "
+            + ", ".join(result.updated_paths)
+            + " (backups: "
+            + ", ".join(result.backup_paths)
+            + ")"
+        )
+    if result.foreign_paths:
+        lines.append(
+            "Left alone (not cyclopsctl-generated): "
+            + ", ".join(result.foreign_paths)
+            + " — run `cyclopsctl init --refresh-workflow --force-workflow` to replace"
+        )
+    return lines
+
+
 def maybe_repair_handover_at_launch(
     config: LaunchConfig,
     status: LaunchStatus,
@@ -1209,6 +1265,8 @@ def run_launch(
     workspace_message = prepare_launch_workspace(display_config)
     if workspace_message:
         print(workspace_message, file=sys.stderr)
+    for line in refresh_stale_workflow_at_launch(display_config):
+        print(line, file=sys.stderr)
     status = gather_launch_status(
         display_config,
         env=env,

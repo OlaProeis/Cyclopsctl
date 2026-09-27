@@ -452,7 +452,7 @@ def test_attach_mode_uses_readme_context_source(
 
     ai_context = (brownfield_attach_root / "ai-context.md").read_text(encoding="utf-8")
     assert "Python API Service - AI Context" in ai_context
-    assert "the full `python -m pytest` **at most once**" in ai_context
+    assert "The full `python -m pytest` is run by cyclopsctl" in ai_context
     assert "See prd.md" not in ai_context.split("## Tech Stack", 1)[1].split("##", 1)[0]
 
     captured = capsys.readouterr()

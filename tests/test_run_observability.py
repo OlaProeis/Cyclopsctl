@@ -299,8 +299,13 @@ def test_cycle_log_resolves_relative_to_project_root(project_tree: Path):
     assert cfg.cycle_log == (project_tree / "logs/cycles.jsonl").resolve()
 
 
-def test_cycle_log_defaults_to_none(project_tree: Path):
+def test_cycle_log_defaults_under_project_logs_dir(project_tree: Path):
     cfg = _config(project_tree)
+    assert cfg.cycle_log == (project_tree / ".cyclopsctl/logs/cycles.jsonl").resolve()
+
+
+def test_cycle_log_empty_string_disables(project_tree: Path):
+    cfg = _config(project_tree, cycle_log="")
     assert cfg.cycle_log is None
 
 

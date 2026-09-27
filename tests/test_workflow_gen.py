@@ -350,7 +350,7 @@ def test_is_generic_workflow_file_detects_bundled_stub(python_project: Path):
 
 def test_generate_workflow_files_overwrites_generic_stub(python_project: Path):
     copy_workflow_templates(python_project)
-    assert "the full project test command **at most once**" in (
+    assert "The full project test command is run by cyclopsctl" in (
         python_project / "ai-context.md"
     ).read_text(encoding="utf-8")
 
@@ -358,7 +358,7 @@ def test_generate_workflow_files_overwrites_generic_stub(python_project: Path):
 
     generated = (python_project / "ai-context.md").read_text(encoding="utf-8")
     assert "Python API Service - AI Context" in generated
-    assert "the full `python -m pytest` **at most once**" in generated
+    assert "The full `python -m pytest` is run by cyclopsctl" in generated
     assert "ai-context.md" in result.generated_paths
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import time
 from collections.abc import Callable
@@ -80,6 +81,13 @@ from cyclopsctl.git_summary import (
     worktree_changed_since,
 )
 from cyclopsctl.transcript_export import write_transcript_sidecar
+from cyclopsctl.verification import (
+    VerificationFailedError,
+    VerificationResult,
+    build_verification_fix_prompt,
+    run_verification_command,
+    verification_log_path,
+)
 from cyclopsctl.verify import (
     HandoverVerificationError,
     capture_ai_context_snapshot,
@@ -89,6 +97,8 @@ from cyclopsctl.verify import (
     verify_ai_context_after_update,
     verify_handover_advanced,
 )
+
+logger = logging.getLogger(__name__)
 
 GetNextTaskFn = Callable[..., NextTaskLookup]
 SleepFn = Callable[[float], None]
@@ -315,6 +325,7 @@ def _run_implementation_phase(
     make_session: Callable[..., CycleSession],
     log: CycleLogger,
     interrupt: RunInterruptController | None,
+    resume_note: str | None = None,
 ) -> tuple[CycleSession, SendRunResult, RoutingDecision]:
     """
     Run the implementation prompt; retry once with Composer after Opus billing errors.
@@ -338,6 +349,8 @@ def _run_implementation_phase(
                     selected_task=lookup,
                     handover_fallback_reason=handover_fallback_reason,
                 )
+                if resume_note:
+                    impl_body = f"{resume_note.rstrip()}\n\n{impl_body}"
                 impl = session.start_implementation(
                     _agent_prompt(
                         config,
@@ -547,6 +560,176 @@ def _maybe_nudge_for_facts(
     )
 
 
+def _resolve_verification_command(config: CyclopsctlConfig) -> str | None:
+    """``[verification] command`` or the handover's ``## Verification`` block."""
+    if config.verification.command:
+        return config.verification.command
+    from cyclopsctl.bootstrap import _verification_command_from_existing_handover
+
+    return _verification_command_from_existing_handover(config.current_handover)
+
+
+def _run_orchestrator_verification(
+    config: CyclopsctlConfig,
+    *,
+    session: CycleSession,
+    task: NextTaskResult,
+    cycle_number: int,
+    impl: SendRunResult,
+    log: CycleLogger,
+    interrupt: RunInterruptController | None,
+    state_tracker: RunStateTracker | None,
+) -> VerificationResult | None:
+    """Run the project's full verification once, after implementation.
+
+    Returns ``None`` when verification is not owned by the orchestrator or not
+    due this cycle. On failure the same agent gets up to
+    ``[verification] max_fix_attempts`` targeted fix follow-ups; a suite that
+    is still red afterwards either stops the run (``on_failure = "stop"``) or
+    is recorded as a runtime fact and the cycle continues.
+    """
+    verification = config.verification
+    if not verification.due(cycle_number):
+        return None
+    command = _resolve_verification_command(config)
+    if not command:
+        log.log_warning(
+            "Verification is owned by cyclopsctl but no command is configured; skipping "
+            "(set [verification] command or a ## Verification block in the handover)",
+            cycle_number=cycle_number,
+        )
+        return None
+
+    def _persist(event: str) -> None:
+        if state_tracker is None:
+            return
+        state_tracker.persist(
+            cycle_number=cycle_number,
+            total_cycles=config.cycles,
+            phase="verify",
+            last_event=event,
+            task_id=task.numeric_id,
+            task_title=task.title,
+            agent_id=impl.agent_id,
+            run_id=impl.run_id,
+        )
+
+    def _stop_requested() -> bool:
+        return interrupt is not None and interrupt.stop_requested
+
+    def _run(attempt: int) -> VerificationResult:
+        log_path = verification_log_path(config.project_root, cycle_number, attempt=attempt)
+        _persist("verification running" if attempt == 0 else f"verification re-run {attempt}")
+        log.log_warning(
+            "Running project verification (cyclopsctl-owned)",
+            cycle_number=cycle_number,
+            command=command,
+            attempt=attempt,
+            timeout_minutes=verification.timeout_minutes,
+            log_path=str(log_path),
+        )
+        result = run_verification_command(
+            command,
+            project_root=config.project_root,
+            log_path=log_path,
+            timeout_seconds=verification.timeout_seconds,
+            max_memory_bytes=config.resources.max_memory_bytes,
+            max_process_memory_bytes=config.resources.max_process_memory_bytes,
+            stop_requested=_stop_requested,
+        )
+        _raise_if_interrupted(
+            interrupt,
+            cycle_number=cycle_number,
+            phase="verify",
+            agent_id=impl.agent_id,
+            run_id=impl.run_id,
+        )
+        log.log_warning(
+            "Verification passed" if result.passed else "Verification failed",
+            cycle_number=cycle_number,
+            attempt=attempt,
+            detail=result.describe(),
+            log_path=str(result.log_path) if result.log_path else None,
+        )
+        return result
+
+    result = _run(0)
+    if result.passed:
+        _persist("verification passed")
+        return result
+
+    max_fix = verification.max_fix_attempts
+    for attempt in range(1, max_fix + 1):
+        _persist(f"verification fix attempt {attempt}/{max_fix}")
+        prompt = build_verification_fix_prompt(
+            result,
+            task_id=task.numeric_id,
+            attempt=attempt,
+            max_attempts=max_fix,
+        )
+        if interrupt is not None:
+            interrupt.set_active_session(session)
+        try:
+            fix = session.run_followup(
+                _agent_prompt(config, prompt, attach_ai_context=False),
+                phase="verify-fix",
+            )
+        finally:
+            if interrupt is not None:
+                interrupt.set_active_session(None)
+        log.log_run_complete(
+            cycle_number=cycle_number,
+            total_cycles=config.cycles,
+            phase="verify-fix",
+            agent_id=fix.agent_id,
+            run_id=fix.run_id,
+            status=fix.status,
+        )
+        result = _run(attempt)
+        if result.passed:
+            _persist("verification passed after fix")
+            _record_runtime_fact(
+                config,
+                task_id=task.numeric_id,
+                text=(
+                    f"Task {task.numeric_id}: cyclopsctl's verification run failed once and "
+                    f"passed after {attempt} fix attempt(s). Run the targeted tests for the "
+                    "files you touch before finishing so the fix round is not needed."
+                ),
+                extra_tags=("verification",),
+            )
+            return result
+
+    _persist("verification still failing")
+    _record_runtime_fact(
+        config,
+        task_id=task.numeric_id,
+        text=(
+            f"Task {task.numeric_id}: cyclopsctl's verification ({result.describe()}) was "
+            f"still failing after {max_fix} fix attempt(s); log: {result.log_path}. "
+            "The next task should start by checking whether these failures persist."
+        ),
+        extra_tags=("verification", "failing"),
+    )
+    if verification.stop_on_failure:
+        raise VerificationFailedError(
+            f"Verification failed for task {task.numeric_id} in cycle {cycle_number}: "
+            f"{result.describe()}. Log: {result.log_path}. "
+            "([verification] on_failure = \"stop\")",
+            cycle_number=cycle_number,
+            task_id=task.numeric_id,
+            log_path=result.log_path,
+        )
+    log.log_warning(
+        "Verification still failing; continuing the cycle ([verification] on_failure = "
+        "\"continue\"). The failure is recorded as a runtime fact.",
+        cycle_number=cycle_number,
+        detail=result.describe(),
+        log_path=str(result.log_path) if result.log_path else None,
+    )
+    return result
+
+
 def _run_single_cycle(
     config: CyclopsctlConfig,
     *,
@@ -564,6 +747,7 @@ def _run_single_cycle(
     queue_snapshot: TaskQueueSnapshot,
     exclude_task_ids: set[int] | None = None,
     list_pending_fn: ListPendingTasksFn | None = None,
+    resume_note: str | None = None,
 ) -> CycleOutcome:
     """Execute one implement → update → verify cycle."""
     started_at = datetime.now(timezone.utc)
@@ -781,6 +965,7 @@ def _run_single_cycle(
             make_session=make_session,
             log=log,
             interrupt=interrupt,
+            resume_note=resume_note,
         )
     except AgentRunError as exc:
         _annotate_work_in_progress(config, exc=exc, start=worktree_at_start, log=log)
@@ -843,6 +1028,17 @@ def _run_single_cycle(
                 agent_id=impl.agent_id,
                 run_id=impl.run_id,
             )
+
+        _run_orchestrator_verification(
+            config,
+            session=session,
+            task=selected_task,
+            cycle_number=cycle_number,
+            impl=impl,
+            log=log,
+            interrupt=interrupt,
+            state_tracker=state_tracker,
+        )
 
         pre_handover = capture_pre_update_snapshot(
             config.current_handover,
@@ -991,7 +1187,9 @@ def _run_single_cycle(
             get_next_task_fn=raw_get_next_task,
             show_task_fn=get_task_show_detail,
             exclude_task_ids=write_exclude or None,
-            test_budget=HandoverTestBudget.from_configs(config.budget, config.resources),
+            test_budget=HandoverTestBudget.from_configs(
+                config.budget, config.resources, config.verification
+            ),
         )
         log.log_warning(
             "Wrote next handover from tasks next",
@@ -1135,7 +1333,25 @@ _BRIDGE_CONNECT_FAILURE_HINTS = (
     "connection refused",
     "actively refused",
     "10061",
+    # The bridge process died mid-request (socket reset by the peer).
+    "readerror",
+    "forcibly closed",
+    "10054",
+    "remoteprotocolerror",
+    "connection reset",
 )
+
+# Local bridge deaths in one cycle before cyclopsctl stops instead of starting
+# yet another agent. The bridge is a local node process: two deaths in a row
+# are host pressure (RAM exhausted by builds/tests), not a network blip, and a
+# third fresh agent would start a third build on the same box.
+MAX_BRIDGE_DEATHS_PER_CYCLE = 2
+
+# Retry after a bridge death waits until this much of physical RAM is free
+# again (the orphaned build tree has been killed and its pages reclaimed).
+MEMORY_HEADROOM_MIN_FRACTION = 0.25
+MEMORY_HEADROOM_MAX_WAIT_SECONDS = 300.0
+MEMORY_HEADROOM_POLL_SECONDS = 5.0
 
 
 def _is_bridge_connect_failure(exc: AgentRunError) -> bool:
@@ -1144,6 +1360,87 @@ def _is_bridge_connect_failure(exc: AgentRunError) -> bool:
     if "bridge request failed" not in message:
         return False
     return any(hint in message for hint in _BRIDGE_CONNECT_FAILURE_HINTS)
+
+
+def _wait_for_memory_headroom(
+    *,
+    log: CycleLogger,
+    cycle_number: int,
+    sleep_fn: SleepFn,
+    min_fraction: float = MEMORY_HEADROOM_MIN_FRACTION,
+    max_wait_seconds: float = MEMORY_HEADROOM_MAX_WAIT_SECONDS,
+    poll_seconds: float = MEMORY_HEADROOM_POLL_SECONDS,
+) -> bool:
+    """Block until free RAM is above ``min_fraction`` or the wait times out.
+
+    Returns ``True`` when headroom was reached (or cannot be measured, in which
+    case pressure is never assumed) and ``False`` on timeout.
+    """
+    from cyclopsctl.host import memory_status
+
+    waited = 0.0
+    while True:
+        status = memory_status()
+        if status is None:
+            return True
+        if status.available_fraction >= min_fraction:
+            if waited > 0:
+                log.log_warning(
+                    "Memory headroom recovered; resuming retry",
+                    cycle_number=cycle_number,
+                    available_gb=round(status.available_gb, 1),
+                    waited_seconds=int(waited),
+                )
+            return True
+        if waited >= max_wait_seconds:
+            log.log_warning(
+                "Memory headroom did not recover within the wait budget",
+                cycle_number=cycle_number,
+                available_gb=round(status.available_gb, 1),
+                total_gb=round(status.total_gb, 1),
+                waited_seconds=int(waited),
+            )
+            return False
+        if waited == 0:
+            log.log_warning(
+                "Host is low on memory after the agent run dropped; waiting for "
+                "headroom before retrying",
+                cycle_number=cycle_number,
+                available_gb=round(status.available_gb, 1),
+                total_gb=round(status.total_gb, 1),
+                min_free_fraction=min_fraction,
+            )
+        sleep_fn(poll_seconds)
+        waited += poll_seconds
+
+
+def _host_pressure_error(exc: AgentRunError, *, deaths: int) -> AgentRunError:
+    """Replace a repeated bridge-death error with an actionable stop message."""
+    message = (
+        f"{exc} — the local cursor-sdk-bridge died {deaths} times in this cycle. "
+        "That is host resource pressure (build/test processes exhausting RAM), "
+        "not a network blip, so cyclopsctl stopped instead of starting another "
+        "agent on the same box. Lower [resources] max_build_jobs / max_memory_gb, "
+        "let cyclopsctl own the full test run ([verification] run_by = "
+        "\"orchestrator\"), then relaunch; the task is still pending."
+    )
+    wrapped = AgentRunError(
+        message,
+        kind=exc.kind,
+        exit_code=exc.exit_code,
+        agent_id=exc.agent_id,
+        run_id=exc.run_id,
+        result_detail=exc.result_detail,
+        diagnostic_detail=exc.diagnostic_detail,
+        phase=exc.phase,
+        cause=exc.cause,
+        same_agent_continued=exc.same_agent_continued,
+        budget_exceeded=exc.budget_exceeded,
+        interrupted=exc.interrupted,
+        work_in_progress=exc.work_in_progress,
+    )
+    wrapped.__cause__ = exc
+    return wrapped
 
 
 def _recover_bridge_before_retry(
@@ -1203,6 +1500,8 @@ def _run_cycle_with_retry(
     list_pending_fn: ListPendingTasksFn | None = None,
 ) -> CycleOutcome:
     max_attempts = config.retry_max_attempts if config.retry_transient_enabled else 1
+    bridge_deaths = 0
+    resume_note: str | None = None
     for attempt in range(1, max_attempts + 1):
         try:
             return _run_single_cycle(
@@ -1221,6 +1520,7 @@ def _run_cycle_with_retry(
                 queue_snapshot=queue_snapshot,
                 exclude_task_ids=exclude_task_ids,
                 list_pending_fn=list_pending_fn,
+                resume_note=resume_note,
             )
         except AgentRunError as exc:
             if exc.interrupted or (interrupt is not None and interrupt.stop_requested):
@@ -1239,12 +1539,43 @@ def _run_cycle_with_retry(
                 max_attempts=max_attempts,
             ):
                 raise
+            bridge_died = _is_bridge_connect_failure(exc)
+            if bridge_died:
+                bridge_deaths += 1
+                _record_bridge_death_fact(
+                    config,
+                    lookup=lookup,
+                    exc=exc,
+                    cycle_number=cycle_number,
+                    deaths=bridge_deaths,
+                )
+                if bridge_deaths >= MAX_BRIDGE_DEATHS_PER_CYCLE:
+                    log.log_error(
+                        "cursor-sdk-bridge died repeatedly in one cycle; stopping "
+                        "instead of retrying (host under resource pressure)",
+                        cycle_number=cycle_number,
+                        bridge_deaths=bridge_deaths,
+                        attempt=attempt,
+                        error=str(exc),
+                    )
+                    raise _host_pressure_error(exc, deaths=bridge_deaths) from exc
+            # Relaunch the bridge first: ``ManagedBridge.close`` also sweeps
+            # the orphaned agent/build tree, which is what frees the memory
+            # the headroom wait below is looking for.
             _recover_bridge_before_retry(
                 config,
                 exc=exc,
                 log=log,
                 cycle_number=cycle_number,
             )
+            if bridge_died:
+                _wait_for_memory_headroom(
+                    log=log,
+                    cycle_number=cycle_number,
+                    sleep_fn=sleep_fn,
+                )
+            if exc.work_in_progress:
+                resume_note = _resume_after_drop_note(exc, attempt=attempt)
             delay = retry_delay_seconds(
                 config.retry_backoff_seconds,
                 failed_attempt=attempt,
@@ -1258,9 +1589,53 @@ def _run_cycle_with_retry(
                 error=str(exc),
                 agent_id=exc.agent_id,
                 run_id=exc.run_id,
+                work_in_progress=exc.work_in_progress,
             )
             sleep_fn(delay)
     raise RuntimeError("retry loop exited without result or re-raise")
+
+
+def _resume_after_drop_note(exc: AgentRunError, *, attempt: int) -> str:
+    """Preamble for a fresh-agent retry when the previous attempt left edits on disk."""
+    return (
+        "# Resume note from cyclopsctl\n"
+        f"A previous agent (attempt {attempt}) started this same task and its run "
+        f"was dropped ({exc.phase or 'implementation'} phase: {exc}). Its edits are "
+        "already in the working tree. Before writing code: run `git status` / "
+        "`git diff --stat`, read the changed files, and continue from that state "
+        "instead of redoing the work. Do not revert those changes unless they are "
+        "clearly broken. Do NOT run the full test suite; run only the tests for "
+        "the files you touch."
+    )
+
+
+def _record_bridge_death_fact(
+    config: CyclopsctlConfig,
+    *,
+    lookup: NextTaskLookup,
+    exc: AgentRunError,
+    cycle_number: int,
+    deaths: int,
+) -> None:
+    """Persist a runtime fact so later agents/operators see the pressure pattern."""
+    from cyclopsctl.host import format_host_summary
+
+    task_id = lookup.task.numeric_id if lookup.task is not None else None
+    text = (
+        f"Task {task_id}: cursor-sdk-bridge died during cycle {cycle_number} "
+        f"(death {deaths} this cycle, {exc.phase or 'implementation'} phase). "
+        f"Host: {format_host_summary()}. Usually caused by builds/tests exhausting "
+        "RAM; keep test runs targeted and let cyclopsctl run the full suite."
+    )
+    try:
+        _record_runtime_fact(
+            config,
+            task_id=task_id,
+            text=text,
+            extra_tags=("bridge", "resources"),
+        )
+    except Exception:
+        logger.debug("Failed to record bridge death fact", exc_info=True)
 
 
 def _validate_first_prompt_when_required(
@@ -1792,17 +2167,24 @@ def run_cycles(
     _validate_first_prompt_when_required(config, startup)
     _log_startup_resolution(log, startup, handover_path=config.current_handover)
     from cyclopsctl.budget import format_budget_summary
+    from cyclopsctl.host import format_host_summary
     from cyclopsctl.resources import format_resource_summary
+    from cyclopsctl.verification import format_verification_summary
 
     log.log_warning(
-        f"Run budgets: {format_budget_summary(config.budget)}; "
-        f"resource caps: {format_resource_summary(config.resources)}",
+        f"Host: {format_host_summary()}; "
+        f"run budgets: {format_budget_summary(config.budget)}; "
+        f"resource caps: {format_resource_summary(config.resources)}; "
+        f"verification: {format_verification_summary(config.verification)}",
         implementation_timeout_minutes=config.budget.implementation_timeout_minutes,
         update_timeout_minutes=config.budget.update_timeout_minutes,
         idle_timeout_minutes=config.budget.idle_timeout_minutes,
         test_timeout_minutes=config.budget.test_timeout_minutes,
         max_build_jobs=config.resources.effective_build_jobs,
         max_test_threads=config.resources.max_test_threads,
+        max_memory_gb=config.resources.max_memory_gb,
+        verification_run_by=config.verification.run_by,
+        cycle_log=str(config.cycle_log) if config.cycle_log else None,
     )
 
     task_is_done = _task_done_checker(config, raw_get_task_by_id)

@@ -1,6 +1,6 @@
 # Update Handover Instructions
 
-The **implementation work for this cycle is finished**. Do not write more feature code. **Do not re-run the test suite in this phase** — it already ran once at the end of implementation; the update phase is bookkeeping only.
+The **implementation work for this cycle is finished**. Do not write more feature code. **Do not run any tests or builds in this phase** — the full `python -m pytest` is cyclopsctl's job (it already ran after implementation); the update phase is bookkeeping only.
 
 This prompt runs only in the **update phase** (same agent session after implementation). Follow these steps in order.
 
@@ -54,4 +54,4 @@ Do not rewrite `current-handover-prompt.md` and do not pick the next task id. Af
 - [ ] `docs/index.md` updated
 - [ ] New facts, if any, were appended with `cyclopsctl memory add`
 - [ ] `current-handover-prompt.md` was not rewritten
-- [ ] `python -m pytest` was **not** re-run in this phase (it ran once during implementation)
+- [ ] `python -m pytest` (or any other test/build command) was **not** run in this phase

@@ -6,7 +6,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - **Implementation sessions:** follow **Implementation Phase Rules** below only. Do not apply update-phase work.
 - **Update sessions:** follow **Update Phase Rules** below only when you receive the update handover prompt.
 - Only do the task specified; do not start the next task or go over scope.
-- **Test policy:** targeted tests for what you changed first; the full `python -m pytest` **at most once** per cycle, at the end of implementation, within the handover's **Test & Resource Budget**. Never in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
+- **Test policy:** run **targeted tests only** for what you changed, within the handover's **Test & Resource Budget**. The full `python -m pytest` is run by cyclopsctl once after your implementation; it sends you the failures to fix. Never run tests in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
 - Follow existing code patterns and conventions.
 - Use Context7 MCP to fetch library documentation when needed (resolve library ID first, then fetch docs). Task queue operations use **`cyclopsctl tasks` CLI only**.
 
@@ -32,7 +32,7 @@ See `docs/runtime/run-history.md`, `docs/runtime/cycle-orchestration.md`, and `d
 When working from **`current-handover-prompt.md`** (the normal case for every cyclopsctl task cycle):
 
 - **DO:** Implement and test only the current parent task described in the handover.
-- **DO:** Meet the task Test Strategy within the handover's **Test & Resource Budget**; run `python -m pytest` once before finishing. Anything under "Manual Verification" is for a human — skip it.
+- **DO:** Meet the task Test Strategy within the handover's **Test & Resource Budget** with targeted tests; do not run the full `python -m pytest` — cyclopsctl runs it after you finish. Anything under "Manual Verification" is for a human — skip it.
 - **DO NOT:** Read `prd.md` during cyclopsctl cycles — task scope, details, and test strategy are already in this handover.
 - **DO NOT:** Mark tasks done or change task status during implementation.
 - **DO NOT:** Run `cyclopsctl tasks next`, rewrite `current-handover-prompt.md`, or edit `ai-context.md`.
@@ -52,7 +52,7 @@ When `update-handover-prompt.md` is provided (after implementation in the same a
 - **DO:** Mark the current task done, update docs, and append durable facts with `cyclopsctl memory add`.
 - **DO NOT:** Rewrite `current-handover-prompt.md`. Cyclopsctl writes the next handover from `cyclopsctl tasks next` after the update phase.
 - **DO NOT:** Edit the legacy `## Project Memory` section or add filler "no new project memory" lines. Facts live in `.cyclopsctl/memory/facts.jsonl` and are injected for the current task.
-- **DO NOT:** Re-run `python -m pytest` or any test suite in the update phase; it ran once during implementation.
+- **DO NOT:** Run `python -m pytest` or any test suite or build in the update phase; cyclopsctl already ran the full suite after implementation.
 - **DO NOT:** Rewrite `ai-context.md` from scratch or treat it as phase-only context.
 - **DO NOT:** Re-implement or extend the task you just finished.
 
@@ -100,10 +100,16 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | `alignment` | Pre-agent handover Task ID vs selected task (warn / strict) |
 | `verify` | Pre/post update snapshot compare |
 | `runner` | SDK agent lifecycle, run wait, activity stream parsing (`TodoWrite` / `todo_write` plan updates + activity lines), budget watchdog with tool-aware idle clock (open tool call ≠ idle), error handling (`AgentRunError` carries `phase`), transient-failure classification |
-| `sdk_bridge` | Windows `cursor-sdk-bridge` bootstrap (blocking discovery); installs an env-fallback default `Client` so run-scoped RPCs (`wait`/`observe`/`cancel`) authenticate; RPC timeout floor derived from the run budget |
+| `sdk_bridge` | Windows `cursor-sdk-bridge` bootstrap (blocking discovery); installs an env-fallback default `Client` so run-scoped RPCs (`wait`/`observe`/`cancel`) authenticate; RPC timeout floor derived from the run budget; bridge stderr → `.cyclopsctl/logs/bridge.log`; sweeps orphaned descendants (`process_tree.kill_descendants`) when the bridge is already dead |
+| `host` | Host detection via ctypes (`GlobalMemoryStatusEx`, CPU count): `memory_status()`, `total_memory_bytes()`, `format_host_summary()` |
+| `process_tree` | Toolhelp32 process snapshot; `descendant_pids` / `kill_descendants` for orphaned cargo/rustc/link trees |
+| `resources` | `[resources]` caps exported as env (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, …); RAM-aware defaults (`default_build_jobs` = min(CPUs/2, RAM/3 GB), never above the project's `.cargo/config.toml` `jobs`; `default_max_memory_gb` = 65 % of RAM on Windows); per-process cap = half the job cap |
+| `budget` | `[budget]` phase timeouts (`verify-fix*` phases share the implementation budget), idle budget, handover test budget |
+| `job_object` | Windows Job Object: job-wide + per-process memory limits, kill-on-close |
+| `verification` | `[verification]` config; orchestrator-run full verification command per cycle (low priority, inside the memory cap, `.cyclopsctl/logs/verify-cycle-N.log`), `build_verification_fix_prompt`, `VerificationFailedError` |
 | `failure_report` | Actionable `AgentRunError` report: project-slug → local transcript path resolution, stderr report formatting |
 | `session` | New agent per implementation; same agent for update |
-| `loop` | Main cycle orchestration; marks the task `in-progress` at cycle start; optional transient retry; calls verify after each update; update-phase budget breach degrades to orchestrator bookkeeping; refuses "queue empty" while runnable tasks remain |
+| `loop` | Main cycle orchestration; marks the task `in-progress` at cycle start; optional transient retry (bridge death → orphan sweep, memory-headroom wait, resume note, hard stop after 2 deaths per cycle); runs orchestrator verification after implementation (`_run_orchestrator_verification`, bounded `verify-fix` follow-ups); calls verify after each update; update-phase budget breach degrades to orchestrator bookkeeping; refuses "queue empty" while runnable tasks remain |
 | `interrupt` | SIGINT controller, `RunInterruptedError`, exit code 130 |
 | `state` | Crash-recovery run state file (`pid`, `tag`), `RunStateTracker`, stale `running` → `interrupted` recovery at startup, `cyclopsctl status` |
 | `history` | Cross-invocation run history scoped by `tag`; reconciled against the task store at startup (queue wins, stale ids dropped); `--fresh`, `--resume` skips only ids that are `done` in the store (does **not** select cycle-1 prompt when handover is ready) |
@@ -174,6 +180,10 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | Run history / resume startup | `src/cyclopsctl/history.py`, `docs/runtime/run-history.md` (`--resume` skips completed parent tasks) |
 | Run observability (dry-run, git summary, transcript export) | `src/cyclopsctl/loop.py`, `git_summary.py`, `transcript_export.py`, `docs/runtime/run-observability.md` |
 | Transient SDK retry | `src/cyclopsctl/runner.py`, `src/cyclopsctl/loop.py`, `docs/runtime/transient-retry.md` |
+| Run budgets / phase timeouts | `src/cyclopsctl/budget.py`, `docs/runtime/run-budget.md` |
+| Host-aware resource caps, memory cap, orphan sweep | `src/cyclopsctl/resources.py`, `host.py`, `process_tree.py`, `job_object.py`, `docs/runtime/resource-caps.md` |
+| Orchestrator-run verification (`[verification]`, verify-fix follow-ups, durable logs) | `src/cyclopsctl/verification.py`, `loop.py` (`_run_orchestrator_verification`), `docs/runtime/orchestrator-verification.md` |
+| Stale template auto-refresh at launch / rules-only ai-context merge | `src/cyclopsctl/launcher.py` (`refresh_stale_workflow_at_launch`), `workflow_gen.py` (`merge_ai_context_rules`) |
 | Post-task workspace update rules | `update-handover-prompt.md` |
 | Doc map | `docs/index.md` |
 | Tasks & complexity | `.cyclopsctl/tasks/tasks.json`, `.cyclopsctl/reports/complexity-report.json` |

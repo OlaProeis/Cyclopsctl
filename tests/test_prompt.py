@@ -217,6 +217,32 @@ def test_load_ai_context_truncates_with_warning(tmp_path: Path, caplog):
     assert any("truncating attachment" in r.message for r in caplog.records)
 
 
+def test_load_ai_context_strips_project_memory_before_truncating(tmp_path: Path):
+    """A long memory log in the middle must not push later sections past the cut."""
+    ai_path = tmp_path / "ai-context.md"
+    ai_path.write_text(
+        "## Rules\n- rule\n\n## Project Memory\n" + ("- fact\n" * 5000)
+        + "\n## Where Things Live\n| thing | place |\n",
+        encoding="utf-8",
+    )
+    attachment = load_ai_context(ai_path, max_chars=1_000)
+    assert attachment.truncated is False
+    assert "## Where Things Live" in attachment.content
+    assert "- fact" not in attachment.content
+
+
+def test_compose_agent_prompt_warns_on_large_prompt(tmp_path: Path, caplog):
+    import logging
+
+    from cyclopsctl.prompt import LARGE_PROMPT_WARN_CHARS
+
+    ai_path = tmp_path / "ai-context.md"
+    ai_path.write_text("# Context\n" + "y" * (LARGE_PROMPT_WARN_CHARS + 10), encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        compose_agent_prompt("# Body\n", ai_path)
+    assert any("Composed agent prompt is" in r.message for r in caplog.records)
+
+
 def test_compose_agent_prompt_logs_attachment_hash(tmp_path: Path, caplog):
     import logging
 

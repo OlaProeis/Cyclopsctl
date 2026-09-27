@@ -6,7 +6,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - **Implementation sessions:** follow **Implementation Phase Rules** below only.
 - **Update sessions:** follow **Update Phase Rules** below only when you receive the update handover prompt.
 - Only do the task specified; do not start the next task or go over scope.
-- **Test policy:** targeted tests for what you changed first; the full project test command **at most once** per cycle, at the end of implementation, within the handover's **Test & Resource Budget**. Never in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
+- **Test policy:** run **only targeted tests** for what you changed, within the handover's **Test & Resource Budget**. The full project test command is run by cyclopsctl once after the implementation phase — the handover's Test & Resource Budget block says whether you may run it yourself at all. Never run any suite in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
 - Follow existing code patterns and conventions.
 - Use Context7 MCP to fetch library documentation when needed (resolve library ID first, then fetch docs). Task operations use **`cyclopsctl tasks` CLI only**.
 
@@ -20,7 +20,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - Follow every step in `update-handover-prompt.md` after implementation.
 - Do not rewrite `current-handover-prompt.md`. Cyclopsctl writes the next handover from `cyclopsctl tasks next`.
 - Append durable facts with `cyclopsctl memory add`; facts live in `.cyclopsctl/memory/facts.jsonl`, not in this file.
-- Do not re-run the test suite in the update phase.
+- Do not run any test or build command in the update phase.
 - Use `cyclopsctl tasks list` (all tasks table), `list pending`, `show`, and `set-status` with `--project-root` from the handover Environment section.
 - Document by feature (e.g., `auth-layer.md`), not by task number; update `docs/index.md` when adding documentation.
 

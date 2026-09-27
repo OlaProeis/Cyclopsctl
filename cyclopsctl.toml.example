@@ -118,14 +118,19 @@ strict_handover = false
 # Resource caps for the agent's build/test child processes (optional).
 # Applied as environment variables before the SDK bridge (and thus the agent
 # and every command it runs) is spawned. Existing env values are kept.
+# Defaults are derived from the host machine (RAM and CPUs) at startup.
 #   max_build_jobs:        CARGO_BUILD_JOBS, MAKEFLAGS=-jN, CMAKE_BUILD_PARALLEL_LEVEL,
-#                          GOFLAGS=-p=N   (default: half the logical CPUs)
+#                          GOFLAGS=-p=N   (default: min(half the CPUs, RAM / 3 GB);
+#                          never above the project's own .cargo/config.toml
+#                          [build] jobs)
 #   max_test_threads:      RUST_TEST_THREADS, PYTEST_XDIST_AUTO_NUM_WORKERS (default: 2)
 #   node_max_old_space_mb: NODE_OPTIONS=--max-old-space-size (default: 4096)
 #   max_memory_gb:         HARD ceiling for the whole agent process tree via a
 #                          Windows Job Object (bridge -> agent -> cargo/node/...).
-#                          Commands exceeding it are killed. Windows only; no-op
-#                          elsewhere. Default: off. On a 32 GB host ~20 is sane.
+#                          Commands exceeding it are killed; a single process may
+#                          use at most half of it. Windows only; no-op elsewhere.
+#                          Default: 65% of physical RAM on Windows hosts with
+#                          >= 8 GB (e.g. 20.8 on 32 GB). 0 disables.
 #   extra_env:             any additional variables to export
 # Set a value to 0 to leave that knob untouched; enabled = false disables all.
 # CLI: --max-build-jobs / --max-test-threads / --max-memory-gb
@@ -138,6 +143,29 @@ strict_handover = false
 # [resources.extra_env]
 # CARGO_INCREMENTAL = "0"
 
+# Who runs the project's FULL verification command (optional).
+# Default: cyclopsctl runs it once per cycle, after the implementation phase
+# and before the update phase, as a low-priority process inside the memory cap,
+# with output in .cyclopsctl/logs/verify-cycle-N.log. Agents are told to run
+# only targeted tests. On failure the same agent gets max_fix_attempts fix
+# follow-ups; if still red, on_failure decides.
+#   run_by:            "orchestrator" (default) | "agent" (legacy: agent runs
+#                      the suite once itself) | "off"
+#   command:           the command; default = the handover's ## Verification block
+#   every_n_cycles:    run only every Nth cycle (default 1)
+#   timeout_minutes:   kill the run after this long (0 disables; default 30)
+#   max_fix_attempts:  same-agent fix rounds after a red run (default 1)
+#   on_failure:        "continue" (default: task still marked done, a runtime
+#                      fact records the red suite) | "stop"
+# CLI: --verification-run-by / --verification-command / --verification-timeout-minutes
+# [verification]
+# run_by = "orchestrator"
+# command = "cargo test"
+# every_n_cycles = 1
+# timeout_minutes = 30
+# max_fix_attempts = 1
+# on_failure = "continue"
+
 # Project memory automation (optional).
 #   nudge:                after the update phase, if no fact was appended and the
 #                         task complexity >= nudge_min_complexity, send one short
@@ -148,6 +176,15 @@ strict_handover = false
 # nudge = true
 # nudge_min_complexity = 5
 # auto_runtime_facts = true
+
+# Durable logs (optional). Everything under .cyclopsctl/logs/ by default:
+#   cycles.jsonl     one JSON record per cycle start/completion/warning/error
+#   cyclopsctl.log   cyclopsctl's own INFO+ log (bridge recovery, retries, caps)
+#   bridge.log       cursor-sdk-bridge stderr and exit codes
+#   verify-cycle-N.log  output of the orchestrator-run verification command
+# cycle_log = "" disables the JSONL cycle log. CLI: --cycle-log PATH
+# [run]
+# cycle_log = ".cyclopsctl/logs/cycles.jsonl"
 
 # Crash recovery state file (optional).
 # Default: .cyclopsctl/state.json under project_root (gitignored).

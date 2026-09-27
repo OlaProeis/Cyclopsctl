@@ -11,10 +11,14 @@ from pathlib import Path
 from cyclopsctl.budget import BudgetConfig
 from cyclopsctl.resources import ResourcesConfig, render_resource_lines
 from cyclopsctl.tasks.types import TaskShowDetail
+from cyclopsctl.verification import VerificationConfig
 
 logger = logging.getLogger(__name__)
 
 AI_CONTEXT_SECTION_HEADER = "# AI Context"
+# Above this the composed prompt is logged as a warning: roughly 60k chars is
+# ~15k tokens of preamble before the task text.
+LARGE_PROMPT_WARN_CHARS = 60_000
 PROMPT_SECTION_SEPARATOR = "---"
 
 # Task IDs are integers only; decimal IDs like 7.1 must not match.
@@ -136,14 +140,24 @@ def load_ai_context(
             content_hash=sha256_content_hash(""),
         )
 
+    from cyclopsctl.memory import strip_project_memory_section
+
     raw = read_prompt_text(path)
+    # ``## Project Memory`` never goes into the prompt (facts are injected
+    # separately), so drop it *before* measuring against the limit: otherwise
+    # a long memory log in the middle of the file pushes the sections after
+    # it (Where Things Live, conventions) past the cut.
+    content = strip_project_memory_section(raw)
     truncated = False
-    content = raw
-    if max_chars is not None and len(raw) > max_chars:
+    if max_chars is not None and len(content) > max_chars:
         truncated = True
-        content = raw[:max_chars] + "\n\n[... ai-context truncated ...]"
+        content = content[:max_chars] + "\n\n[... ai-context truncated ...]"
         logger.warning(
-            "ai-context exceeds %d characters; truncating attachment from %s",
+            "ai-context is %d characters without Project Memory (limit %d); truncating "
+            "attachment from %s. The agent loses everything after the cut — move detail "
+            "into docs/ and facts (`cyclopsctl memory add`) and shrink the file, or raise "
+            "ai_context_max_chars.",
+            len(strip_project_memory_section(raw)),
             max_chars,
             path,
         )
@@ -192,9 +206,8 @@ def compose_agent_prompt(
     if attachment.missing:
         return body, attachment
 
-    from cyclopsctl.memory import strip_project_memory_section
-
-    context_body = strip_project_memory_section(attachment.content).rstrip()
+    # Project Memory is already stripped by ``load_ai_context``.
+    context_body = attachment.content.rstrip()
     facts = facts_section.strip()
     sections = [
         AI_CONTEXT_SECTION_HEADER,
@@ -207,11 +220,26 @@ def compose_agent_prompt(
     sections.extend([PROMPT_SECTION_SEPARATOR, "", body.lstrip()])
     composed = "\n".join(sections)
     logger.info(
-        "Attached ai-context path=%s hash=%s truncated=%s",
+        "Attached ai-context path=%s hash=%s truncated=%s prompt_chars=%d "
+        "(ai-context %d, facts %d, body %d)",
         attachment.path,
         attachment.content_hash[:12],
         attachment.truncated,
+        len(composed),
+        len(context_body),
+        len(facts),
+        len(body),
     )
+    if len(composed) > LARGE_PROMPT_WARN_CHARS:
+        logger.warning(
+            "Composed agent prompt is %d characters (ai-context %d, facts %d, body %d); "
+            "prompts this large slow every turn and crowd out the task. Shrink "
+            "ai-context.md or reduce injected facts.",
+            len(composed),
+            len(context_body),
+            len(facts),
+            len(body),
+        )
     return composed, attachment
 
 
@@ -312,21 +340,42 @@ class HandoverTestBudget:
     implementation_timeout_minutes: int | None = 120
     idle_timeout_minutes: int | None = 30
     resource_lines: tuple[str, ...] = ()
+    # ``True`` when cyclopsctl runs the full verification command itself after
+    # the implementation phase ([verification] run_by = "orchestrator"): the
+    # agent is then told never to run the full suite.
+    orchestrator_runs_verification: bool = True
 
     @classmethod
     def from_configs(
         cls,
         budget: BudgetConfig | None = None,
         resources: ResourcesConfig | None = None,
+        verification: VerificationConfig | None = None,
     ) -> HandoverTestBudget:
         budget = budget or BudgetConfig()
         resources = resources or ResourcesConfig()
+        verification = verification or VerificationConfig()
         return cls(
             test_timeout_minutes=budget.test_timeout_minutes,
             implementation_timeout_minutes=budget.implementation_timeout_minutes,
             idle_timeout_minutes=budget.idle_timeout_minutes,
             resource_lines=tuple(render_resource_lines(resources)),
+            orchestrator_runs_verification=verification.orchestrator_runs,
         )
+
+
+def full_suite_rule(verification_command: str, budget: HandoverTestBudget | None = None) -> str:
+    """The one-line rule about the full verification command for the handover."""
+    budget = budget or HandoverTestBudget()
+    if budget.orchestrator_runs_verification:
+        return (
+            f"**Do not run the full `{verification_command}`** — cyclopsctl runs it once "
+            "after your implementation and will send you the failures to fix."
+        )
+    return (
+        f"Run the full `{verification_command}` **at most once**, right before you finish "
+        "implementation."
+    )
 
 
 def render_test_budget_block(
@@ -335,15 +384,16 @@ def render_test_budget_block(
 ) -> list[str]:
     """Markdown lines telling the agent how much testing it may do.
 
-    This is the single test policy for a cycle: targeted tests first, the full
-    command at most once, hard time limits, and no heavy infrastructure.
+    This is the single test policy for a cycle: targeted tests only, the full
+    command owned by cyclopsctl (or at most once by the agent), hard time
+    limits, and no heavy infrastructure.
     """
     budget = budget or HandoverTestBudget()
     lines = [
         TEST_BUDGET_HEADING,
         "",
-        "- Run **targeted tests first** (only the modules/files you changed). Run the full "
-        f"`{verification_command}` **at most once**, right before you finish implementation.",
+        "- Run **targeted tests only** (the specific test binary / module / test name "
+        "for the files you changed). " + full_suite_rule(verification_command, budget),
     ]
     if budget.test_timeout_minutes is not None:
         lines.append(
@@ -415,7 +465,8 @@ def render_synced_handover(
         [
             "## Implementation Phase — Do Only This",
             "- Implement and test only the current parent task below.",
-            f"- Meet the task Test Strategy within the **Test & Resource Budget** below; run `{verification_command}` once before finishing.",
+            "- Meet the task Test Strategy within the **Test & Resource Budget** below "
+            "(targeted tests only). " + full_suite_rule(verification_command, test_budget),
             "- Use Context7 MCP for library docs per `ai-context.md` (resolve library ID first; not for task queue ops).",
             "- **Do not** mark tasks done, run `cyclopsctl tasks next`, rewrite this file, or edit `update-handover-prompt.md`.",
             "- **Do not** create or update docs in `docs/` or edit `docs/index.md`.",

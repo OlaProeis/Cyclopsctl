@@ -15,14 +15,14 @@ When working from `current-handover-prompt.md`:
 - Implement and test **only** the current parent task.
 - **Do not** mark tasks done, edit handover files, or update docs.
 - **Do not** run `cyclopsctl tasks set-status`, `list`, or `show` during implementation.
-- Test within the handover's **Test & Resource Budget**: targeted tests first, the full project test command **at most once** before finishing. No VMs, containers, e2e/soak suites, or background servers unless the Test Strategy names them as the deliverable; skip "Manual Verification" items.
+- Test within the handover's **Test & Resource Budget**: targeted tests only. The full project test command is normally run by cyclopsctl after implementation — follow the handover's rule about it. No VMs, containers, e2e/soak suites, or background servers unless the Test Strategy names them as the deliverable; skip "Manual Verification" items.
 
 ## Update phase
 
 When `update-handover-prompt.md` is provided (same session, after implementation):
 
 - Follow every step in `update-handover-prompt.md`.
-- **Do not** re-run the test suite; the update phase is bookkeeping only.
+- **Do not** run any test or build command; the update phase is bookkeeping only.
 - Use **`cyclopsctl tasks` CLI only** for task queue operations.
 - Use `--project-root` from the handover `## Environment` section (or `{ROOT}` when shown in generated templates).
 

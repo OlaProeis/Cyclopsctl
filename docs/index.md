@@ -66,6 +66,7 @@
 - `runtime/transient-retry.md` - Default-on `retry_on = "transient"` for SDK send/wait blips and errored runs with no SDK detail, same-agent continue before a fresh-agent retry, git-based productive-drop guard, capped fresh retries for empty-detail run errors, backoff config, `--retry-on off`, and non-retryable failure boundaries.
 - `runtime/run-budget.md` - `[budget]` per-phase wall-clock/idle deadlines enforced by a `run.wait()` watchdog with `run.cancel()`, non-retryable budget breaches, advisory test budget and the handover `Test & Resource Budget` block.
 - `runtime/resource-caps.md` - `[resources]` env caps (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `MAKEFLAGS`, `NODE_OPTIONS`, …) applied before bridge launch, operator-value precedence, and the doctor heavy-build/WSL warning.
+- `runtime/orchestrator-verification.md` - `[verification]`: cyclopsctl runs the full suite once per cycle (low priority, memory-capped, logged) with bounded same-agent fix follow-ups; host-aware resource defaults (`host.py`), orphan sweep after bridge death (`process_tree.py`), memory-headroom wait and two-deaths stop in the retry loop, stale template refresh at launch, and durable `.cyclopsctl/logs/`.
 
 ## CLI
 - `cli/model-inspection-cli.md` - `cyclopsctl models` diagnostic subcommand and routing preset report.

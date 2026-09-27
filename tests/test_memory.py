@@ -54,6 +54,17 @@ def test_strip_project_memory_section_keeps_following_heading():
     assert stripped.endswith("\n")
 
 
+def test_strip_project_memory_section_removes_every_occurrence():
+    content = (
+        "# Rules\n\n## Project Memory\n\n- old\n\n## Where Things Live\n\n| a | b |\n\n"
+        "## Project Memory\n\n- appended later\n"
+    )
+    stripped = strip_project_memory_section(content)
+    assert "old" not in stripped and "appended later" not in stripped
+    assert "## Where Things Live" in stripped and "| a | b |" in stripped
+    assert stripped.count("## Project Memory") == 0
+
+
 def test_select_facts_prefers_always_related_then_overlap():
     path = Path("unused")
     _ = path

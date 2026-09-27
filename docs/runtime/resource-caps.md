@@ -9,10 +9,12 @@ This is the mitigation for RAM exhaustion on 32 GB hosts: `cargo test` alone def
 | Setting | Default | CLI | Env vars set |
 |---------|---------|-----|--------------|
 | `enabled` | `true` | — | disables all caps except `extra_env` |
-| `max_build_jobs` | `max(1, cpu_count // 2)` | `--max-build-jobs N` | `CARGO_BUILD_JOBS`, `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`, `GOFLAGS=-p=N` |
+| `max_build_jobs` | `min(cpu_count // 2, RAM / 3 GB)`, clamped to the project's `.cargo/config.toml` `[build] jobs` | `--max-build-jobs N` | `CARGO_BUILD_JOBS`, `MAKEFLAGS=-jN`, `CMAKE_BUILD_PARALLEL_LEVEL`, `GOFLAGS=-p=N` |
 | `max_test_threads` | `2` | `--max-test-threads N` | `RUST_TEST_THREADS`, `PYTEST_XDIST_AUTO_NUM_WORKERS` |
 | `node_max_old_space_mb` | `4096` | — | `NODE_OPTIONS=--max-old-space-size=N` |
-| `max_memory_gb` | off | `--max-memory-gb GB` | none — hard Windows Job Object limit (see below) |
+| `max_memory_gb` | 65 % of RAM on Windows (≥ 8 GB hosts); off elsewhere; `0` disables | `--max-memory-gb GB` | none — hard Windows Job Object limit, plus a per-process cap of half (see below) |
+
+Host values come from `host.py` (`GlobalMemoryStatusEx` / `/proc/meminfo`); see [`orchestrator-verification.md`](orchestrator-verification.md) for the derivation and the bridge-death recovery that uses the same data.
 | `extra_env` | `{}` | — | any additional `KEY = "value"` pairs |
 
 `0` disables a single knob. `CYCLOPSCTL_MAX_BUILD_JOBS` / `CYCLOPSCTL_MAX_TEST_THREADS` are also exported so prompts and scripts can read the effective values.

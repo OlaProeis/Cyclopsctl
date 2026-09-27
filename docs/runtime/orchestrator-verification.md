@@ -1,0 +1,84 @@
+# Orchestrator-owned verification and host-pressure recovery
+
+Overnight runs on large projects (a Bevy/Rust workspace with ~20 integration test binaries) were failing for one compound reason: every implementation agent ran the full `cargo test` two to four times per cycle (10–12 min each), the update agent ran it again, the exported `CARGO_BUILD_JOBS` was *higher* than the project's own `.cargo/config.toml`, and when RAM ran out the local `cursor-sdk-bridge` node process died (`ReadError: [WinError 10054]`). The retry then relaunched the bridge but left the old cargo/rustc/link.exe tree running, so the fresh agent started a second build on an already exhausted host and the bridge died again until the retry budget was gone.
+
+This document covers the pieces that close that loop.
+
+## `[verification]` — cyclopsctl runs the full suite
+
+| Setting | Default | CLI | Meaning |
+|---------|---------|-----|---------|
+| `run_by` | `"orchestrator"` | `--verification-run-by` | `orchestrator`: cyclopsctl runs the suite once per cycle; `agent`: legacy behaviour (agent runs it at most once); `off`: nobody runs it |
+| `command` | handover `## Verification` block | `--verification-command` | Full verification command |
+| `every_n_cycles` | `1` | — | Only run on every Nth cycle |
+| `timeout_minutes` | `30` | `--verification-timeout-minutes` | Kill the run after this long; `0` disables |
+| `max_fix_attempts` | `1` | — | Same-agent fix follow-ups after a red run |
+| `on_failure` | `"continue"` | — | `continue`: task still marked done, runtime fact records the red suite; `stop`: raise `VerificationFailedError` |
+
+Flow inside `_run_single_cycle` (`loop.py`):
+
+1. Implementation phase finishes; handover guard and state snapshot run as before.
+2. `_run_orchestrator_verification` resolves the command (`[verification] command`, else `bootstrap._verification_command_from_existing_handover`) and calls `verification.run_verification_command`:
+   - `shell=True` subprocess at `BELOW_NORMAL_PRIORITY_CLASS` (`os.nice(10)` on POSIX) so the desktop stays usable;
+   - assigned to a memory-capped Job Object when `[resources] max_memory_gb` is set (same cap and per-process cap as the agent tree);
+   - stdout/stderr to `.cyclopsctl/logs/verify-cycle-N.log` (`-fixK` suffix for re-runs); only the last 6 000 characters are kept in memory;
+   - polled every 2 s so an operator Ctrl-C (`RunInterruptController.stop_requested`) kills the tree instead of waiting; on timeout the tree is killed with `taskkill /T` + `process_tree.kill_descendants`.
+3. Green → `state.json` phase `verify`, event `verification passed`; the update phase follows.
+4. Red → `build_verification_fix_prompt` (task id, attempt N/M, `result.describe()`, log path, output tail) is sent on the **same agent** via `CycleSession.run_followup(..., phase="verify-fix")`. `BudgetConfig.phase_timeout_minutes` treats `verify-fix` like `implementation` so the fix gets the long budget. The suite is re-run after each fix.
+5. Still red after `max_fix_attempts` → runtime fact (`verification`, `failing` tags), then `continue` or `stop`.
+
+The handover renders the matching rule: with `run_by = "orchestrator"`, `render_test_budget_block` / `implementation_rules` say **"Do not run the full `<cmd>` — cyclopsctl runs it once after your implementation"**; with `agent`, the old "at most once" wording is kept (`HandoverTestBudget.orchestrator_runs_verification`). The bundled `ai-context` / `update-handover` templates and the cursor rule were reworded the same way.
+
+## Host detection (`host.py`) and derived defaults
+
+`host.memory_status()` (`GlobalMemoryStatusEx` on Windows, `/proc/meminfo` on Linux, `sysconf` fallback) and `logical_cpus()` feed:
+
+- `resources.default_build_jobs()` = `min(cpus // 2, RAM / 3 GB)`, at least 1 (32 CPUs / 32 GB → 10, not 16).
+- `resources.project_build_jobs_limit()` reads `.cargo/config.toml` `[build] jobs`; `effective_build_jobs` never exceeds it, because the exported `CARGO_BUILD_JOBS` would otherwise *override* the project author's lower limit.
+- `resources.default_max_memory_gb()` = 65 % of RAM on Windows hosts with ≥ 8 GB, else `None`; `max_memory_gb = 0` disables. `max_process_memory_bytes` (half the cap) becomes `JOB_OBJECT_LIMIT_PROCESS_MEMORY` so one runaway `link.exe` dies before starving the tree.
+- The run-start log line now reads `Host: 32 CPUs / 32 GB RAM (18 GB free); run budgets: …; resource caps: …; verification: …`.
+
+## Bridge death handling (`sdk_bridge.py`, `process_tree.py`, `loop.py`)
+
+- `_terminate_process`: when the bridge has **already exited**, `taskkill /T` on its pid is a no-op, so it calls `process_tree.kill_descendants(pid)`. Orphans keep the dead parent pid (Toolhelp32 `th32ParentProcessID` / `ps -o ppid`), so cursor-agent, shells, cargo, rustc and link.exe are found and killed deepest-first. `recover_managed_bridge` → `bridge.close()` therefore reaps the old build tree before launching a new bridge.
+- `_BRIDGE_CONNECT_FAILURE_HINTS` now includes `readerror`, `forcibly closed`, `10054`, `connection reset`, `remoteprotocolerror`.
+- `_run_cycle_with_retry` counts bridge deaths per cycle:
+  - each death records a runtime fact (`bridge`, `resources` tags) with the host summary;
+  - after recovery it calls `_wait_for_memory_headroom` — polls `host.memory_status()` every 5 s until ≥ 25 % of RAM is free, bounded at 5 min, never blocks when memory is unknown;
+  - after `MAX_BRIDGE_DEATHS_PER_CYCLE` (2) it raises `_host_pressure_error(exc)` — the original `AgentRunError` rewrapped with an actionable message (lower caps, let cyclopsctl own verification, task is still pending) instead of starting agent #3.
+- When the failed attempt left edits on disk (`exc.work_in_progress`), the retry prompt is prefixed with `_resume_after_drop_note`: inspect `git status`/`git diff --stat`, continue from that state, targeted tests only.
+
+## Stale template refresh at launch (`launcher.py`, `workflow_gen.py`)
+
+`run_launch` calls `refresh_stale_workflow_at_launch` right after `prepare_launch_workspace`. New `ai-context.md` staleness reasons: `lowest numeric`, `**DO:** Rewrite current-handover-prompt.md`, and `ai_context_rules_run_full_tests` (a test command mentioned in the rules blocks without a negation or a targeted/cyclopsctl-runs hint). `refresh_stale_workflow_files` uses `merge_ai_context_rules` for `ai-context.md`: only `## Rules (DO NOT UPDATE)` … up to `## Conventions` is replaced; conventions, architecture and project memory are preserved verbatim. Backups (`<file>.bak`) and the foreign-file guard are unchanged.
+
+## Durable logs
+
+`config._resolve_cycle_log` defaults `cycle_log` to `.cyclopsctl/logs/cycles.jsonl` (`""` disables). `cli._run_command` also installs a `logging.FileHandler` for the `cyclopsctl` logger at `.cyclopsctl/logs/cyclopsctl.log` (INFO+) and `sdk_bridge.configure_bridge_log_path(.cyclopsctl/logs/bridge.log)`, which receives every bridge stderr line and the bridge exit code. `compose_agent_prompt` logs the composed prompt size and warns above 60 000 characters; `doctor.check_ai_context_size` flags an `ai-context.md` above the truncation limit.
+
+`prompt.load_ai_context` now strips every `## Project Memory` section (`memory.strip_project_memory_section` removes all occurrences, not only the first) **before** applying `ai_context_max_chars`. Previously a long memory log in the middle of the file counted against the limit and pushed later sections (e.g. "Where Things Live") past the cut. Facts reach the prompt through `.cyclopsctl/memory/facts.jsonl` selection instead. The doctor size check measures the stripped length, i.e. what is actually attached.
+
+## Modules
+
+| Module | Role |
+|--------|------|
+| `verification.py` | `VerificationConfig`, `parse_verification_config`, `run_verification_command`, `VerificationResult`, `build_verification_fix_prompt`, `VerificationFailedError` |
+| `host.py` | `memory_status`, `total_memory_bytes`, `available_memory_bytes`, `logical_cpus`, `format_host_summary` |
+| `process_tree.py` | `snapshot_processes`, `descendant_pids`, `kill_descendants` |
+| `loop.py` | `_run_orchestrator_verification`, `_wait_for_memory_headroom`, `_host_pressure_error`, `_resume_after_drop_note`, bridge-death counting in `_run_cycle_with_retry` |
+| `resources.py` | RAM-aware `default_build_jobs`, `default_max_memory_gb`, `project_build_jobs_limit`, `max_process_memory_bytes` |
+| `job_object.py` | `JOB_OBJECT_LIMIT_PROCESS_MEMORY` via `max_process_memory_bytes` |
+| `sdk_bridge.py` | orphan sweep in `_terminate_process`, `configure_bridge_log_path`, `_append_bridge_log` |
+| `workflow_gen.py` | `ai_context_rules_span`, `ai_context_rules_run_full_tests`, `merge_ai_context_rules` |
+| `launcher.py` | `refresh_stale_workflow_at_launch` |
+
+## Tests
+
+- `tests/test_verification.py` — config parsing, real subprocess runner (pass/fail/timeout/interrupt/launch error), loop wiring (single run, bounded fix follow-up, `on_failure`, `run_by = "agent"`, handover wording)
+- `tests/test_host_process.py` — memory status, descendant discovery after parent exit, real orphan kill
+- `tests/test_retry.py` — `10054` classification, two-deaths stop, memory-headroom wait, resume note
+- `tests/test_workflow_staleness.py` — legacy `ai-context.md` reasons, rules-only merge, launch refresh
+- `tests/test_resources.py` — RAM-bounded jobs, `.cargo/config.toml` clamp, default memory cap
+- `tests/test_sdk_bridge.py` — orphan sweep for a dead bridge, bridge log, per-process cap plumbing
+
+`tests/conftest.py` stubs `loop.run_verification_command` for every test unless marked `real_verification`, so loop tests never spawn a nested pytest.

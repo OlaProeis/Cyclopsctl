@@ -44,10 +44,31 @@ def test_budget_block_defaults_mention_policy_and_limits():
     lines = render_test_budget_block("cargo test")
     text = "\n".join(lines)
     assert lines[0] == TEST_BUDGET_HEADING
-    assert "`cargo test` **at most once**" in text
+    # Default: cyclopsctl owns the full run, the agent never starts it.
+    assert "**Do not run the full `cargo test`**" in text
+    assert "cyclopsctl runs it once after your implementation" in text
+    assert "targeted tests only" in text
     assert "within **15 minutes**" in text
     assert "Never** build VMs" in text
     assert "120 minutes total or 30 minutes without activity" in text
+
+
+def test_budget_block_agent_owned_verification_allows_one_full_run():
+    budget = HandoverTestBudget(orchestrator_runs_verification=False)
+    text = "\n".join(render_test_budget_block("cargo test", budget))
+    assert "`cargo test` **at most once**" in text
+    assert "Do not run the full" not in text
+
+
+def test_budget_from_configs_reflects_verification_owner():
+    from cyclopsctl.verification import VerificationConfig
+
+    agent_owned = HandoverTestBudget.from_configs(
+        verification=VerificationConfig(run_by="agent")
+    )
+    assert agent_owned.orchestrator_runs_verification is False
+    default = HandoverTestBudget.from_configs()
+    assert default.orchestrator_runs_verification is True
 
 
 def test_budget_block_from_configs_reflects_overrides():

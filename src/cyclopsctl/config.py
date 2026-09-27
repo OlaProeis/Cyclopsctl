@@ -13,6 +13,11 @@ from cyclopsctl.resources import (
     ResourcesConfigError,
     parse_resources_config,
 )
+from cyclopsctl.verification import (
+    VerificationConfig,
+    VerificationConfigError,
+    parse_verification_config,
+)
 
 if TYPE_CHECKING:
     from cyclopsctl.routing import RoutingConfig
@@ -309,6 +314,7 @@ class CyclopsctlConfig:
     budget: BudgetConfig = BudgetConfig()
     resources: ResourcesConfig = ResourcesConfig()
     memory: MemoryConfig = MemoryConfig()
+    verification: VerificationConfig = VerificationConfig()
 
     @property
     def retry_transient_enabled(self) -> bool:
@@ -492,13 +498,21 @@ def _resolve_export_transcript_dir(
     return candidate.resolve()
 
 
+DEFAULT_CYCLE_LOG = Path(".cyclopsctl/logs/cycles.jsonl")
+DEFAULT_LOGS_DIR = Path(".cyclopsctl/logs")
+
+
 def _resolve_cycle_log(
     raw: object | None,
     project_root: Path,
 ) -> Path | None:
-    """Resolve the optional durable JSONL cycle-log path under project_root when relative."""
+    """Resolve the durable JSONL cycle-log path under project_root when relative.
+
+    Unset defaults to ``.cyclopsctl/logs/cycles.jsonl`` so an overnight failure
+    is diagnosable after the dashboard scrollback is gone; ``""`` disables.
+    """
     if raw is None:
-        return None
+        return (project_root / DEFAULT_CYCLE_LOG).resolve()
     if str(raw).strip() in {"", "."}:
         return None
     candidate = Path(str(raw)).expanduser()
@@ -899,10 +913,14 @@ def build_run_config(
     except BudgetConfigError as exc:
         raise ConfigError(str(exc)) from exc
     try:
-        resources = parse_resources_config(cli, file_values)
+        resources = parse_resources_config(cli, file_values, project_root=project_root)
     except ResourcesConfigError as exc:
         raise ConfigError(str(exc)) from exc
     memory = parse_memory_config(cli, file_values)
+    try:
+        verification = parse_verification_config(cli, file_values)
+    except VerificationConfigError as exc:
+        raise ConfigError(str(exc)) from exc
 
     return CyclopsctlConfig(
         project_root=project_root,
@@ -936,6 +954,7 @@ def build_run_config(
         budget=budget,
         resources=resources,
         memory=memory,
+        verification=verification,
     )
 
 
@@ -1232,6 +1251,9 @@ def load_run_config(
     max_build_jobs: int | None = None,
     max_test_threads: int | None = None,
     max_memory_gb: float | None = None,
+    verification_run_by: str | None = None,
+    verification_command: str | None = None,
+    verification_timeout_minutes: int | None = None,
 ) -> CyclopsctlConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
     file_cfg = load_effective_config(config_path, profile)
@@ -1273,5 +1295,8 @@ def load_run_config(
         "max_build_jobs": max_build_jobs,
         "max_test_threads": max_test_threads,
         "max_memory_gb": max_memory_gb,
+        "verification_run_by": verification_run_by,
+        "verification_command": verification_command,
+        "verification_timeout_minutes": verification_timeout_minutes,
     }
     return build_run_config(cli_values, file_cfg)

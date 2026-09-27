@@ -147,6 +147,60 @@ def test_terminate_process_kills_tree_on_windows(monkeypatch):
     assert proc.terminated is False
 
 
+def test_terminate_process_sweeps_orphans_when_bridge_already_dead(monkeypatch):
+    """A bridge that OOM-died leaves cargo/rustc orphans; close() must still reap them."""
+    from cyclopsctl import process_tree, sdk_bridge
+
+    proc = _FakeProcess(returncode=1, pid=4321)  # already exited
+    swept: list[int] = []
+    monkeypatch.setattr(process_tree, "kill_descendants", lambda pid: swept.append(pid) or [])
+    monkeypatch.setattr(
+        sdk_bridge.subprocess,
+        "run",
+        lambda *a, **k: pytest.fail("taskkill must not run for a dead pid"),
+    )
+
+    sdk_bridge._terminate_process(proc)
+
+    assert swept == [4321]
+    assert proc.terminated is False
+
+
+def test_bridge_log_appends_timestamped_lines(tmp_path: Path):
+    from cyclopsctl import sdk_bridge
+
+    log = tmp_path / "logs" / "bridge.log"
+    sdk_bridge.configure_bridge_log_path(log)
+    assert sdk_bridge.bridge_log_path() == log
+    sdk_bridge._append_bridge_log("[pid 1] hello")
+    sdk_bridge._append_bridge_log("[pid 1] bridge process exited with code 3221226505")
+    text = log.read_text(encoding="utf-8")
+    lines = text.strip().splitlines()
+    assert len(lines) == 2
+    assert lines[0].endswith("[pid 1] hello")
+    assert "exited with code" in lines[1]
+    # Disabled: nothing written, nothing raised.
+    sdk_bridge.configure_bridge_log_path(None)
+    sdk_bridge._append_bridge_log("ignored")
+    assert log.read_text(encoding="utf-8") == text
+
+
+def test_configure_bridge_memory_cap_passes_per_process_limit(monkeypatch):
+    from cyclopsctl import job_object, sdk_bridge
+
+    seen: dict[str, object] = {}
+
+    def _fake_assign(pid, cap, *, max_process_memory_bytes=None):
+        seen.update(pid=pid, cap=cap, per_process=max_process_memory_bytes)
+        return None
+
+    monkeypatch.setattr(job_object, "assign_memory_capped_job", _fake_assign)
+    sdk_bridge.configure_bridge_memory_cap(20 * 1024**3, max_process_memory_bytes=10 * 1024**3)
+    assert sdk_bridge.bridge_memory_cap_bytes() == 20 * 1024**3
+    sdk_bridge._assign_bridge_job(777)
+    assert seen == {"pid": 777, "cap": 20 * 1024**3, "per_process": 10 * 1024**3}
+
+
 def test_terminate_process_terminates_on_non_windows(monkeypatch):
     from cyclopsctl import sdk_bridge
 

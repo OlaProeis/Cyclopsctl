@@ -6,7 +6,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - **Implementation sessions:** follow **Implementation Phase Rules** below only.
 - **Update sessions:** follow **Update Phase Rules** below only when you receive the update handover prompt.
 - Only do the task specified; do not start the next task or go over scope.
-- **Test policy:** targeted tests for what you changed first; the full `python -m pytest` **at most once** per cycle, at the end of implementation, within the handover's **Test & Resource Budget**. Never in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
+- **Test policy:** run **only targeted tests** for what you changed (a single test binary, module, or test-name filter), within the handover's **Test & Resource Budget**. The full `python -m pytest` is run by cyclopsctl once after the implementation phase — the handover's Test & Resource Budget block says whether you may run it yourself at all. Never run any suite in the update phase. No VMs, containers, e2e/soak/benchmark suites, or background servers unless the task's Test Strategy names them as the deliverable.
 - Follow existing code patterns and conventions.
 - Use Context7 MCP to fetch library documentation when needed (resolve library ID first, then fetch docs). Task operations use **`cyclopsctl tasks` CLI only**.
 
@@ -14,7 +14,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 When working from **`current-handover-prompt.md`** (the normal case for every cyclopsctl task cycle):
 
 - **DO:** Implement and test only the current parent task described in the handover.
-- **DO:** Meet the task Test Strategy within the handover's **Test & Resource Budget**; run `python -m pytest` once before finishing. Anything under "Manual Verification" is for a human — skip it.
+- **DO:** Meet the task Test Strategy within the handover's **Test & Resource Budget** using targeted tests only; follow the handover's rule about the full `python -m pytest` (by default cyclopsctl runs it for you). Anything under "Manual Verification" is for a human — skip it.
 - **DO:** Use Context7 MCP for up-to-date library documentation when implementing unfamiliar APIs or frameworks.
 - **DO NOT:** Read `prd.md` during cyclopsctl cycles — task scope, details, and test strategy are already in this handover.
 - **DO NOT:** Mark tasks done or change task status.

@@ -534,6 +534,55 @@ def check_stale_workflow_files(
     )
 
 
+def check_ai_context_size(
+    ai_context: Path,
+    *,
+    max_chars: int | None = None,
+) -> DiagnosticCheck | None:
+    """Warn when ``ai-context.md`` is so large that cyclopsctl truncates it.
+
+    Everything past ``ai_context_max_chars`` is silently dropped from the
+    prompt, and even below the cut a huge preamble slows every agent turn.
+    ``## Project Memory`` sections are excluded from the measurement because
+    cyclopsctl strips them before attaching the file.
+    """
+    from cyclopsctl.config import DEFAULT_AI_CONTEXT_MAX_CHARS
+    from cyclopsctl.memory import strip_project_memory_section
+    from cyclopsctl.prompt import LARGE_PROMPT_WARN_CHARS
+
+    if not ai_context.is_file():
+        return None
+    try:
+        raw = ai_context.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    size = len(strip_project_memory_section(raw))
+    limit = max_chars if max_chars is not None else DEFAULT_AI_CONTEXT_MAX_CHARS
+    if size > limit:
+        return DiagnosticCheck(
+            name="ai-context size",
+            passed=True,
+            informational=True,
+            detail=(
+                f"{ai_context.name} is {size:,} characters without Project Memory; cyclopsctl "
+                f"truncates the prompt attachment at {limit:,}, so the agent never sees the tail. Move detail "
+                "into docs/ and facts (`cyclopsctl memory add`), dedupe repeated sections, "
+                "and keep the file well under the limit."
+            ),
+        )
+    if size > LARGE_PROMPT_WARN_CHARS:
+        return DiagnosticCheck(
+            name="ai-context size",
+            passed=True,
+            informational=True,
+            detail=(
+                f"{ai_context.name} is {size:,} characters; that is prepended to every "
+                "implementation prompt. Consider moving long sections into docs/."
+            ),
+        )
+    return None
+
+
 def check_active_tag_mismatch(
     project_root: Path,
     backend: TaskBackend,
@@ -880,6 +929,12 @@ def run_brownfield_readiness_checks(
             current_handover=current_handover,
         )
     )
+
+    size_check = check_ai_context_size(
+        ai_context if ai_context is not None else project_root / "ai-context.md"
+    )
+    if size_check is not None:
+        checks.append(size_check)
 
     tag_check = check_active_tag_mismatch(
         project_root,

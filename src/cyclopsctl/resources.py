@@ -9,14 +9,35 @@ friends on the whole process tree without touching the target repository.
 
 from __future__ import annotations
 
+import logging
 import os
+import sys
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from cyclopsctl.host import GiB, logical_cpus, total_memory_bytes
+
+logger = logging.getLogger(__name__)
+
 DEFAULT_MAX_TEST_THREADS = 2
 DEFAULT_NODE_MAX_OLD_SPACE_MB = 4096
+
+# Committed memory a heavy build job (rustc + link.exe on a Bevy-sized crate,
+# a C++ TU with LTO, ...) is assumed to need. Build parallelism defaults to
+# ``RAM / this`` so a dozen concurrent links cannot exhaust the host.
+DEFAULT_GB_PER_BUILD_JOB = 3.0
+
+# Fraction of physical RAM the whole agent process tree may commit before the
+# Windows job object kills the offender. Leaves room for the OS, the IDE, and
+# the orchestrator itself. ``None`` on non-Windows (no job objects).
+DEFAULT_MEMORY_CAP_FRACTION = 0.65
+# Below this much RAM a hard cap would just make every build fail; leave it off.
+MIN_RAM_GB_FOR_DEFAULT_MEMORY_CAP = 8.0
+# A single process may commit at most this fraction of the job cap. Catches a
+# runaway linker or test binary before it starves the rest of the tree.
+DEFAULT_PROCESS_MEMORY_FRACTION = 0.5
 
 _RESOURCE_KEYS: tuple[str, ...] = (
     "enabled",
@@ -42,10 +63,81 @@ class ResourcesConfigError(ValueError):
     """Invalid ``[resources]`` setting."""
 
 
-def default_build_jobs() -> int:
-    """Half the logical CPUs, at least 1: leaves headroom for the IDE and OS."""
-    cpus = os.cpu_count() or 2
-    return max(1, cpus // 2)
+def default_build_jobs(
+    *,
+    cpus: int | None = None,
+    total_memory: int | None = None,
+    gb_per_job: float = DEFAULT_GB_PER_BUILD_JOB,
+) -> int:
+    """Build parallelism the host can sustain: ``min(cpus/2, RAM/gb_per_job)``.
+
+    Half the CPUs leaves headroom for the IDE and OS; the RAM bound is what
+    actually matters for link-heavy toolchains (a 32-CPU / 32 GB box gets 10
+    jobs, not 16). At least 1.
+    """
+    cpu_count = cpus if cpus is not None else logical_cpus()
+    jobs = max(1, cpu_count // 2)
+    memory = total_memory if total_memory is not None else total_memory_bytes()
+    if memory is not None and memory > 0 and gb_per_job > 0:
+        by_memory = max(1, int((memory / GiB) // gb_per_job))
+        jobs = min(jobs, by_memory)
+    return jobs
+
+
+def default_max_memory_gb(
+    *,
+    total_memory: int | None = None,
+    platform: str | None = None,
+    fraction: float = DEFAULT_MEMORY_CAP_FRACTION,
+) -> float | None:
+    """Default hard cap for the agent tree: a fraction of RAM, Windows only.
+
+    Returns ``None`` (cap off) on other platforms, when RAM is unknown, or on
+    small hosts where a cap would only make builds fail.
+    """
+    plat = platform if platform is not None else sys.platform
+    if plat != "win32":
+        return None
+    memory = total_memory if total_memory is not None else total_memory_bytes()
+    if memory is None or memory <= 0:
+        return None
+    total_gb = memory / GiB
+    if total_gb < MIN_RAM_GB_FOR_DEFAULT_MEMORY_CAP:
+        return None
+    return round(total_gb * fraction, 1)
+
+
+_CARGO_CONFIG_CANDIDATES: tuple[str, ...] = (".cargo/config.toml", ".cargo/config")
+
+
+def project_build_jobs_limit(project_root: Path) -> int | None:
+    """``[build] jobs`` from the project's ``.cargo/config.toml``, if set.
+
+    ``CARGO_BUILD_JOBS`` in the environment overrides that file, so exporting
+    a larger default would silently *raise* a limit the project author set
+    on purpose (typically after linking exhausted RAM). Callers clamp to it.
+    """
+    for relative in _CARGO_CONFIG_CANDIDATES:
+        path = project_root / relative
+        if not path.is_file():
+            continue
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+            import tomli as tomllib  # type: ignore[no-redef]
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            logger.debug("Could not parse %s: %s", path, exc)
+            return None
+        build = data.get("build")
+        if not isinstance(build, dict):
+            return None
+        raw = build.get("jobs")
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return None
+        return raw if raw > 0 else None
+    return None
 
 
 @dataclass(frozen=True)
@@ -58,20 +150,36 @@ class ResourcesConfig:
     node_max_old_space_mb: int | None = DEFAULT_NODE_MAX_OLD_SPACE_MB
     # Hard committed-memory ceiling for the whole agent process tree
     # (Windows Job Object). ``None`` = no hard cap (env caps only).
+    # ``parse_resources_config`` fills in ``default_max_memory_gb()`` when the
+    # operator leaves it unset; ``0`` in the config turns it off.
     max_memory_gb: float | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
+    # ``[build] jobs`` from the project's own ``.cargo/config.toml``; the
+    # exported ``CARGO_BUILD_JOBS`` never exceeds it.
+    project_build_jobs: int | None = None
 
     @property
     def effective_build_jobs(self) -> int | None:
         if not self.enabled:
             return None
-        return self.max_build_jobs if self.max_build_jobs is not None else default_build_jobs()
+        jobs = self.max_build_jobs if self.max_build_jobs is not None else default_build_jobs()
+        if self.project_build_jobs is not None:
+            jobs = min(jobs, self.project_build_jobs)
+        return jobs
 
     @property
     def max_memory_bytes(self) -> int | None:
         if not self.enabled or self.max_memory_gb is None:
             return None
-        return int(self.max_memory_gb * 1024**3)
+        return int(self.max_memory_gb * GiB)
+
+    @property
+    def max_process_memory_bytes(self) -> int | None:
+        """Per-process ceiling inside the job (half the tree cap)."""
+        total = self.max_memory_bytes
+        if total is None:
+            return None
+        return int(total * DEFAULT_PROCESS_MEMORY_FRACTION)
 
 
 def _parse_positive_int(key: str, raw: Any) -> int | None:
@@ -94,8 +202,15 @@ def _parse_positive_int(key: str, raw: Any) -> int | None:
 def parse_resources_config(
     cli: Mapping[str, Any],
     file_cfg: Mapping[str, Any],
+    *,
+    project_root: Path | None = None,
 ) -> ResourcesConfig:
-    """Parse ``[resources]`` with CLI overrides."""
+    """Parse ``[resources]`` with CLI overrides.
+
+    ``project_root`` enables the project-level clamp (``.cargo/config.toml``
+    ``[build] jobs``). ``max_memory_gb`` left unset resolves to the host
+    default (see ``default_max_memory_gb``); ``0`` disables it explicitly.
+    """
     section_raw = file_cfg.get("resources")
     if section_raw is not None and not isinstance(section_raw, dict):
         raise ResourcesConfigError("resources section must be a TOML table")
@@ -141,7 +256,10 @@ def parse_resources_config(
     )
 
     memory_raw = _pick("max_memory_gb")
-    max_memory_gb = _parse_memory_gb(memory_raw)
+    if memory_raw is None:
+        max_memory_gb = default_max_memory_gb() if enabled else None
+    else:
+        max_memory_gb = _parse_memory_gb(memory_raw)
 
     extra_raw = section.get("extra_env", {})
     if not isinstance(extra_raw, dict) or not all(
@@ -152,6 +270,10 @@ def parse_resources_config(
         )
     extra_env = {str(k): str(v) for k, v in extra_raw.items()}
 
+    project_build_jobs = (
+        project_build_jobs_limit(project_root) if project_root is not None else None
+    )
+
     return ResourcesConfig(
         enabled=enabled,
         max_build_jobs=max_build_jobs,
@@ -159,6 +281,7 @@ def parse_resources_config(
         node_max_old_space_mb=node_max_old_space_mb,
         max_memory_gb=max_memory_gb,
         extra_env=extra_env,
+        project_build_jobs=project_build_jobs,
     )
 
 
@@ -237,7 +360,13 @@ def format_resource_summary(config: ResourcesConfig) -> str:
     """One-line human summary for logs and the launch overview."""
     if not config.enabled:
         return "off"
-    parts = [f"build jobs {config.effective_build_jobs}"]
+    jobs_part = f"build jobs {config.effective_build_jobs}"
+    if (
+        config.project_build_jobs is not None
+        and config.effective_build_jobs == config.project_build_jobs
+    ):
+        jobs_part += " (from .cargo/config.toml)"
+    parts = [jobs_part]
     parts.append(
         "test threads "
         + ("unlimited" if config.max_test_threads is None else str(config.max_test_threads))
