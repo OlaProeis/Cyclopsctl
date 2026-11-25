@@ -10,10 +10,14 @@ import pytest
 from cyclopsctl.cli import main
 from cyclopsctl.init_scaffold import (
     GITIGNORE_ENTRIES,
+    TEMPLATES_DIR,
     InitScaffoldError,
     discover_scaffold_plan,
     run_init_scaffold,
 )
+from cyclopsctl.prd_capabilities import scan_prd_text
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -81,6 +85,18 @@ def test_prd_example_template_is_bundled_reference(greenfield_root: Path):
     assert "# PRD Example:" in example
     assert "Use it as a template when writing your own `prd.md`" in example
     assert "## Tech stack" in example
+    assert "## Asking for phase gates or cloud checks" in example
+    assert "--phases" in example
+    assert "--mark-cloud" in example
+
+
+def test_prd_example_template_matches_published_copy_and_stays_a_plain_prd():
+    template = (TEMPLATES_DIR / "prd.example.md").read_text(encoding="utf-8")
+    published = (REPO_ROOT / "prd.example.md").read_text(encoding="utf-8")
+    assert published == template
+    scan = scan_prd_text(template)
+    assert scan.phases is False
+    assert scan.cloud is False
 
 
 def test_gitignore_inserts_orchestrator_entries(greenfield_root: Path):

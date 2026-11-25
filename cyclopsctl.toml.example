@@ -7,11 +7,14 @@
 #
 # Run with:
 #
-#   cyclopsctl run --config cyclopsctl.toml
+#   cyclopsctl launch          # or: cyclopsctl run
+#
+# `run`, `launch`, `doctor` and `status` pick up <project-root>/cyclopsctl.toml
+# automatically; pass --config FILE only for a file elsewhere. The run start
+# logs which file was used.
 #
 # CLI flags always override values set in this file. For example,
-# `cyclopsctl run --config cyclopsctl.toml --cycles 3` uses 3 cycles
-# even when cycles = 5 below.
+# `cyclopsctl run --cycles 3` uses 3 cycles even when cycles = 5 below.
 
 # Absolute path to the target repository (required).
 # Use a full path such as /home/user/my-project or C:/dev/my-project.
@@ -211,6 +214,46 @@ strict_handover = false
 #   through weaker tiers to Composer. Set at init or via cyclopsctl init
 #   --bootstrap-model composer|auto|sonnet|opus-high-thinking|sonnet-max|opus-max.
 # max_tasks: optional cap on parent tasks when parsing a PRD (omit to let the model decide).
+# Phase-gate replanning (optional). Applies only to task tags with an entry in
+# .cyclopsctl/tasks/phases.json; unphased tags ignore this table.
+# Operator overview: docs/tasks/phase-gates.md — exit codes 3–5 on gate stops.
+# Product behavior: docs/archive/prd-math.md.
+#   replan_on_stuck:     run a stuck-replan agent instead of exit 5 when stuck
+#   max_stuck_replans:   cap stuck replans per phase (resets when a phase task is done)
+#   max_new_tasks:       most tasks one replan patch may add
+#   replan_model:        Cursor model for gate and stuck replan agents ("auto" |
+#                        explicit id; resolved like [tasks] parse_model)
+# [phases]
+# replan_on_stuck = true
+# max_stuck_replans = 3
+# max_new_tasks = 10
+# replan_model = "auto"
+
+# Pipeline desk integration (optional). When true, runs on Windows may ensure
+# the pipeline desk is running. Default: true. See docs/archive/prd-pipeline-desk.md.
+# [desk]
+# auto_start = true
+
+# Cursor cloud agent executor (optional). Tasks with executor: "cloud" run on
+# Cursor-hosted Ubuntu machines instead of the local agent. Cloud agents are
+# billed by Cursor as usage; see docs/archive/prd-cloud-executor.md.
+#   enabled:          run cloud tasks when true ("configured" means enabled = true)
+#   mark_tasks:       when false, a later replan cannot add executor: "cloud" tasks.
+#                     Parse-time marking follows the PRD scan (see prd.example.md):
+#                     a plain PRD never marks cloud tasks. --mark-cloud or answering
+#                     yes records them; that still does not set enabled.
+#   max_tasks:        cap on non-done cloud tasks per tag (0 allows none)
+#   model:            Cursor cloud model id (blank = Cursor default)
+#   timeout_seconds:  wall clock for one cloud attempt before cancel
+#   poll_seconds:     how often cyclopsctl polls the remote run status
+[cloud]
+enabled = false
+# mark_tasks = true
+# max_tasks = 5
+# model = ""
+# timeout_seconds = 3600
+# poll_seconds = 15
+
 [tasks]
 backend = "native"
 parse_model = "auto"

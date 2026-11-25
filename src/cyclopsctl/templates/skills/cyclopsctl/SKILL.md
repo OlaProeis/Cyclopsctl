@@ -4,8 +4,8 @@ description: >-
   Manage Cyclopsctl native task queues and project setup outside orchestrated
   runs. Use when the user asks to view, update, or work on tasks, mark task
   status, sync handover, switch tags or phases, inspect the queue, or run
-  cyclopsctl CLI commands (cyclopsctl tasks, bootstrap, doctor, status, init,
-  launch).
+  cyclopsctl CLI commands (cyclopsctl tasks, phases, bootstrap, doctor, status,
+  init, launch).
 ---
 
 # Cyclopsctl (ad-hoc operator)
@@ -44,10 +44,72 @@ Shared flags: `--tag <name>`, `--format json|plain`.
 | Show pending work | `tasks list pending` |
 | Mark task done | `tasks set-status --id=N --status=done` |
 | Task details | `tasks show N --format json` |
-| Handover / "next task to implement" | `tasks next` (lowest `in-progress`, else lowest `pending`, whose dependencies are done or cancelled; when empty, `Reason:` explains what blocks) |
-| Cyclopsctl run selection | `tasks next` (same dependency-aware choice; cyclopsctl writes the handover) |
+| Handover / "next task to implement" | `tasks next` (lowest `in-progress`, else lowest `pending` that passes eligibility; phased tags also require open phases and cleared gates — when empty, `Reason:` explains what blocks) |
+| Cyclopsctl run selection | `tasks next` (same eligibility; cyclopsctl writes the handover after each cycle) |
+
+**Phased tags:** `list` / `show` include a `phase` field when set. Gate definitions live in `.cyclopsctl/tasks/phases.json`; runtime gate state in `phase-state.json` — use CLI commands, do not edit these by hand during runs.
 
 Storage: `.cyclopsctl/tasks/tasks.json`, active tag in `.cyclopsctl/tasks/state.json`.
+
+## Phase gates (`cyclopsctl phases`)
+
+Only when `.cyclopsctl/tasks/phases.json` has an entry for the active tag:
+
+```bash
+cyclopsctl phases status --project-root {{PROJECT_ROOT}}
+cyclopsctl phases status --json --project-root {{PROJECT_ROOT}}
+cyclopsctl phases decide --id G0 --decision continue --project-root {{PROJECT_ROOT}}
+cyclopsctl phases decide --id G0 --decision stop --note "reason" --project-root {{PROJECT_ROOT}}
+cyclopsctl phases reopen --id G0 --project-root {{PROJECT_ROOT}}
+```
+
+| Situation | Action |
+|-----------|--------|
+| Inspect gates / stuck counters | `phases status` |
+| Human gate waiting | `phases decide --decision continue\|stop` |
+| Failed gate or protected drift | `phases reopen` |
+
+`decide` and `reopen` are refused while a `cyclopsctl run` is in progress (`CYCLOPSCTL_AGENT_SESSION=1`). A run that stops on a gate prints exit **3**, **4**, or **5** and one stderr remediation line.
+
+A plain PRD does not create `phases.json`. Parse asks when the PRD has a phase list (a `Phases` heading, or at least two `Phase N` headings or list items; wording is in `prd.example.md`). The question defaults to no. `--phases` creates gates; `--no-phases` parses without them. `--yes` does not answer. Default gates are `G0`, `G1`, … with replan on and no command: the gate passes when the phase is complete, then a replan agent may adjust the next phase. Edit `phases.json` between runs to set `mechanical` or `"human": true` when the gate should check or wait.
+
+## Cloud tasks (held run, exit code 6)
+
+Cloud tasks have `executor: "cloud"` in the queue. They are checks (a browser walk-through, a clean Ubuntu machine), not implementation. Cyclopsctl runs them remotely only when `[cloud] enabled = true` in `cyclopsctl.toml` (billing is normal Cursor usage on `CURSOR_API_KEY`).
+
+A plain PRD does not mark cloud tasks. Parse asks only when the PRD describes a check a local checkout cannot do (wording is in `prd.example.md`). The question defaults to no. `--mark-cloud` records cloud tasks; `--no-mark-cloud` forbids them. Neither flag sets `[cloud] enabled`. `--yes` does not answer the question.
+
+| User intent | What to check |
+|-------------|----------------|
+| See which tasks are cloud | `tasks list` — **Executor** column appears when any listed task is cloud |
+| Why a task is cloud | `tasks show <id>` — plain text adds executor reason, needs-repo, and result path |
+
+A **`cyclopsctl run`** that stops with **exit code 6** means one or more **cloud tasks are held**: the executor is disabled, only cloud work remains, or a `needsRepo` task needs a clean pushed tree. Stderr prints one line per held task with remediation (enable cloud, commit/push, or skip). This is not an empty queue and not a phase gate stop (3–5).
+
+| Situation | Action |
+|-----------|--------|
+| Unwanted cloud task in the queue | `cyclopsctl tasks set-status --id=<id> --status=cancelled` |
+| PRD should not mark cloud tasks | Re-parse with `--no-mark-cloud` (or answer no). `[cloud] mark_tasks = false` also stops later replans from adding cloud tasks |
+| Held line says uncommitted changes / needs repo | Commit and **push** the branch the cloud agent uses, then run again |
+
+After parse, bootstrap/init may print `Cloud assessment: …` and per-cloud-task reason lines — read these before starting a run.
+
+## Pipeline desk (Windows)
+
+The **pipeline desk** supervises multiple phase rows (PRD + tag + routing + cycles) from one TUI. State lives under `.cyclopsctl/desk/` (`queue.json`, run registration, stop files).
+
+| Entry | Behavior |
+|-------|----------|
+| `cyclopsctl` with **no arguments** (Windows, TTY, project initialized) | Open or attach to the desk TUI |
+| `cyclopsctl` elsewhere, or `cyclopsctl --anything` | Normal CLI (`launch` or normalized subcommand) |
+
+**Desk keys (when the TUI has focus):** `a` add row, `d` delete row, `s` start all queued, `g` start selection, `x` stop current phase run, `q` quit; Up/Down or `j`/`k` move cursor; **Space** toggles selection on restartable statuses. Adding a row for an empty tag asks the same phase-gate and cloud-marking questions as `init`, before routing.
+
+**Opt-out (no desk files / no desk spawn on run):** `CYCLOPSCTL_NO_DESK=1`, `[desk] auto_start = false` in `cyclopsctl.toml`, `--dry-run`, non-Windows, or non-interactive (no TTY). Do not disable desk integration during pytest — `conftest.py` already sets `CYCLOPSCTL_NO_DESK=1`.
+
+Reference: `docs/runtime/pipeline-desk.md` in the cyclopsctl repo. Operators stop a phase with `x`, Ctrl+C in the phase window, or closing that window — all map to cooperative stop (exit 130) when desk integration is on.
+
+This skill does not replace the desk for queueing phases; use **`cyclopsctl tasks`** for task CRUD outside the desk.
 
 ## Handover sync (no agent run)
 
@@ -86,10 +148,11 @@ Bootstrap refuses to re-parse into a tag that already has tasks (it would reset 
 Only when the user explicitly wants to **start** agent cycles:
 
 ```bash
-cyclopsctl
 cyclopsctl launch --project-root {{PROJECT_ROOT}}
 cyclopsctl run --cycles <n> --project-root {{PROJECT_ROOT}}
 ```
+
+On **Windows**, bare `cyclopsctl` (no args) opens the **pipeline desk**, not launch — use `launch` or `run` explicitly to start cycles without the desk TUI.
 
 ## During orchestrated runs
 
@@ -97,4 +160,4 @@ Implementation agents must **not** mutate the queue or handover files — the cy
 
 ## Reference
 
-Every command supports `--help` (e.g. `cyclopsctl tasks --help`, `cyclopsctl run --help`). Full documentation lives in the cyclopsctl source repository under `docs/` (e.g. `docs/tasks/tasks-cli.md`, `docs/index.md`) and may not be present in this project.
+Every command supports `--help` (e.g. `cyclopsctl tasks --help`, `cyclopsctl phases --help`, `cyclopsctl run --help`). Full documentation lives in the cyclopsctl source repository under `docs/` (e.g. `docs/tasks/tasks-cli.md`, `docs/tasks/phase-gates.md`, `docs/index.md`) and may not be present in this project.

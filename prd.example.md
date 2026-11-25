@@ -227,6 +227,78 @@ The build is complete when:
 
 ## What Phase 2 would cover
 
-*Not for this build, just to show how phases work.*
+*A later product increment is a new PRD and a new tag (`cyclopsctl launch --prd prd-phase2.md`). Phase gates inside one PRD are a different tool, described below.*
 
 Phase 2 PRD would add: API key authentication, per-key link ownership, click tracking (impressions table, `GET /links/{code}/stats`), custom slugs, and link expiry. Bug fixes and any rough edges discovered during Phase 1 testing would be included at the top of the Phase 2 PRD as explicit requirements.
+
+---
+
+## Asking for phase gates or cloud checks
+
+The Shorty PRD above is a plain PRD. `cyclopsctl init` prints `PRD capabilities: phases off, cloud marking off` and builds one local queue. One heading that mentions a phase, or the word "browser" in passing, does not opt in.
+
+Before parse, cyclopsctl reads `prd.md` on disk. It asks only when it finds a real phase list or a check a local checkout cannot do. Each question defaults to **no**. Yes records the choice for that tag and that PRD body in `.cyclopsctl/tasks/capability-choices.json`, and the same answer is reused until the PRD text changes. `--yes` does not answer these questions. A script or CI run must pass the flag; otherwise parse stops and names the flag to use.
+
+Text inside a fenced block is ignored by that read. The blocks below are the wording to copy **out** of the fence when you want cyclopsctl to ask. Leaving them fenced keeps this file a plain PRD.
+
+These flags exist on `init`, `bootstrap`, and `launch`. Adding a desk row for an empty tag asks the same questions.
+
+### Phase gates
+
+Use a phase list when later work in **this** tag should wait until an earlier batch is finished. Any one of these shapes counts: a heading whose text is only `Phases`, `Phase plan`, or `Phase list`, or at least two headings or list items that start with `Phase 1`, `Phase 2`, and so on.
+
+```markdown
+## Phases
+
+1. Library — the data layer and its tests
+2. HTTP API — routes, only after the library exists
+```
+
+```markdown
+## Phase 1: Library
+
+Models, CRUD, and the pytest fixtures.
+
+## Phase 2: HTTP API
+
+Routers and endpoint tests. This phase starts after Phase 1 is done.
+```
+
+```markdown
+- Phase 1: Library — models and CRUD
+- Phase 2: HTTP API — routers on top of the library
+```
+
+Say what each phase delivers, and that a later phase depends on the earlier one. Do not add a task whose only job is "run the gate".
+
+Answering yes, or passing `--phases`, makes the parser put every task in one of those names. Cyclopsctl then writes `.cyclopsctl/tasks/phases.json` with gates `G0`, `G1`, and so on. Each default gate has replan turned on and no command. When every task in the phase is done or cancelled, the gate passes. If another phase follows, a replan agent may adjust that next phase before it starts. To make the gate check something, edit `phases.json` between runs and set `mechanical` to a command (exit 0 passes). Set `"human": true` when the run should stop for `cyclopsctl phases decide`. `--no-phases` parses the same PRD with no gates.
+
+```bash
+cyclopsctl init --phases
+cyclopsctl bootstrap --no-phases
+```
+
+### Cloud checks
+
+A cloud task is a check. It runs on a Cursor-hosted Ubuntu machine with a desktop and a browser, writes a report, and does not change the repo. Most PRDs have none. Skip this when the product is Windows-only or macOS-only, or when pytest on the checkout is enough to accept the work.
+
+Describe the check with wording like the lines in this block. Those lines are what the pre-parse read looks for:
+
+```markdown
+Release check: a browser walk-through of the signup page once the server is running.
+Click through the form and confirm the success message.
+
+Also install the project on a clean Ubuntu machine that has never seen the repo
+and confirm the test suite passes there. A GUI walk-through of the settings
+screen, driving a browser, a browser pass, or a fresh Ubuntu install are the
+same kind of check.
+```
+
+Say what the report must show. When the check needs the project code, say so: the cloud agent only sees commits you have pushed.
+
+Answering yes, or passing `--mark-cloud`, lets the parser mark those checks with `executor: "cloud"`. That records tasks. It does not spend cloud usage. A run executes them only when `[cloud] enabled = true` in `cyclopsctl.toml`. Billing is normal Cursor usage on `CURSOR_API_KEY`. `--no-mark-cloud` parses with no cloud tasks. After parse, read the `Cloud assessment:` lines before you start a run. `[cloud] mark_tasks = false` also stops a later replan from adding cloud tasks.
+
+```bash
+cyclopsctl init --mark-cloud
+cyclopsctl launch --prd prd.md --no-mark-cloud
+```

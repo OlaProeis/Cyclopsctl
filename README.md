@@ -27,7 +27,11 @@ Each cycle is one task. The orchestrator picks the task, routes the right model 
 
 **Write a detailed PRD.** The quality of your output depends heavily on the quality of your `prd.md`. Vague requirements produce vague tasks; detailed requirements produce precise, actionable tasks. We recommend drafting your PRD with Opus before running cyclopsctl: use it interactively to think through features, edge cases, tech stack choices, and scope. The better the PRD, the better the parsed tasks, the better the results. See [`prd.example.md`](prd.example.md) for a full annotated example showing what to include and why.
 
-**Build in phases, not all at once.** Don't try to build a large application in a single PRD. Start with a focused v1 scope, build it, validate it, then write a second PRD for the next phase. Phase 2 PRDs are a great place to include bug fixes, refinements, and new features based on what you learned from phase 1. Cyclopsctl supports multi-phase builds natively with tags, so each phase gets its own task queue while keeping previous phase history intact.
+**Build in phases, not all at once.** Don't try to build a large application in a single PRD. Start with a focused v1 scope, build it, validate it, then write a second PRD for the next phase. Phase 2 PRDs are a great place to include bug fixes, refinements, and new features based on what you learned from phase 1. Cyclopsctl supports multi-phase builds natively with tags, so each phase gets its own task queue while keeping previous phase history intact. A second PRD is a new tag (`cyclopsctl launch --prd prd-phase2.md`).
+
+**Ask in the PRD when you want gates or a cloud check.** A normal `prd.md` stays one local queue. Cyclopsctl prints `PRD capabilities: phases off, cloud marking off` and does not ask. Phase gates and cloud check tasks turn on when the PRD uses the shapes in [`prd.example.md`](prd.example.md) and you answer yes. The default answer is no. `--yes` does not answer these questions. On `init`, `bootstrap`, and `launch`, pass `--phases` / `--no-phases` and `--mark-cloud` / `--no-mark-cloud` to decide without a prompt. A non-interactive parse stops and names the flag to pass.
+
+**Don't leave an overnight run inside the editor's terminal.** If Cursor / VS Code crashes, reloads or updates while a run lives in its integrated terminal, nothing reads that terminal anymore and on Windows every process attached to it (the dashboard, the build being verified, even the kill attempts) freezes silently until the window is reopened. `cyclopsctl launch` detects an IDE terminal and opens the run in **its own console window** (`--console auto`, the default); `cyclopsctl run` warns instead. A standalone PowerShell / Windows Terminal window works too.
 
 ---
 
@@ -38,6 +42,8 @@ Each cycle is one task. The orchestrator picks the task, routes the right model 
 You start with a `prd.md`. `cyclopsctl init` parses it into a task queue, scores each task for complexity, and prepares the first handover file. `cyclopsctl launch` then drives the loop: for each task, a new Cursor agent implements it with targeted tests, cyclopsctl runs the project's full verification command once (capped, logged, failures handed back to the same agent), the same agent session handles the update (marks the task done and prepares the next handover), and the orchestrator verifies progress before continuing.
 
 The **handover file** (`current-handover-prompt.md`) is the contract between cycles; it carries the task context forward. The orchestrator snapshots it before the update phase and checks that the Task ID and content actually changed. If they didn't, the run fails rather than silently looping.
+
+A PRD can also name ordered phases, or a check the local agent cannot do from the checkout (a browser walk-through, a clean Ubuntu machine). Cyclopsctl asks before parse. Yes on phases writes gates between those phases. Yes on a cloud check marks that task for a Cursor cloud agent, which skips the local implement/update cycle. Running it still requires `[cloud] enabled = true`. Default gates have no command: when the phase's tasks are done, the gate passes and a replan agent may adjust the next phase. Add a `mechanical` command or `"human": true` in `.cyclopsctl/tasks/phases.json` when the gate should check or wait.
 
 ---
 
@@ -114,6 +120,7 @@ If the project is already initialized and has pending tasks, `launch` alone is e
 | Enforce per-phase time budgets and host-aware caps on build/test parallelism and memory | |
 | Treat the task queue as the source of truth on resume; recover unclean exits and bridge crashes | |
 | Collect durable project facts automatically (`.cyclopsctl/memory/facts.jsonl`) | |
+| Ask before creating phase gates or cloud check tasks, and run accepted cloud tasks on a Cursor cloud agent | Create gates or cloud tasks from a plain PRD |
 | Preflight via `doctor`, Rich dashboard, resume history | |
 | `bootstrap`: explicit PRD re-parse when needed | |
 
@@ -140,19 +147,40 @@ Task state lives under `.cyclopsctl/tasks/` (with a `tasks.json.lock` sidecar so
 
 | Command | Description |
 |---------|-------------|
-| `cyclopsctl` | **Default:** interactive launcher (`launch`) |
+| `cyclopsctl` | **Windows (no args):** open pipeline desk; **elsewhere / with args:** interactive launcher (`launch`) |
 | `cyclopsctl launch` | Preflight + Rich menu, spawn `run` |
 | `cyclopsctl init` | Scaffold `cyclopsctl.toml`, workflow stubs, `.gitignore` |
 | `cyclopsctl bootstrap` | PRD → parse → analyze → sync handover |
 | `cyclopsctl analyze-complexity` | Score pending tasks on the active tag (no PRD parse) |
 | `cyclopsctl run` | Run N verified implement → update cycles |
-| `cyclopsctl doctor` / `check` | Preflight diagnostics: API key, SDK bridge, queue/handover drift, stale workflow templates, missing `[resources]` on heavy build systems, oversized `ai-context.md` |
-| `cyclopsctl tasks` | Task queue CRUD: `list`, `list pending` / `done`, `show`, `next`, `set-status`, `tags`, `use-tag` |
+| `cyclopsctl doctor` / `check` | Preflight diagnostics: API key, SDK bridge, queue/handover drift, stale workflow templates, missing `[resources]` on heavy build systems, oversized `ai-context.md`, cloud-queue notes |
+| `cyclopsctl tasks` | Task queue CRUD: `list`, `list pending` / `done`, `show`, `next`, `set-status`, `tags`, `use-tag` (phase-aware when `phases.json` defines the tag) |
+| `cyclopsctl phases` | Phase gates on phased tags: `status`, `decide --id Gx --decision continue\|stop`, `reopen --id Gx` |
 | `cyclopsctl memory` | Project facts: `add --task-id N --text "…"`, `list [--task N] [--tag T]` |
 | `cyclopsctl status` | Crash-recovery state (pid, phase, tag) and run history summary |
 | `cyclopsctl models` | List Cursor models and routing preset availability |
 
-Shared flags on most commands: `--no-env`, `--config`, `--project-root` (defaults to cwd), `--plain`.
+Shared flags on most commands: `--no-env`, `--config`, `--project-root` (defaults to cwd), `--plain`. `init`, `bootstrap`, and `launch` also accept `--phases` / `--no-phases` and `--mark-cloud` / `--no-mark-cloud` (see [Phase gates and cloud checks](#phase-gates-and-cloud-checks)). `run`, `launch`, `doctor` and `status` load `<project-root>/cyclopsctl.toml` automatically when it exists; `--config FILE` points at a different file. The run log states which file was used (`Using config file …` or `No cyclopsctl.toml found …`). `python -m cyclopsctl …` is equivalent to `cyclopsctl …`.
+
+### Pipeline desk (Windows)
+
+With an initialized project and an interactive terminal, **bare** `cyclopsctl` (no subcommand) opens the **pipeline desk** TUI instead of the launch menu. Use it to queue multiple PRD/phase rows, start runs (`s` all queued, `g` selection), add/delete rows (`a` / `d`), stop the active phase (`x`), or quit (`q`). Navigate with arrow keys or `j`/`k`; **Space** toggles selection on restartable rows.
+
+Interactive `run` / `launch` on Windows can register with the desk and auto-start it in the background when integration is enabled (see [`docs/runtime/pipeline-desk.md`](docs/runtime/pipeline-desk.md)). Adding a row (`a`) for an empty tag asks the same phase-gate and cloud-marking questions as `init`, before routing, and stores the answer for the setup child.
+
+**Opt-out:** set `CYCLOPSCTL_NO_DESK=1`, or `[desk] auto_start = false` in `cyclopsctl.toml`, or use non-interactive/CI invocations (no TTY), `--dry-run`, or non-Windows platforms — then behavior matches a plain `run` / `launch` with no `.cyclopsctl/desk/` side effects.
+
+### `launch`
+
+| Flag | Description |
+|------|-------------|
+| `--console MODE` | Where the run's dashboard lives on Windows. `auto` (default): open a separate console window when launched from an IDE terminal (Cursor / VS Code) so an editor crash cannot freeze the run; `new-window`: always; `inherit`: never. The IDE terminal only waits and shows the run's pid; Ctrl+C there detaches, Ctrl+C in the run window stops the run. The run window pauses (`Press Enter to close`) after the summary. |
+| `--resume` / `--fresh` / `--tag` / `--profile` / routing flags | Same meaning as on `run`; the menu lets you confirm them |
+| `--from-prd PATH` / `--prd PATH` / `--skip-analyze` | Bootstrap options when no queue exists yet |
+| `--phases` / `--no-phases` | Create phase gates for this parse, or parse without them. Omitted: ask when the PRD names a phase list; default no |
+| `--mark-cloud` / `--no-mark-cloud` | Allow cloud check tasks in the parse, or forbid them. Does not set `[cloud] enabled`. Omitted: ask when the PRD describes a cloud-shaped check; default no |
+| `--fix` | Let `doctor` apply safe fixes before the menu |
+| `--yes` | Skip interactive confirms. Does not answer the phase or cloud questions |
 
 ### `init`
 
@@ -164,7 +192,9 @@ Shared flags on most commands: `--no-env`, `--config`, `--project-root` (default
 | `--dry-run` | List paths that would be written |
 | `--force PATH` / `--force-all` | Overwrite existing scaffold files |
 | `--attach` | Attach to existing queue without PRD (brownfield) |
-| `--yes` | Skip interactive confirms |
+| `--phases` / `--no-phases` | Create phase gates for this parse, or parse without them |
+| `--mark-cloud` / `--no-mark-cloud` | Allow or forbid cloud check tasks in the parse (does not set `[cloud] enabled`) |
+| `--yes` | Skip interactive confirms. Does not answer the phase or cloud questions |
 
 ### `bootstrap`
 
@@ -175,6 +205,8 @@ Shared flags on most commands: `--no-env`, `--config`, `--project-root` (default
 | `--sync-handover-only` | Regenerate handover from existing tasks |
 | `--skip-analyze` | Skip complexity analysis after parse-prd |
 | `--append` | Append tasks when re-parsing PRD |
+| `--phases` / `--no-phases` | Create phase gates for this parse, or parse without them |
+| `--mark-cloud` / `--no-mark-cloud` | Allow or forbid cloud check tasks in the parse (does not set `[cloud] enabled`) |
 
 ### `analyze-complexity`
 
@@ -198,7 +230,7 @@ By default this command **re-runs** analysis and replaces a stale report (e.g. f
 
 | Flag | Description |
 |------|-------------|
-| `--config FILE` | Load `cyclopsctl.toml` |
+| `--config FILE` | Load a specific TOML file (default: `<project-root>/cyclopsctl.toml` when present) |
 | `--cycles N` | Number of cycles to run |
 | `--project-root PATH` | Target repository (default: cwd) |
 | `--profile NAME` | Merge profile defaults (CLI overrides profile) |
@@ -219,7 +251,7 @@ By default this command **re-runs** analysis and replaces a stale report (e.g. f
 | `--no-state` / `--no-history` | Disable `state.json` / `run-history.json` persistence |
 | `--dry-run` | Resolve task and model without starting an agent |
 
-See [`cyclopsctl.toml.example`](cyclopsctl.toml.example) for full TOML options including `[routing]` rules, `[profile.*]` presets, `[tasks]` parse/analyze models, `[budget]`, `[resources]`, `[verification]`, `[memory]`, and `task_source`.
+See [`cyclopsctl.toml.example`](cyclopsctl.toml.example) for full TOML options including `[routing]` rules, `[profile.*]` presets, `[tasks]` parse/analyze models, `[budget]`, `[resources]`, `[verification]`, `[memory]`, `[phases]` (gate/stuck replan limits on phased tags), and `task_source`.
 
 ### Run budgets and resource caps
 
@@ -227,7 +259,8 @@ Big projects have test suites and builds that run for 30–60 minutes. Cyclopsct
 
 - **Per-phase budgets** (`[budget]`): the implementation run gets 120 min and the update run 20 min by default. A watchdog cancels the agent on breach, leaves the task pending, records a runtime fact so the next attempt knows, and never retries that attempt.
 - **Tool-aware idle detection**: the idle budget (30 min) only counts time with no agent activity **and no tool call in flight**. A long `cargo test` or VM build inside a tool call is not "idle"; only the wall-clock deadline bounds it.
-- **Cyclopsctl runs the full suite, not the agent** (`[verification]`): agents are told to run only targeted tests for the files they touched. After the implementation phase cyclopsctl runs the project's verification command (`## Verification` block or `[verification] command`) **once**, as a low-priority process inside the memory cap, with output in `.cyclopsctl/logs/verify-cycle-N.log`. A red run goes back to the same agent as a bounded fix follow-up (`max_fix_attempts`, default 1); a suite that stays red is recorded as a runtime fact and the cycle continues (`on_failure = "stop"` to halt instead). `run_by = "agent"` restores the old behaviour.
+- **Cyclopsctl runs the full suite, not the agent** (`[verification]`): agents are told to run only targeted tests for the files they touched. After the implementation phase cyclopsctl runs the project's verification command (`## Verification` block or `[verification] command`) **once**, as a low-priority process inside the memory cap and in its own hidden console, with output in `.cyclopsctl/logs/verify-cycle-N.log` (a retried cycle writes `verify-cycle-N-r2.log` instead of overwriting the first attempt). The dashboard shows a **Full verification (cyclopsctl) · running 4m 35s · verify-cycle-N.log** step while it runs, so a long suite never looks like a hang; `cycles.jsonl` gets `suite_start` / `suite_result` events. A red run goes back to the same agent as a bounded fix follow-up (`max_fix_attempts`, default 1); a suite that stays red is recorded as a runtime fact and the cycle continues (`on_failure = "stop"` to halt instead). `run_by = "agent"` restores the old behaviour.
+- **Console isolation (Windows).** The SDK bridge (and the agent, shells and builds under it), the verification command and `taskkill` are spawned with their own hidden console (`CREATE_NO_WINDOW`), so a frozen or vanished terminal cannot stall them, and `taskkill` is bounded to 30 s. `cyclopsctl launch` opens the run in a new console window when it detects an IDE terminal (see `--console`).
 - **Update phase is bookkeeping only.** Tests and builds never belong in the update phase. If the update agent overruns its budget anyway, cyclopsctl marks the task done and writes the next handover itself instead of failing the cycle. `launch`, `init` and `doctor` detect an `update-handover-prompt.md` or `ai-context.md` from an older template (still telling the agent to run the suite, pick the "lowest numeric" task, or rewrite the handover) and `launch` refreshes them automatically, keeping `<file>.bak` and preserving everything below the rules blocks of `ai-context.md`.
 - **Bridge timeout follows the budget**: on Windows the SDK bridge RPC timeout is raised to the longest phase deadline + 15 min automatically, so the transport never gives up before the budget does (explicit `CYCLOPSCTL_BRIDGE_TIMEOUT_SECONDS` wins).
 - **Host-aware resource caps** (`[resources]`): before the agent is spawned, cyclopsctl exports `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `MAKEFLAGS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `GOFLAGS`, `PYTEST_XDIST_AUTO_NUM_WORKERS` and `NODE_OPTIONS`. Defaults are derived from the machine: build jobs = min(half the CPUs, RAM / 3 GB) and never above the project's own `.cargo/config.toml` `[build] jobs`; 2 test threads; 4 GB Node heap. Operator-exported values win. On Windows `max_memory_gb` defaults to 65 % of RAM (hosts with ≥ 8 GB) and adds a hard Job Object ceiling over bridge → agent → every child, plus a per-process cap of half that, so a runaway linker dies instead of the host swapping. `doctor` warns when a Cargo/CMake/Make/Go project has no explicit `[resources]` section.
@@ -252,11 +285,11 @@ Inspect and update the native queue under `.cyclopsctl/tasks/`. Run from the pro
 
 | Command | Description |
 |---------|-------------|
-| `cyclopsctl tasks list` | All tasks: Rich table with ID, title, status, complexity, dependencies |
+| `cyclopsctl tasks list` | All tasks: Rich table with ID, title, status, phase, complexity, dependencies; **Executor** column when any task is cloud |
 | `cyclopsctl tasks list pending` | Non-done tasks |
 | `cyclopsctl tasks list done` | Completed tasks only |
 | `cyclopsctl tasks list <status>` | Filter by status (`in-progress`, `review`, `cancelled`, `blocked`, `deferred`) |
-| `cyclopsctl tasks show <id>` | Full task record (`--format json` for scripts) |
+| `cyclopsctl tasks show <id>` | Full task record (`--format json` for scripts); plain text adds executor reason, needs-repo, and result path for cloud tasks |
 | `cyclopsctl tasks next` | Lowest `in-progress` task (work a crashed cycle left behind), else lowest `pending` task whose dependencies are done; explains why when nothing is eligible |
 | `cyclopsctl tasks set-status --id=<id> --status=done` | Update status |
 | `cyclopsctl tasks tags` | List tags/phases with total / done / pending counts |
@@ -268,7 +301,33 @@ Shared flags: `--project-root`, `--tag`, `--format json|plain`. Full reference: 
 
 - **Tags** group tasks by phase. Pass `--tag NAME` on `run` / `launch`, or set `tag = "..."` in `cyclopsctl.toml`. Inspect and switch with `cyclopsctl tasks tags` / `cyclopsctl tasks use-tag <name>`.
 - **Multi-phase PRDs:** each PRD/phase maps to its own tag. Start the next phase with `cyclopsctl launch --prd prd-phase2.md` — launch parses into a fresh tag, runs complexity scoring (even when a prior-phase report exists), syncs a clean handover, and keeps previous phases as history. If tasks on a new tag have no complexity scores, run `cyclopsctl analyze-complexity` (do not use `init` after a PRD change on a mature project). See [`docs/cli/launch-prd-change.md`](docs/cli/launch-prd-change.md) and [`docs/cli/analyze-complexity-cli.md`](docs/cli/analyze-complexity-cli.md).
+- **Phase gates (within one tag):** when parse is told to create them, cyclopsctl writes `.cyclopsctl/tasks/phases.json` with gates `G0`, `G1`, … (`replan` on, no command). A gate with no command passes once every task in the phase is done or cancelled, and a replan agent may adjust the next phase. Set `mechanical` or `"human": true` in `phases.json` between runs when the gate should check or wait. Stops use exit **3–5**. Commands: `cyclopsctl phases status` / `decide` / `reopen`. Limits: `[phases]`. Wording and flags: [Phase gates and cloud checks](#phase-gates-and-cloud-checks). Guide: [`docs/tasks/phase-gates.md`](docs/tasks/phase-gates.md).
 - **Profiles:** named `[profile.solo-default]` tables in `cyclopsctl.toml`; seed via `cyclopsctl init --profile NAME`. CLI flags override profile values.
+
+### Phase gates and cloud checks
+
+A plain PRD does not create gates and does not mark cloud tasks. Before the parser runs, cyclopsctl reads `prd.md` and asks only when it finds a phase list (a heading that is only `Phases`, `Phase plan`, or `Phase list`, or at least two `Phase N` headings or list items) or a check a local checkout cannot do (a browser walk-through, clicking through a UI, a clean Ubuntu machine, a machine that has never seen the repo). Text inside fenced code blocks is ignored. One use of the word "phase" or "browser" does not ask.
+
+Each question defaults to no. Yes is stored in `.cyclopsctl/tasks/capability-choices.json` for that tag and that PRD hash, and reused until the PRD changes, including by the desk setup child. `--yes` does not answer. Without a TTY, pass the flag or the parse stops and names it.
+
+| Flag | Effect |
+|------|--------|
+| `--phases` | Create phase gates for this parse |
+| `--no-phases` | Parse without phase gates |
+| `--mark-cloud` | Allow the parser to mark cloud check tasks. Does not set `[cloud] enabled` |
+| `--no-mark-cloud` | Parse without cloud tasks |
+
+The flags are on `init`, `bootstrap`, and `launch`. Copy-ready wording is in [`prd.example.md`](prd.example.md) (the file `init` copies into a project). After a parse that opted in, init and bootstrap print `PRD capabilities: …`. When the queue needs a cloud agent or has gates with no command, they also print a `Queue needs:` line. `cyclopsctl doctor` reports the same cloud gap as a note. Technical detail: [`docs/tasks/parse-prd.md`](docs/tasks/parse-prd.md).
+
+### Cloud tasks
+
+Cloud tasks have **`executor: "cloud"`**. They are checks, such as a browser walk-through or a clean Ubuntu install. They do not implement code. Cyclopsctl runs one on a Cursor cloud agent when **`[cloud] enabled = true`** in `cyclopsctl.toml`, instead of the local implement → update cycle. Cloud agents are billed as normal Cursor **usage** on your existing `CURSOR_API_KEY` (no second credential). Marking a task at parse time does not enable that switch.
+
+`[cloud] max_tasks` (default 5) caps how many open cloud tasks a tag may hold. `[cloud] mark_tasks = false` stops a later replan from adding cloud tasks. To keep a re-parse from marking any, pass `--no-mark-cloud` or answer no. Inspect marked work with `cyclopsctl tasks list` (the **Executor** column appears when any listed task is cloud) and `cyclopsctl tasks show <id>` (executor reason, needs-repo, result path). After parse, init and bootstrap print a **`Cloud assessment:`** summary and one reason line per cloud task.
+
+A cloud cycle writes the result under `.cyclopsctl/cloud/results/` (or the task's `resultPath`), marks the task done, and refreshes the handover. It skips the update agent and `[verification]`. Ctrl+C during polling leaves the remote run going and the task `in-progress`; the next run reattaches. A `needsRepo` task runs only from a clean tree whose commit is already on `origin`.
+
+When cloud tasks block the queue — only cloud work remains, `[cloud]` is disabled, or a `needsRepo` task needs a clean pushed tree — the run stops with exit **`6`** and lists each held task on stderr. The queue stays unfinished. Commit and push, set `[cloud] enabled = true`, or cancel a task you do not want with `cyclopsctl tasks set-status --id=<id> --status=cancelled`. Guides: [`docs/tasks/cloud-cycle.md`](docs/tasks/cloud-cycle.md), [`docs/tasks/cloud-held-exit.md`](docs/tasks/cloud-held-exit.md), [`docs/runtime/cloud-executor.md`](docs/runtime/cloud-executor.md).
 
 ### Model routing
 
@@ -278,11 +337,11 @@ Reads `.cyclopsctl/reports/complexity-report.json`:
 |----------------|---------------|
 | 1–5 | Composer (`composer_tier`: standard or fast) |
 | 6–8 | Grok 4.7 (`grok_tier`: standard or fast; default **standard** / not-fast) |
-| 9–10 | Fable 5.1 high-thinking (falls back to Grok if Fable is disabled or unavailable) |
+| 9–10 | Fable 5.2 high-thinking (falls back to Grok if Fable is disabled or unavailable) |
 
 Configure via `[routing]` in `cyclopsctl.toml` (`composer_tier`, `grok_tier`, `fable_enabled`, score-band `[[routing.rules]]`), CLI flags (`--composer-tier`, `--grok-tier`, `--no-fable`), or interactive `cyclopsctl launch` prompts. Full guide: [`docs/runtime/model-routing.md`](docs/runtime/model-routing.md). Inspect presets with `cyclopsctl models`.
 
-**Transient recovery:** by default, empty-detail run errors (infrastructure drops with no SDK message) trigger one **same-agent continue** on the live handle before a fresh-agent cycle retry. Cyclopsctl fingerprints the git worktree at cycle start; if the tree changed before the drop, the agent was mid-work (work is already on disk) and the fresh-agent retry is suppressed instead of re-running the whole implementation. Fresh retries for empty-detail errors are capped at one — see [`docs/runtime/transient-retry.md`](docs/runtime/transient-retry.md).
+**Transient recovery:** by default, a run that the Cursor backend rejects within seconds of being sent (no agent activity, or a bridge error code such as "Authentication error" / `resource_exhausted`) is **resent unchanged** after 30 s, 120 s and 300 s. Empty-detail run errors that survive that (infrastructure drops with no SDK message) trigger one **same-agent continue** on the live handle before a fresh-agent cycle retry. Cyclopsctl fingerprints the git worktree at cycle start; if the tree changed before the drop, the agent was mid-work (work is already on disk) and the fresh-agent retry is suppressed instead of re-running the whole implementation. Fresh retries for empty-detail errors are capped at one. If the *update* (bookkeeping) run is what failed, cyclopsctl marks the task done and writes the next handover itself rather than ending the run. The failure report includes the bridge's recorded error code (`bridge:` line) and how many resends were attempted — see [`docs/runtime/transient-retry.md`](docs/runtime/transient-retry.md).
 
 ### Recovery, resume, and run history
 
@@ -292,7 +351,7 @@ The task queue (`.cyclopsctl/tasks/tasks.json`) is the source of truth. History 
 - **`--resume` skips only what the queue confirms.** An id in history is skipped only when `tasks show` says the task is `done` on the active tag; otherwise the task runs and the stale id is dropped. Ids are written per verified cycle, after the store says `done`. `launch` turns `--resume` on by itself only when the history record is tagged for the active phase.
 - **Nothing runnable ≠ phase complete.** If pending tasks remain but none is runnable (excluded by resume, or blocked on dependencies), the run stops with `TaskQueueBlockedError` (exit `2`) naming the excluded and blocked ids. It never reports "Task queue empty" while work remains.
 - **Unclean exits are recovered as interrupted.** `state.json` records the orchestrator pid. On the next launch a `running` record whose process is gone becomes `interrupted`, and the task — which was set to `in-progress` at cycle start — is picked up first by `tasks next` and handover selection.
-- **Ctrl+C** cancels the in-flight run and closes the agent (exit `130`); a second Ctrl+C hard-kills the whole bridge process tree.
+- **Ctrl+C** stops the local run (exit `130`). A local agent is closed. During a cloud poll, the remote run keeps going and the task stays `in-progress` so the next run can reattach. A second Ctrl+C hard-kills the local bridge process tree without a traceback.
 
 `cyclopsctl status` shows both files. Details: [`docs/runtime/run-history.md`](docs/runtime/run-history.md), [`docs/runtime/crash-recovery-state.md`](docs/runtime/crash-recovery-state.md), [`docs/tasks/empty-queue-completion.md`](docs/tasks/empty-queue-completion.md).
 
@@ -302,8 +361,14 @@ The task queue (`.cyclopsctl/tasks/tasks.json`) is the source of truth. History 
 |------|---------|
 | `0` | Completed cycles, empty queue stop, or successful doctor/status |
 | `1` | Startup / configuration failure |
-| `2` | Agent run failure, handover verification failure, budget breach, or queue blocked with pending tasks |
-| `130` | Interrupted (Ctrl+C): agent closed, state preserved |
+| `2` | Agent run failure, handover verification failure, budget breach, queue blocked with pending tasks, or (phased) gate command timeout/launch error |
+| `3` | (Phased) Gate `waiting` — human decision, skipped tasks, or protected drift; stderr line suggests `cyclopsctl phases decide` or `reopen` |
+| `4` | (Phased) Gate `failed` (mechanical verdict); reopen the gate before continuing |
+| `5` | (Phased) Stuck replan disabled or cap reached |
+| `6` | Cloud task(s) held — executor disabled, `needsRepo` dirty tree, or only cloud work left; stderr lists each task |
+| `130` | Interrupted (Ctrl+C): local agent closed, or cloud poll stopped with the remote run left in progress |
+
+Phased stops print one stderr line (gate id, phase, reason, next step). Cloud held stops list each held task. Details: [`docs/tasks/phase-exit-codes.md`](docs/tasks/phase-exit-codes.md), [`docs/tasks/cloud-held-exit.md`](docs/tasks/cloud-held-exit.md).
 
 ---
 
@@ -335,7 +400,7 @@ Cyclopsctl/
 │   ├── runtime/               # Run loop, agents, observability
 │   ├── cli/                   # CLI command reference
 │   ├── testing/               # Regression and readiness docs
-│   └── prd.md                 # Product requirements (this repo)
+│   └── archive/               # Completed product and phase PRDs
 ├── prompts/                   # Bootstrap templates
 ├── .cursor/skills/cyclopsctl/ # Operator skill (committed here; copied to target repos on init)
 ├── cyclopsctl.toml.example
@@ -373,11 +438,11 @@ For manual validation on a fresh directory or an existing repository, follow [`d
 2. **Scenario-first adoption.** `init` and `launch` are the default path; `run` and flags are there for automation and power users.
 3. **File-based continuity.** Prompts, handovers, and `ai-context.md` are the workflow contract between sessions.
 4. **Two-phase discipline.** Implementation agents implement and run targeted tests; cyclopsctl runs the full suite once; update agents mark done and advance handovers.
-7. **The host sets the limits, not the tool.** Build jobs, test threads and memory caps are derived from the machine cyclopsctl runs on and from the project's own build config; explicit `[resources]` values override them.
-5. **Fail closed on stuck handovers.** Better to stop than to silently loop the same task.
-6. **The queue is the truth.** History and state files are caches; when they disagree with `tasks.json`, cyclopsctl heals them and never declares a phase complete while tasks remain.
+5. **The host sets the limits.** Build jobs, test threads, and memory caps come from the machine cyclopsctl runs on and from the project's own build config. Explicit `[resources]` values override them.
+6. **Fail closed on stuck handovers.** A handover that did not advance stops the run.
+7. **The queue is the truth.** History and state files are caches. When they disagree with `tasks.json`, cyclopsctl heals them. A phase with tasks still open stays open.
 
-Full product requirements: [`docs/prd.md`](docs/prd.md).
+Full product requirements: [`docs/archive/prd.md`](docs/archive/prd.md).
 
 ---
 
