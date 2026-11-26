@@ -70,10 +70,12 @@ class _RunErrorOnceAgent(_FakeAgent):
         run = super().send(prompt)
         if _RunErrorOnceAgent._error_runs_remaining > 0:
             _RunErrorOnceAgent._error_runs_remaining -= 1
+            # A mid-run drop (the run lasted a minute), not an instant rejection.
             run.wait = lambda: RunResult(
                 id=run.id,
                 agent_id=run.agent_id,
                 status="error",
+                duration_ms=60_000,
             )
         return run
 

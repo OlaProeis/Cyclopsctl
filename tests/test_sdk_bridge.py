@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -245,6 +246,63 @@ def test_managed_bridge_close_is_idempotent_and_unregisters(monkeypatch):
     assert bridge not in sdk_bridge._ACTIVE_BRIDGES
 
     bridge.close()  # second call is a no-op, must not raise
+
+
+def test_managed_bridge_close_survives_second_ctrl_c(monkeypatch):
+    """Ctrl+C during the graceful shutdown RPC means hurry up, not traceback."""
+    import cursor_sdk._client
+    import cursor_sdk._connect
+
+    from cyclopsctl import sdk_bridge
+
+    killed: list[object] = []
+    monkeypatch.setattr(sdk_bridge, "_terminate_process", lambda p: killed.append(p))
+    monkeypatch.setattr(cursor_sdk._client, "close_default_client", lambda: None)
+
+    def _interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cursor_sdk._connect, "post_bridge_shutdown", _interrupted)
+    process = _FakeProcess()
+    bridge = ManagedBridge(process=process, url="http://127.0.0.1:9/", auth_token="t")
+
+    bridge.close()  # must not propagate KeyboardInterrupt
+
+    assert killed == [process]
+    assert bridge._closed is True
+
+
+def test_taskkill_tree_runs_without_console_and_with_timeout(monkeypatch):
+    """taskkill must not share (or block on) the operator's console."""
+    from cyclopsctl import sdk_bridge
+
+    seen: dict[str, object] = {}
+
+    def _fake_run(args, **kwargs):
+        seen["args"] = list(args)
+        seen.update(kwargs)
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(sdk_bridge.sys, "platform", "win32")
+    monkeypatch.setattr(sdk_bridge.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    sdk_bridge._taskkill_tree(777)
+
+    assert seen["args"] == ["taskkill", "/F", "/T", "/PID", "777"]
+    assert seen["timeout"] == 30
+    assert seen["creationflags"] & 0x08000000
+
+
+def test_bridge_env_names_cover_all_sdk_overrides():
+    from cyclopsctl import sdk_bridge
+
+    names = sdk_bridge.bridge_env_names()
+    assert set(names) == {
+        sdk_bridge._BRIDGE_URL_ENV,
+        sdk_bridge._BRIDGE_TOKEN_ENV,
+        sdk_bridge._BRIDGE_AUTH_TOKEN_ENV,
+    }
 
 
 def test_managed_bridge_is_alive_tracks_process_and_close(monkeypatch):

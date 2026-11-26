@@ -80,7 +80,8 @@ Do **not** use `cyclopsctl init` after a PRD change on a mature project; init re
 
 | Symbol | Module | Role |
 |--------|--------|------|
-| `handle_launch_prd_change` | `project_setup.py` | PRD source compare, tag pipeline, state update |
+| `handle_launch_prd_change` | `project_setup.py` | PRD source compare, delegates pipeline to `run_new_tag_pipeline` |
+| `run_new_tag_pipeline` | `project_setup.py` | Shared add-tag/parse/analyze/handover/last-parsed sequence ([new-tag-pipeline.md](../setup/new-tag-pipeline.md)) |
 | `prd_source_changed` / `_stored_prd_relpath` | `project_setup.py` | Path-or-hash change detection vs `last-parsed-prd.json` |
 | `propose_tag_name` / `slugify_tag_name` | `project_setup.py` | Tag slug from PRD title or date |
 | `load_last_parsed_prd` / `write_last_parsed_prd` | `project_setup.py` | Parse state under `.cyclopsctl/` |

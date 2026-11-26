@@ -21,6 +21,8 @@ from cyclopsctl.host import GiB, logical_cpus, total_memory_bytes
 
 logger = logging.getLogger(__name__)
 
+AGENT_SESSION_VALUE = "1"
+
 DEFAULT_MAX_TEST_THREADS = 2
 DEFAULT_NODE_MAX_OLD_SPACE_MB = 4096
 
@@ -354,6 +356,37 @@ def apply_resource_env(
         target[key] = value
         applied[key] = value
     return applied
+
+
+def apply_agent_session_env(
+    environ: MutableMapping[str, str] | None = None,
+) -> bool:
+    """Mark the process tree as an agent session so operator CLIs refuse.
+
+    The bridge and every command the agent runs inherit ``os.environ``. Cyclopsctl
+    itself keeps operator commands available in separate invocations without this
+    variable; only the run command sets it before the bridge starts.
+    """
+    from cyclopsctl.phases.operator import AGENT_SESSION_ENV
+
+    target = os.environ if environ is None else environ
+    if target.get(AGENT_SESSION_ENV) == AGENT_SESSION_VALUE:
+        return False
+    target[AGENT_SESSION_ENV] = AGENT_SESSION_VALUE
+    return True
+
+
+def clear_agent_session_env(
+    environ: MutableMapping[str, str] | None = None,
+) -> bool:
+    """Remove the agent-session marker from ``environ`` (default ``os.environ``)."""
+    from cyclopsctl.phases.operator import AGENT_SESSION_ENV
+
+    target = os.environ if environ is None else environ
+    if target.get(AGENT_SESSION_ENV) != AGENT_SESSION_VALUE:
+        return False
+    target.pop(AGENT_SESSION_ENV, None)
+    return True
 
 
 def format_resource_summary(config: ResourcesConfig) -> str:

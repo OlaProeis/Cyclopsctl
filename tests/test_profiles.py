@@ -126,9 +126,9 @@ def test_unknown_profile_raises(project_tree: Path, tmp_path: Path):
         load_run_config(config_path=toml_path, profile="missing")
 
 
-def test_profile_without_config_raises():
-    with pytest.raises(ConfigError, match="Cannot use --profile without --config"):
-        load_run_config(profile="daytime-fast", cycles=1)
+def test_profile_without_config_raises(tmp_path: Path):
+    with pytest.raises(ConfigError, match="Cannot use --profile without a config file"):
+        load_run_config(profile="daytime-fast", cycles=1, project_root=tmp_path)
 
 
 def test_profile_routing_and_retry_settings(project_tree: Path, tmp_path: Path):

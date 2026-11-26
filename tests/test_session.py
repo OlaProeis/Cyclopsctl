@@ -11,8 +11,10 @@ from cyclopsctl.runner import AgentRunError, RunFailureKind, SendRunResult
 from cyclopsctl.session import (
     EMPTY_RUN_ERROR_CONTINUE_PROMPT,
     UPDATE_RUN_ERROR_CONTINUE_PROMPT,
+    VERIFY_FIX_RUN_ERROR_CONTINUE_PROMPT,
     CycleSession,
     SessionError,
+    continue_prompt_for_phase,
 )
 
 
@@ -191,6 +193,7 @@ def test_cycle_session_propagates_run_failure(tmp_path: Path):
                 id=run.id,
                 agent_id=run.agent_id,
                 status="error",
+                duration_ms=60_000,  # dropped mid-run, not rejected instantly
             )
             return run
 
@@ -219,6 +222,7 @@ def test_cycle_session_continues_same_agent_after_empty_run_error(tmp_path: Path
                     id=run.id,
                     agent_id=run.agent_id,
                     status="error",
+                    duration_ms=60_000,
                 )
             return run
 
@@ -234,6 +238,117 @@ def test_cycle_session_continues_same_agent_after_empty_run_error(tmp_path: Path
     agent = session._agent
     assert agent is not None
     assert agent.sent == ["implement task", EMPTY_RUN_ERROR_CONTINUE_PROMPT]
+
+
+def _instant_error_result(run: _FakeRun):
+    return __import__("cursor_sdk").RunResult(id=run.id, agent_id=run.agent_id, status="error")
+
+
+def test_cycle_session_resends_same_prompt_after_instant_rejection(
+    tmp_path: Path, session_sleeps: list[float]
+):
+    """A run the backend refuses before the agent starts is resent unchanged after a pause."""
+
+    class _RejectTwiceAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            if len(self.sent) <= 2:
+                run.wait = lambda: _instant_error_result(run)
+            return run
+
+    session = CycleSession(
+        project_root=tmp_path,
+        model=ModelSelection(id="composer-2.5"),
+        create_agent=lambda **_kwargs: _RejectTwiceAgent(),
+    )
+
+    result = session.start_implementation("implement task")
+
+    assert result.status == "finished"
+    agent = session._agent
+    assert agent is not None
+    # Same prompt three times; no "continue where you left off" nudge.
+    assert agent.sent == ["implement task"] * 3
+    assert sum(session_sleeps) == 30 + 120
+
+
+def test_cycle_session_gives_up_after_backoff_then_continues_and_reports(
+    tmp_path: Path, session_sleeps: list[float]
+):
+    class _AlwaysRejectAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            run.wait = lambda: _instant_error_result(run)
+            return run
+
+    session = CycleSession(
+        project_root=tmp_path,
+        model=ModelSelection(id="composer-2.5"),
+        create_agent=lambda **_kwargs: _AlwaysRejectAgent(),
+        instant_failure_backoff_seconds=(1, 2),
+    )
+
+    with pytest.raises(AgentRunError) as exc_info:
+        session.start_implementation("update task")
+
+    agent = session._agent
+    assert agent is not None
+    # original + 2 resends, then the existing same-agent continue.
+    assert agent.sent == ["update task"] * 3 + [EMPTY_RUN_ERROR_CONTINUE_PROMPT]
+    assert sum(session_sleeps) == 3
+    assert exc_info.value.same_agent_continued is True
+    assert exc_info.value.instant_retries == 2
+    assert exc_info.value.run_duration_seconds is not None
+
+
+def test_cycle_session_instant_retry_can_be_disabled(tmp_path: Path, session_sleeps: list[float]):
+    class _AlwaysRejectAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            run.wait = lambda: _instant_error_result(run)
+            return run
+
+    session = CycleSession(
+        project_root=tmp_path,
+        model=ModelSelection(id="composer-2.5"),
+        create_agent=lambda **_kwargs: _AlwaysRejectAgent(),
+        instant_failure_backoff_seconds=(),
+    )
+    with pytest.raises(AgentRunError):
+        session.start_implementation("x")
+    assert session._agent is not None
+    assert session._agent.sent == ["x", EMPTY_RUN_ERROR_CONTINUE_PROMPT]
+    assert session_sleeps == []
+
+
+def test_cycle_session_backoff_stops_early_on_operator_stop(tmp_path: Path, session_sleeps):
+    class _AlwaysRejectAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            run.wait = lambda: _instant_error_result(run)
+            return run
+
+    stop = {"requested": False}
+
+    def _sleep(seconds: float) -> None:
+        session_sleeps.append(seconds)
+        stop["requested"] = True  # operator hits Ctrl+C during the pause
+
+    session = CycleSession(
+        project_root=tmp_path,
+        model=ModelSelection(id="composer-2.5"),
+        create_agent=lambda **_kwargs: _AlwaysRejectAgent(),
+        stop_requested=lambda: stop["requested"],
+        sleep_fn=_sleep,
+        instant_failure_backoff_seconds=(30,),
+    )
+    with pytest.raises(AgentRunError):
+        session.start_implementation("x")
+    # One 1 s slice, then the stop flag ends the pause and the error propagates
+    # without another resend.
+    assert session_sleeps == [1.0]
+    assert session._agent is not None
+    assert session._agent.sent == ["x"]
 
 
 def test_cycle_session_update_continue_keeps_handover_with_cyclopsctl(tmp_path: Path):
@@ -261,6 +376,80 @@ def test_cycle_session_update_continue_keeps_handover_with_cyclopsctl(tmp_path: 
     assert agent.sent[-1] == UPDATE_RUN_ERROR_CONTINUE_PROMPT
     assert "cyclopsctl memory add" in agent.sent[-1]
     assert "Do not rewrite `current-handover-prompt.md`" in agent.sent[-1]
+
+
+def test_continue_prompt_for_phase_covers_verify_fix():
+    assert continue_prompt_for_phase("implementation") is EMPTY_RUN_ERROR_CONTINUE_PROMPT
+    assert continue_prompt_for_phase("update") is UPDATE_RUN_ERROR_CONTINUE_PROMPT
+    assert continue_prompt_for_phase("verify-fix") is VERIFY_FIX_RUN_ERROR_CONTINUE_PROMPT
+    assert "cyclopsctl re-runs the full suite" in VERIFY_FIX_RUN_ERROR_CONTINUE_PROMPT
+
+
+def test_cycle_session_verify_fix_continues_same_agent_after_drop(tmp_path: Path):
+    """Regression: a 44-minute verify-fix run dropped with ``WritableIterable is
+    closed`` and ended the whole overnight run, because ``run_followup`` had no
+    same-agent continue. The fix round must recover like implementation does."""
+
+    class _FixDropsOnceAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            if prompt == "fix the suite":
+                run.wait = lambda: __import__("cursor_sdk").RunResult(
+                    id=run.id,
+                    agent_id=run.agent_id,
+                    status="error",
+                    duration_ms=2_657_000,
+                )
+            return run
+
+    session = CycleSession(
+        project_root=tmp_path,
+        model=ModelSelection(id="composer-2.5"),
+        create_agent=lambda **_kwargs: _FixDropsOnceAgent(),
+    )
+    session.start_implementation("implement task")
+
+    result = session.run_verify_fix("fix the suite")
+
+    assert result.status == "finished"
+    agent = session._agent
+    assert agent is not None
+    assert agent.sent == [
+        "implement task",
+        "fix the suite",
+        VERIFY_FIX_RUN_ERROR_CONTINUE_PROMPT,
+    ]
+
+
+def test_cycle_session_verify_fix_resends_after_instant_rejection(
+    tmp_path: Path, session_sleeps: list[float]
+):
+    class _RejectFixOnceAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            if prompt == "fix the suite" and self.sent.count(prompt) == 1:
+                run.wait = lambda: _instant_error_result(run)
+            return run
+
+    session = CycleSession(
+        project_root=tmp_path,
+        model=ModelSelection(id="composer-2.5"),
+        create_agent=lambda **_kwargs: _RejectFixOnceAgent(),
+    )
+    session.start_implementation("implement task")
+
+    result = session.run_verify_fix("fix the suite")
+
+    assert result.status == "finished"
+    agent = session._agent
+    assert agent is not None
+    assert agent.sent == ["implement task", "fix the suite", "fix the suite"]
+    assert session_sleeps and sum(session_sleeps) == 30
+
+
+def test_cycle_session_verify_fix_before_implementation_raises(tmp_path: Path):
+    with pytest.raises(SessionError, match="before implementation"):
+        _session(tmp_path).run_verify_fix("too early")
 
 
 def test_cycle_session_does_not_continue_when_run_has_detail(tmp_path: Path):

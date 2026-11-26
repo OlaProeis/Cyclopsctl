@@ -265,6 +265,64 @@ class CycleLogger:
             },
         )
 
+    def log_suite_start(
+        self,
+        *,
+        cycle_number: int,
+        command: str,
+        attempt: int,
+        log_path: Path,
+        timeout_minutes: int,
+        timestamp: datetime | None = None,
+    ) -> None:
+        """Orchestrator-owned verification (the full test suite) is starting."""
+        ts = timestamp or _utc_now()
+        label = "verification" if attempt == 0 else f"re-verification #{attempt}"
+        self._emit(
+            (
+                f"[cycle {cycle_number}] {label} started: {command} "
+                f"(timeout {timeout_minutes}m, log {log_path.name})"
+            ),
+            payload={
+                "event": "suite_start",
+                "timestamp": _iso_timestamp(ts),
+                "cycle_number": cycle_number,
+                "command": command,
+                "attempt": attempt,
+                "timeout_minutes": timeout_minutes,
+                "log_path": str(log_path),
+            },
+        )
+
+    def log_suite_result(
+        self,
+        *,
+        cycle_number: int,
+        attempt: int,
+        passed: bool,
+        detail: str,
+        log_path: Path,
+        elapsed_seconds: float | None = None,
+        timestamp: datetime | None = None,
+    ) -> None:
+        """Orchestrator-owned verification finished (pass, fail, or timeout)."""
+        ts = timestamp or _utc_now()
+        verdict = "passed" if passed else "failed"
+        elapsed = "" if elapsed_seconds is None else f" after {elapsed_seconds:.0f}s"
+        self._emit(
+            f"[cycle {cycle_number}] verification {verdict}{elapsed}: {detail} (log {log_path.name})",
+            payload={
+                "event": "suite_result",
+                "timestamp": _iso_timestamp(ts),
+                "cycle_number": cycle_number,
+                "attempt": attempt,
+                "passed": passed,
+                "detail": detail,
+                "elapsed_seconds": elapsed_seconds,
+                "log_path": str(log_path),
+            },
+        )
+
     def log_warning(self, message: str, **context: Any) -> None:
         context_text = " ".join(f"{key}={value!r}" for key, value in context.items())
         detail = f"{message} {context_text}".strip()

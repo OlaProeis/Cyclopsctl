@@ -114,6 +114,38 @@ def test_detect_fable_prefers_5_1_over_fable_5():
     assert selection.id == "claude-fable-5-1"
 
 
+def test_detect_fable_prefers_5_2_over_5_1_thinking():
+    models = [
+        SDKModel(
+            id="claude-fable-5-1-thinking-high",
+            display_name="Fable 5.1",
+            variants=(
+                ModelVariant(
+                    display_name="High thinking",
+                    params=(
+                        ModelParameterValue(id="thinking", value="true"),
+                        ModelParameterValue(id="effort", value="high"),
+                    ),
+                ),
+            ),
+        ),
+        SDKModel(
+            id="claude-fable-5-2-high",
+            display_name="Fable 5.2",
+            variants=(
+                ModelVariant(
+                    display_name="High",
+                    params=(ModelParameterValue(id="effort", value="high"),),
+                ),
+            ),
+        ),
+    ]
+    selection = detect_fable_high_thinking(models)
+    assert selection is not None
+    assert selection.id == "claude-fable-5-2-high"
+    assert ("effort", "high") in {(p.id, p.value) for p in selection.params}
+
+
 def test_detect_fable_excludes_max_mode():
     models = [
         SDKModel(id="claude-fable-5-max", display_name="Fable 5 Max"),
@@ -444,6 +476,71 @@ def test_detect_grok_prefers_4_7_over_older_versions():
     selection = detect_grok(models, grok_tier="standard")
     assert selection is not None
     assert selection.id == "grok-4.7"
+
+
+def test_detect_grok_parse_prefers_extra_high_not_fast():
+    models = [
+        SDKModel(
+            id="grok-4.7",
+            display_name="Cursor Grok 4.7",
+            variants=(
+                ModelVariant(
+                    display_name="Fast extra high",
+                    params=(
+                        ModelParameterValue(id="effort", value="xhigh"),
+                        ModelParameterValue(id="fast", value="true"),
+                    ),
+                    is_default=True,
+                ),
+                ModelVariant(
+                    display_name="Standard high",
+                    params=(
+                        ModelParameterValue(id="effort", value="high"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+                ModelVariant(
+                    display_name="Standard extra high",
+                    params=(
+                        ModelParameterValue(id="effort", value="extra-high"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+            ),
+        ),
+    ]
+    standard = detect_grok(models, grok_tier="standard")
+    assert standard is not None
+    assert ("effort", "high") in {(p.id, p.value) for p in standard.params}
+    assert ("fast", "false") in {(p.id, p.value) for p in standard.params}
+
+    parse = detect_grok(models, grok_tier="standard", prefer_effort="xhigh")
+    assert parse is not None
+    assert parse.id == "grok-4.7"
+    assert ("effort", "extra-high") in {(p.id, p.value) for p in parse.params}
+    assert ("fast", "false") in {(p.id, p.value) for p in parse.params}
+
+
+def test_detect_grok_extra_high_falls_back_to_high_not_fast():
+    models = [
+        SDKModel(
+            id="grok-4.7",
+            display_name="Cursor Grok 4.7",
+            variants=(
+                ModelVariant(
+                    display_name="Standard high",
+                    params=(
+                        ModelParameterValue(id="effort", value="high"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+            ),
+        ),
+    ]
+    selection = detect_grok(models, grok_tier="standard", prefer_effort="xhigh")
+    assert selection is not None
+    assert ("effort", "high") in {(p.id, p.value) for p in selection.params}
+    assert ("fast", "false") in {(p.id, p.value) for p in selection.params}
 
 
 def test_discover_model_capabilities_graceful_when_preset_names_differ():

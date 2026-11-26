@@ -35,7 +35,7 @@ Cloud executor tasks are documented at the same three layers as phases, plus par
 
 | Surface | Role |
 |---------|------|
-| `README.md` | **Cloud tasks** subsection, exit **6** in the exit table, `tasks` command rows for Executor / show lines, pre-parse `--mark-cloud` (default no; does not set `[cloud] enabled`) |
+| `README.md` | **Cloud tasks** subsection, exit **6** in the exit table, `tasks` command rows for Executor / show lines, pre-parse `--mark-cloud` (default no; yes sets `[cloud] enabled = true`; `enabled = false` pauses) |
 | `cyclopsctl.toml.example` | `[cloud]` table (`enabled`, `mark_tasks`, `max_tasks`, …) |
 | `.cursor/skills/cyclopsctl/SKILL.md` (+ template) | Held cloud tasks, exit code 6, `set-status cancelled`, `mark_tasks = false`, commit/push for `needsRepo` |
 | `docs/tasks/parse-prd.md` | `cloudAssessment`, four fields, marking enforcement, post-parse report |
@@ -45,7 +45,7 @@ Map and tests: `docs/guides/cloud-operator-surfaces.md`. Runtime hub: `docs/runt
 
 ## Pre-parse questions
 
-Phase gates and cloud marking stay off until the PRD asks. `README.md` (phase gates, cloud tasks, `init` / `bootstrap` / `launch` flags), `prd.example.md` (wording that raises the question; `init` copies `src/cyclopsctl/templates/prd.example.md`), and the operator skill document the prompt, the default no, and `--phases` / `--mark-cloud`. `--yes` does not answer. Technical detail: `docs/tasks/parse-prd.md`.
+Phase gates and cloud marking stay off until the PRD asks. `README.md` (phase gates, cloud tasks, `init` / `bootstrap` / `launch` flags), `prd.example.md` (wording that raises the question; `init` copies `src/cyclopsctl/templates/prd.example.md`), and the operator skill document the prompt, the default no, and `--phases` / `--mark-cloud`. Yes on a cloud check sets `[cloud] enabled = true`. `--yes` does not answer. Technical detail: `docs/tasks/parse-prd.md`.
 
 Content tests: `tests/test_readme_docs.py`, `tests/test_cyclopsctl_toml_example.py` (including SKILL cloud section parity and `cloudAssessment` in `parse-prd.md`).
 

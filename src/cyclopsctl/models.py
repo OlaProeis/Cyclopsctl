@@ -106,7 +106,13 @@ def _effort_rank(params: Sequence[ModelParameterValue]) -> int:
     value = _param_map(params).get("effort")
     if value is None:
         return 0
-    return _EFFORT_RANK.get(value, 0)
+    return _EFFORT_RANK.get(_canonical_effort(value), 0)
+
+
+def _canonical_effort(value: str) -> str:
+    if value in {"extra-high", "extra_high", "extrahigh", "x-high"}:
+        return "xhigh"
+    return value
 
 
 def _is_fast_model_id(*parts: str) -> bool:
@@ -354,8 +360,22 @@ def detect_opus_max(models: Sequence[SDKModel]) -> ModelSelection | None:
 
 
 def _fable_generation_score(model_id: str, blob: str) -> int:
-    """Prefer Fable 5.1 over Fable 5 when both are listed."""
+    """Prefer Fable 5.2, then 5.1, then Fable 5.
+
+    The 5.2 gap is larger than the thinking-parameter bonus so a 5.2
+    high-effort listing wins even when 5.1 is the one marked thinking.
+    """
     model_id_l = model_id.lower()
+    if (
+        "5.2" in blob
+        or "fable 5.2" in blob
+        or "fable-5.2" in blob
+        or "fable-5-2" in blob
+        or "-5-2-" in model_id_l
+        or model_id_l.endswith("-5-2")
+        or model_id_l.endswith("-5.2")
+    ):
+        return 100
     if (
         "5.1" in blob
         or "fable 5.1" in blob
@@ -423,9 +443,10 @@ def _fable_variant_rank(model_id: str, variant: ModelVariant) -> int:
 
 def detect_fable_high_thinking(models: Sequence[SDKModel]) -> ModelSelection | None:
     """
-    Pick a Fable 5.1 high-thinking preset from account model listings.
+    Pick a Fable 5.2 high-thinking preset from account model listings.
 
-    Prefers ``thinking=true`` + ``effort=high`` on non-Max context; excludes fast.
+    Prefers 5.2, then 5.1, then Fable 5. Within a generation, prefers
+    ``thinking=true`` + ``effort=high`` on non-Max context; excludes fast.
     """
     best: tuple[int, ModelSelection] | None = None
 
@@ -599,12 +620,24 @@ def _is_grok_model(model: SDKModel) -> bool:
     return "grok" in blob
 
 
+def _grok_effort_bonus(effort: int, *, prefer_effort: Literal["high", "xhigh"]) -> int:
+    """Score a Grok effort variant. Version rank stays larger than this bonus."""
+    if prefer_effort == "xhigh":
+        if effort == 4:
+            return 40
+        if effort == 3:
+            return 20
+        return effort * 5
+    return 30 if effort == 3 else effort * 5
+
+
 def _pick_grok_variant(
     models: Sequence[SDKModel],
     *,
     want_fast: bool,
+    prefer_effort: Literal["high", "xhigh"] = "high",
 ) -> ModelSelection | None:
-    """Pick Grok with ``effort=high`` and the requested ``fast`` flag."""
+    """Pick Grok at the requested effort and ``fast`` flag."""
     best: tuple[int, ModelSelection] | None = None
     for model in models:
         if not _is_grok_model(model):
@@ -630,8 +663,7 @@ def _pick_grok_variant(
             if not want_fast and variant.params and not is_non_fast:
                 continue
             effort = _effort_rank(variant.params)
-            # Prefer high effort for orchestration cycles (not low/medium).
-            rank = base + (30 if effort == 3 else effort * 5)
+            rank = base + _grok_effort_bonus(effort, prefer_effort=prefer_effort)
             selection = ModelSelection(id=model.id, params=tuple(variant.params))
             if best is None or rank > best[0]:
                 best = (rank, selection)
@@ -652,12 +684,15 @@ def detect_grok(
     models: Sequence[SDKModel],
     *,
     grok_tier: str = "standard",
+    prefer_effort: Literal["high", "xhigh"] = "high",
 ) -> ModelSelection | None:
     """
     Resolve Grok preset from listings.
 
     ``grok_tier`` may be ``standard``, ``fast``, or an explicit model id.
-    Standard prefers non-fast high-effort variants (catalog default is often fast).
+    Standard prefers non-fast variants (catalog default is often fast).
+    ``prefer_effort`` is ``high`` for cycle routing and ``xhigh`` for PRD parse.
+    Extra-high falls back to high when that variant is not listed.
     """
     tier = grok_tier.strip() if grok_tier else "standard"
     if not tier:
@@ -667,13 +702,19 @@ def detect_grok(
         return ModelSelection(id=tier)
 
     if normalized == "fast":
-        fast = detect_grok_fast(models)
+        fast = _pick_grok_variant(
+            models, want_fast=True, prefer_effort=prefer_effort
+        )
         if fast is not None:
             return fast
         logger.warning(_GROK_FAST_UNAVAILABLE_WARNING)
-        return detect_grok_standard(models)
+        return _pick_grok_variant(
+            models, want_fast=False, prefer_effort=prefer_effort
+        )
 
-    return detect_grok_standard(models)
+    return _pick_grok_variant(
+        models, want_fast=False, prefer_effort=prefer_effort
+    )
 
 
 def _list_cursor_models(

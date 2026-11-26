@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,6 +17,8 @@ from cyclopsctl.loop import CycleOutcome, run_cycles
 from cyclopsctl.models import COMPOSER_MODEL_ID, ModelCapabilities
 from cyclopsctl.routing import ComplexityReport, ModelRouter
 from cyclopsctl.session import CycleSession
+from cyclopsctl.state import RunStateTracker, read_state
+from cyclopsctl.tasks.store import save_tag_tasks
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
 from cyclopsctl.tui import format_plain_summary
 from tests.conftest import scripted_next_task
@@ -132,6 +135,67 @@ def test_dry_run_resolves_task_without_agent(project_tree: Path):
     assert len(result.outcomes) == 1
     assert result.outcomes[0].verification_result == "dry-run"
     assert result.outcomes[0].agent_id == ""
+
+
+def test_run_startup_logs_queue_needs_before_first_cycle(
+    project_tree: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    save_tag_tasks(
+        project_tree / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 8,
+                "title": "Cloud task",
+                "status": "pending",
+                "dependencies": [],
+                "executor": "cloud",
+                "executorReason": "needs cloud",
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    cfg = _config(project_tree, cycles=1)
+
+    with caplog.at_level(logging.INFO, logger="cyclopsctl.cycle"):
+        run_cycles(
+            cfg,
+            router=_router(),
+            get_next_task_fn=scripted_next_task(8, 8, 9),
+            session_factory=_make_session_factory(
+                project_tree,
+                on_update=lambda _prompt: _advance_handover(project_tree, 8),
+            ),
+        )
+
+    text = caplog.text
+    assert "Queue needs" in text
+    assert "not enabled" in text
+    assert text.index("Queue needs") < text.index("[cycle 1")
+    assert "Queue needs" in capsys.readouterr().err
+
+
+def test_run_startup_omits_queue_needs_for_local_only_queue(
+    project_tree: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    jsonl_path = tmp_path / "cycles.jsonl"
+    logger = CycleLogger(jsonl_path=jsonl_path)
+    cfg = _config(project_tree, dry_run=True)
+
+    with caplog.at_level(logging.INFO, logger="cyclopsctl.cycle"):
+        run_cycles(
+            cfg,
+            router=_router(),
+            get_next_task_fn=lambda *_a, **_k: _next_task(),
+            session_factory=_make_session_factory(project_tree),
+            cycle_logger=logger,
+        )
+
+    assert "Queue needs" not in caplog.text
+    lines = jsonl_path.read_text(encoding="utf-8").strip().splitlines()
+    events = [json.loads(line)["event"] for line in lines]
+    assert "dry_run_plan" in events
+    assert "cycle_complete" in events
 
 
 def test_dry_run_logs_dry_run_plan_event(project_tree: Path, tmp_path: Path):
@@ -309,6 +373,46 @@ def test_cycle_log_empty_string_disables(project_tree: Path):
     assert cfg.cycle_log is None
 
 
+def test_gate_stop_persists_gate_phase_in_status_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_phase_loop import (
+        _config as phase_config,
+        _mechanical,
+        _seed_repo,
+        _seed_tasks,
+        _session_factory,
+        _write_phases,
+    )
+
+    root = tmp_path / "repo"
+    _seed_repo(root)
+    _write_phases(root, replan=False, mechanical="python -c fail")
+    _seed_tasks(root)
+    calls: list[int] = []
+    monkeypatch.setattr(
+        "cyclopsctl.phases.evaluate.run_gate_mechanical_command",
+        _mechanical(1, calls),
+    )
+    cfg = phase_config(root, cycles=2)
+    state_path = root / ".cyclopsctl" / "state.json"
+
+    run_cycles(
+        cfg,
+        router=_router(),
+        session_factory=_session_factory(root),
+        state_tracker=RunStateTracker(state_path, project_root=root, tag="master"),
+    )
+
+    result = read_state(state_path)
+    assert result.kind == "ok"
+    assert result.state is not None
+    payload = json.loads(state_path.read_text(encoding="utf-8"))
+    assert payload["phase"] == "gate"
+    assert payload["gate_id"] == "G0"
+    assert payload["status"] == "failed"
+
+
 def test_config_loads_cycle_log_from_run_section(project_tree: Path, tmp_path: Path):
     toml_path = tmp_path / "cyclopsctl.toml"
     toml_path.write_text(
@@ -326,3 +430,95 @@ cycle_log = ".cyclopsctl/cycle-log.jsonl"
 
     cfg = load_run_config(config_path=toml_path, project_root=project_tree)
     assert cfg.cycle_log == (project_tree / ".cyclopsctl/cycle-log.jsonl").resolve()
+
+
+def test_cloud_cycle_records_tracker_cycle_log_and_summary(tmp_path: Path) -> None:
+    from tests.test_cloud_cycle import _Clock, _Run, _local_factory, _sdk
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "prompts").mkdir()
+    (root / "prompts" / "first.md").write_text("# First\n", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text(
+        "# Task ID: 8\n\nCloud work.\n",
+        encoding="utf-8",
+    )
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": [{"taskId": 8, "complexityScore": 4}]}',
+        encoding="utf-8",
+    )
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 8,
+                "title": "Cloud task",
+                "status": "pending",
+                "dependencies": [],
+                "executor": "cloud",
+                "executorReason": "needs cloud",
+                "needsRepo": False,
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    jsonl_path = root / "cycles.jsonl"
+    cycle_logger = CycleLogger(jsonl_path=jsonl_path)
+    state_path = root / ".cyclopsctl" / "state.json"
+    tracker = RunStateTracker(state_path, project_root=root, tag="master")
+    recorded_phases: list[str] = []
+    original_persist = tracker.persist
+
+    def _record_persist(*args, **kwargs):  # type: ignore[no-untyped-def]
+        phase = kwargs.get("phase")
+        if isinstance(phase, str):
+            recorded_phases.append(phase)
+        return original_persist(*args, **kwargs)
+
+    tracker.persist = _record_persist  # type: ignore[method-assign]
+
+    clock = _Clock(jump=1.0)
+    sdk = _sdk([_Run("running"), _Run("finished", "remote output")])
+    cfg = build_run_config(
+        {
+            "cycles": 1,
+            "project_root": root,
+            "first_prompt": root / "prompts" / "first.md",
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "task_source": "sequential",
+            "tag": "master",
+        },
+        {"cloud": {"enabled": True, "timeout_seconds": 30, "poll_seconds": 1}},
+    )
+
+    result = run_cycles(
+        cfg,
+        router=_router(),
+        session_factory=_local_factory(),
+        cycle_logger=cycle_logger,
+        state_tracker=tracker,
+        cloud_sdk=sdk,
+        cloud_clock=clock,
+        cloud_sleep=clock.sleep,
+    )
+
+    assert result.completed_cycles == 1
+    assert "cloud" in recorded_phases
+    assert result.outcomes[0].model_id == "cloud"
+    assert result.outcomes[0].impl_run_id == "run-1"
+
+    events = [
+        json.loads(line)
+        for line in jsonl_path.read_text(encoding="utf-8").strip().splitlines()
+    ]
+    complete = next(item for item in events if item.get("event") == "cycle_complete")
+    assert complete["model_id"] == "cloud"
+    assert complete["impl_run_id"] == "run-1"
+
+    summary = format_plain_summary(result.outcomes)
+    assert "cloud" in summary
+    assert "run-1" in summary

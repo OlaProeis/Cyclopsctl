@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Mapping
 
@@ -238,6 +240,317 @@ def parse_tasks_config(
 
 
 @dataclass(frozen=True)
+class PhasesRunConfig:
+    """Phase-gate replan settings from ``[phases]`` in cyclopsctl.toml.
+
+  Applies only to tags that have an entry in ``phases.json`` (see ``docs/archive/prd-math.md``).
+    """
+
+    replan_on_stuck: bool = True
+    max_stuck_replans: int = 3
+    max_new_tasks: int = 10
+    replan_model: str = "auto"
+
+
+def parse_phases_run_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> PhasesRunConfig:
+    """Parse ``[phases]`` with CLI overrides."""
+    from cyclopsctl.tasks.models import DEFAULT_REPLAN_MODEL
+
+    section_raw = file_cfg.get("phases")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("phases section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    allowed = {"replan_on_stuck", "max_stuck_replans", "max_new_tasks", "replan_model"}
+    unknown = sorted(set(section) - allowed)
+    if unknown:
+        raise ConfigError(
+            "unknown phases key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(allowed))
+        )
+
+    def _pick_key(key: str) -> Any:
+        if cli.get(key) is not None:
+            return cli[key]
+        return section.get(key)
+
+    defaults = PhasesRunConfig()
+    replan_on_stuck_raw = _pick_key("replan_on_stuck")
+    replan_on_stuck = (
+        defaults.replan_on_stuck
+        if replan_on_stuck_raw is None
+        else _parse_strict_bool("phases.replan_on_stuck", replan_on_stuck_raw)
+    )
+
+    max_stuck_raw = _pick_key("max_stuck_replans")
+    if max_stuck_raw is None:
+        max_stuck_replans = defaults.max_stuck_replans
+    else:
+        try:
+            max_stuck_replans = int(max_stuck_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"phases.max_stuck_replans must be a non-negative integer "
+                f"(got: {max_stuck_raw!r})"
+            ) from exc
+        if max_stuck_replans < 0:
+            raise ConfigError(
+                f"phases.max_stuck_replans must be non-negative (got: {max_stuck_replans})"
+            )
+
+    max_new_raw = _pick_key("max_new_tasks")
+    if max_new_raw is None:
+        max_new_tasks = defaults.max_new_tasks
+    else:
+        try:
+            max_new_tasks = int(max_new_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"phases.max_new_tasks must be a positive integer (got: {max_new_raw!r})"
+            ) from exc
+        if max_new_tasks < 1:
+            raise ConfigError(
+                f"phases.max_new_tasks must be at least 1 (got: {max_new_tasks})"
+            )
+
+    replan_model_raw = _pick_key("replan_model")
+    replan_model = (
+        str(replan_model_raw).strip()
+        if replan_model_raw is not None and str(replan_model_raw).strip()
+        else DEFAULT_REPLAN_MODEL
+    )
+
+    return PhasesRunConfig(
+        replan_on_stuck=replan_on_stuck,
+        max_stuck_replans=max_stuck_replans,
+        max_new_tasks=max_new_tasks,
+        replan_model=replan_model,
+    )
+
+
+_DESK_KEYS: frozenset[str] = frozenset({"auto_start"})
+
+
+@dataclass(frozen=True)
+class DeskConfig:
+    """Pipeline desk integration settings from ``[desk]`` in cyclopsctl.toml."""
+
+    auto_start: bool = True
+
+
+def parse_desk_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> DeskConfig:
+    """Parse ``[desk]`` with CLI overrides."""
+    section_raw = file_cfg.get("desk")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("desk section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    unknown = sorted(set(section) - _DESK_KEYS)
+    if unknown:
+        raise ConfigError(
+            "unknown desk key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(_DESK_KEYS))
+        )
+
+    def _pick_key(key: str) -> Any:
+        if cli.get(key) is not None:
+            return cli[key]
+        return section.get(key)
+
+    defaults = DeskConfig()
+    auto_start_raw = _pick_key("auto_start")
+    auto_start = (
+        defaults.auto_start
+        if auto_start_raw is None
+        else _parse_strict_bool("desk.auto_start", auto_start_raw)
+    )
+    return DeskConfig(auto_start=auto_start)
+
+
+_CLOUD_KEYS: frozenset[str] = frozenset(
+    {"enabled", "mark_tasks", "max_tasks", "model", "timeout_seconds", "poll_seconds"}
+)
+
+
+@dataclass(frozen=True)
+class CloudConfig:
+    """Cursor cloud agent executor settings from ``[cloud]`` in cyclopsctl.toml."""
+
+    enabled: bool = False
+    mark_tasks: bool = True
+    max_tasks: int = 5
+    model: str = ""
+    timeout_seconds: int = 3600
+    poll_seconds: int = 15
+    # True when ``[cloud] enabled`` was present in the file or CLI. An omitted
+    # key stays false until the operator agrees to cloud tasks.
+    enabled_specified: bool = False
+
+    def is_configured(self) -> bool:
+        """True when the cloud executor is enabled (``CURSOR_API_KEY`` is separate)."""
+        return self.enabled
+
+
+def parse_cloud_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> CloudConfig:
+    """Parse ``[cloud]`` with CLI overrides."""
+    section_raw = file_cfg.get("cloud")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("cloud section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    unknown = sorted(set(section) - _CLOUD_KEYS)
+    if unknown:
+        raise ConfigError(
+            "unknown cloud key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(_CLOUD_KEYS))
+        )
+
+    def _pick_key(key: str) -> Any:
+        if cli.get(key) is not None:
+            return cli[key]
+        return section.get(key)
+
+    def _parse_bool_key(key: str, raw: Any) -> bool:
+        if isinstance(raw, bool):
+            return raw
+        raise ConfigError(f"cloud.{key} must be a boolean (got: {raw!r})")
+
+    defaults = CloudConfig()
+
+    enabled_raw = _pick_key("enabled")
+    enabled = defaults.enabled if enabled_raw is None else _parse_bool_key("enabled", enabled_raw)
+
+    mark_tasks_raw = _pick_key("mark_tasks")
+    mark_tasks = (
+        defaults.mark_tasks
+        if mark_tasks_raw is None
+        else _parse_bool_key("mark_tasks", mark_tasks_raw)
+    )
+
+    max_tasks_raw = _pick_key("max_tasks")
+    if max_tasks_raw is None:
+        max_tasks = defaults.max_tasks
+    else:
+        try:
+            max_tasks = int(max_tasks_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"cloud.max_tasks must be a non-negative integer (got: {max_tasks_raw!r})"
+            ) from exc
+        if max_tasks < 0:
+            raise ConfigError(f"cloud.max_tasks must be non-negative (got: {max_tasks})")
+
+    model_raw = _pick_key("model")
+    model = defaults.model if model_raw is None else str(model_raw)
+
+    timeout_raw = _pick_key("timeout_seconds")
+    if timeout_raw is None:
+        timeout_seconds = defaults.timeout_seconds
+    else:
+        try:
+            timeout_seconds = int(timeout_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"cloud.timeout_seconds must be a positive integer (got: {timeout_raw!r})"
+            ) from exc
+        if timeout_seconds <= 0:
+            raise ConfigError(
+                f"cloud.timeout_seconds must be positive (got: {timeout_seconds})"
+            )
+
+    poll_raw = _pick_key("poll_seconds")
+    if poll_raw is None:
+        poll_seconds = defaults.poll_seconds
+    else:
+        try:
+            poll_seconds = int(poll_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"cloud.poll_seconds must be a positive integer (got: {poll_raw!r})"
+            ) from exc
+        if poll_seconds <= 0:
+            raise ConfigError(f"cloud.poll_seconds must be positive (got: {poll_seconds})")
+
+    return CloudConfig(
+        enabled=enabled,
+        mark_tasks=mark_tasks,
+        max_tasks=max_tasks,
+        model=model,
+        timeout_seconds=timeout_seconds,
+        poll_seconds=poll_seconds,
+        enabled_specified=enabled_raw is not None,
+    )
+
+
+_CLOUD_HEADER_RE = re.compile(r"(?m)^\[cloud\][ \t]*\r?$")
+_CLOUD_ENABLED_RE = re.compile(
+    r"(?m)^([ \t]*)enabled[ \t]*=[ \t]*(true|false)[ \t]*(?:#.*)?\r?$"
+)
+
+
+def cloud_enabled_in_toml(text: str) -> bool | None:
+    """Return ``[cloud] enabled`` when the key is in that table, else ``None``."""
+    match = _CLOUD_HEADER_RE.search(text)
+    if match is None:
+        return None
+    rest = text[match.end() :]
+    next_table = re.search(r"(?m)^\[", rest)
+    body = rest[: next_table.start()] if next_table is not None else rest
+    found = _CLOUD_ENABLED_RE.search(body)
+    if found is None:
+        return None
+    return found.group(2) == "true"
+
+
+def toml_with_cloud_enabled(text: str, *, enabled: bool = True) -> str:
+    """Return ``text`` with ``[cloud] enabled`` set, adding the table when absent."""
+    value = "true" if enabled else "false"
+    match = _CLOUD_HEADER_RE.search(text)
+    if match is None:
+        suffix = "" if text.endswith("\n") or text == "" else "\n"
+        spacer = "\n" if text.strip() else ""
+        return f"{text}{suffix}{spacer}[cloud]\nenabled = {value}\n"
+    rest = text[match.end() :]
+    next_table = re.search(r"(?m)^\[", rest)
+    body_end = match.end() + next_table.start() if next_table is not None else len(text)
+    body = text[match.end() : body_end]
+    if _CLOUD_ENABLED_RE.search(body):
+        body = _CLOUD_ENABLED_RE.sub(rf"\1enabled = {value}", body, count=1)
+    else:
+        body = f"\nenabled = {value}" + (body if body.startswith("\n") else f"\n{body}")
+    return text[: match.end()] + body + text[body_end:]
+
+
+def persist_cloud_enabled(
+    config_path: Path | None,
+    *,
+    enabled: bool = True,
+    only_if_omitted: bool = False,
+) -> bool:
+    """Write ``[cloud] enabled`` into ``config_path``. Return whether the file changed.
+
+    ``only_if_omitted`` leaves an explicit true or false value alone, so a
+    pause (``enabled = false``) survives a later run.
+    """
+    if config_path is None or not config_path.is_file():
+        return False
+    text = config_path.read_text(encoding="utf-8")
+    if only_if_omitted and cloud_enabled_in_toml(text) is not None:
+        return False
+    updated = toml_with_cloud_enabled(text, enabled=enabled)
+    if updated == text:
+        return False
+    config_path.write_text(updated, encoding="utf-8")
+    return True
+
+
+@dataclass(frozen=True)
 class DoctorConfig:
     """Validated runtime configuration for ``cyclopsctl doctor``."""
 
@@ -250,6 +563,7 @@ class DoctorConfig:
     fix: bool = False
     state_file: Path | None = None
     resources_configured: bool = False
+    cloud: CloudConfig = CloudConfig()
 
 
 @dataclass(frozen=True)
@@ -315,6 +629,12 @@ class CyclopsctlConfig:
     resources: ResourcesConfig = ResourcesConfig()
     memory: MemoryConfig = MemoryConfig()
     verification: VerificationConfig = VerificationConfig()
+    phases: PhasesRunConfig = PhasesRunConfig()
+    cloud: CloudConfig = CloudConfig()
+    desk: DeskConfig = field(default_factory=DeskConfig)
+    # The TOML file the settings came from (explicit --config or discovered
+    # ``<project-root>/cyclopsctl.toml``); ``None`` when defaults only.
+    config_path: Path | None = None
 
     @property
     def retry_transient_enabled(self) -> bool:
@@ -349,6 +669,27 @@ def load_config_file(path: Path | None) -> dict[str, Any]:
     return _read_toml(path.resolve())
 
 
+DEFAULT_CONFIG_FILENAME = "cyclopsctl.toml"
+
+
+def discover_config_path(
+    config_path: Path | None,
+    project_root: Path | None,
+) -> Path | None:
+    """Explicit ``--config`` wins; otherwise ``<project-root>/cyclopsctl.toml`` if present.
+
+    ``init`` writes that file into the project root, so reading it by default
+    is what every operator expects; before this, every ``[resources]`` /
+    ``[verification]`` / ``[routing]`` setting was silently ignored unless the
+    exact path was passed on every command.
+    """
+    if config_path is not None:
+        return config_path
+    root = resolve_project_root(Path(project_root) if project_root is not None else None)
+    candidate = root / DEFAULT_CONFIG_FILENAME
+    return candidate if candidate.is_file() else None
+
+
 def load_effective_config(
     path: Path | None,
     profile: str | None = None,
@@ -357,7 +698,10 @@ def load_effective_config(
     from cyclopsctl.profiles import ProfileError, merge_effective_file_config
 
     if profile is not None and path is None:
-        raise ConfigError("Cannot use --profile without --config")
+        raise ConfigError(
+            "Cannot use --profile without a config file "
+            f"(pass --config or add {DEFAULT_CONFIG_FILENAME} to the project root)"
+        )
     raw = load_config_file(path)
     try:
         return merge_effective_file_config(raw, profile)
@@ -921,6 +1265,9 @@ def build_run_config(
         verification = parse_verification_config(cli, file_values)
     except VerificationConfigError as exc:
         raise ConfigError(str(exc)) from exc
+    phases = parse_phases_run_config(cli, file_values)
+    cloud = parse_cloud_config(cli, file_values)
+    desk = parse_desk_config(cli, file_values)
 
     return CyclopsctlConfig(
         project_root=project_root,
@@ -955,6 +1302,9 @@ def build_run_config(
         resources=resources,
         memory=memory,
         verification=verification,
+        phases=phases,
+        cloud=cloud,
+        desk=desk,
     )
 
 
@@ -1089,6 +1439,8 @@ def build_doctor_config(
     state_file_raw = _pick("state_file", cli, file_values)
     state_file = _resolve_state_file_setting(state_file_raw, project_root)
 
+    cloud = parse_cloud_config(cli, file_values)
+
     return DoctorConfig(
         project_root=project_root,
         current_handover=current_handover,
@@ -1099,6 +1451,7 @@ def build_doctor_config(
         fix=fix,
         state_file=state_file,
         resources_configured=isinstance(file_values.get("resources"), dict),
+        cloud=cloud,
     )
 
 
@@ -1146,6 +1499,7 @@ def load_launch_config(
     task_backend: str | None = None,
 ) -> LaunchConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
+    config_path = discover_config_path(config_path, project_root)
     file_cfg = load_effective_config(config_path, profile)
     cli_values = {
         "config_path": config_path,
@@ -1178,6 +1532,7 @@ def load_doctor_config(
     task_backend: str | None = None,
 ) -> DoctorConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
+    config_path = discover_config_path(config_path, project_root)
     file_cfg = load_effective_config(config_path, profile)
     cli_values = {
         "project_root": project_root,
@@ -1201,6 +1556,7 @@ def load_status_config(
     history_file: Path | None = None,
 ) -> StatusConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
+    config_path = discover_config_path(config_path, project_root)
     file_cfg = load_effective_config(config_path, profile)
     cli_values = {
         "project_root": project_root,
@@ -1256,6 +1612,7 @@ def load_run_config(
     verification_timeout_minutes: int | None = None,
 ) -> CyclopsctlConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
+    config_path = discover_config_path(config_path, project_root)
     file_cfg = load_effective_config(config_path, profile)
     cli_values = {
         "cycles": cycles,
@@ -1299,4 +1656,7 @@ def load_run_config(
         "verification_command": verification_command,
         "verification_timeout_minutes": verification_timeout_minutes,
     }
-    return build_run_config(cli_values, file_cfg)
+    config = build_run_config(cli_values, file_cfg)
+    if config_path is None:
+        return config
+    return dataclasses.replace(config, config_path=Path(config_path).resolve())

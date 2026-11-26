@@ -166,7 +166,10 @@ def test_loop_suppresses_fresh_retry_when_agent_changed_files(project_tree: Path
         def send(self, prompt: str) -> _FakeRun:
             run = super().send(prompt)
             (project_tree / "src.py").write_text(f"# work {len(self.sent)}\n", encoding="utf-8")
-            run.wait = lambda: RunResult(id=run.id, agent_id=run.agent_id, status="error")
+            # Dropped after a minute of work, not rejected up front.
+            run.wait = lambda: RunResult(
+                id=run.id, agent_id=run.agent_id, status="error", duration_ms=60_000
+            )
             return run
 
     agents: list[_FakeAgent] = []

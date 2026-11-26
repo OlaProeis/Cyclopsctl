@@ -6,6 +6,7 @@ import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+CLOUD_EXECUTOR = "cloud"
 
 
 def accepts_exclude_task_ids(fn: Callable[..., object]) -> bool:
@@ -70,6 +71,11 @@ class TaskShowDetail:
     # Heavy checks (VMs, containers, e2e/soak suites) a human runs later.
     # Never executed by the implementation agent.
     manual_verification: str | None = None
+    phase: str | None = None
+    executor: str | None = None
+    executor_reason: str | None = None
+    needs_repo: bool = False
+    result_path: str | None = None
 
     @property
     def numeric_id(self) -> int:

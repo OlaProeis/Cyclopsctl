@@ -144,6 +144,33 @@ def test_print_run_summary_shows_skipped_tasks_only(capsys):
     assert "Done already" in captured.err
 
 
+def test_summary_includes_cloud_hold_detail():
+    outcome = CycleOutcome(
+        cycle_number=1,
+        task_id=3,
+        task_title="Walk through greeting",
+        model_id="cloud",
+        agent_id="",
+        impl_run_id="",
+        update_run_id="",
+        verification_result="PreconditionFailure",
+        duration_seconds=0.03,
+        verification_detail=(
+            "cloud executor is not enabled; "
+            "set [cloud] enabled = true in cyclopsctl.toml"
+        ),
+    )
+    plain = format_plain_summary([outcome])
+    assert "cyclopsctl.toml" in plain
+    assert "PreconditionFailure:" in plain
+
+    console = Console(width=140, record=True, file=StringIO())
+    console.print(render_summary_table([outcome]))
+    rendered = console.export_text()
+    assert "cyclopsctl.toml" in rendered
+    assert "[cloud]" in rendered
+
+
 def test_cycle_outcome_includes_duration_and_verification():
     outcome = CycleOutcome(
         cycle_number=1,

@@ -19,12 +19,14 @@ Flow inside `_run_single_cycle` (`loop.py`):
 
 1. Implementation phase finishes; handover guard and state snapshot run as before.
 2. `_run_orchestrator_verification` resolves the command (`[verification] command`, else `bootstrap._verification_command_from_existing_handover`) and calls `verification.run_verification_command`:
-   - `shell=True` subprocess at `BELOW_NORMAL_PRIORITY_CLASS` (`os.nice(10)` on POSIX) so the desktop stays usable;
+   - `shell=True` subprocess at `BELOW_NORMAL_PRIORITY_CLASS` (`os.nice(10)` on POSIX) so the desktop stays usable, with `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` on Windows so the build has its own hidden console and cannot be stalled by a frozen operator terminal;
    - assigned to a memory-capped Job Object when `[resources] max_memory_gb` is set (same cap and per-process cap as the agent tree);
-   - stdout/stderr to `.cyclopsctl/logs/verify-cycle-N.log` (`-fixK` suffix for re-runs); only the last 6 000 characters are kept in memory;
-   - polled every 2 s so an operator Ctrl-C (`RunInterruptController.stop_requested`) kills the tree instead of waiting; on timeout the tree is killed with `taskkill /T` + `process_tree.kill_descendants`.
+   - stdout/stderr to `.cyclopsctl/logs/verify-cycle-N.log` (`-fixK` suffix for re-runs). `unique_verification_log_path` appends `-r2`, `-r3`, … when the file already exists, so a retried cycle never overwrites the log of the attempt that caused the retry; only the last 6 000 characters are kept in memory;
+   - polled every 2 s so an operator Ctrl-C (`RunInterruptController.stop_requested`) kills the tree instead of waiting; on timeout the tree is killed with `taskkill /T` (own hidden console, 30 s bound) + `process_tree.kill_descendants`.
+   - Before/after the run `CycleLogger.log_suite_start` / `log_suite_result` emit `suite_start` / `suite_result` JSONL events (command, attempt, timeout, log path, verdict, elapsed). `RichCycleLogger` maps them onto the dashboard step **Full verification (cyclopsctl) · running 4m 35s · verify-cycle-N.log** (hidden until the suite starts; `OPTIONAL_STEPS`), so a 30-minute `cargo test` is visibly alive rather than a stuck "Snapshot handover". A red run leaves the step running through the `verify-fix` follow-up and the re-run; `log_handover_snapshot("before")` closes it when the cycle continues red.
 3. Green → `state.json` phase `verify`, event `verification passed`; the update phase follows.
-4. Red → `build_verification_fix_prompt` (task id, attempt N/M, `result.describe()`, log path, output tail) is sent on the **same agent** via `CycleSession.run_followup(..., phase="verify-fix")`. `BudgetConfig.phase_timeout_minutes` treats `verify-fix` like `implementation` so the fix gets the long budget. The suite is re-run after each fix.
+4. Red → `build_verification_fix_prompt` (task id, attempt N/M, `result.describe()`, log path, output tail) is sent on the **same agent** via `CycleSession.run_verify_fix(...)`. `BudgetConfig.phase_timeout_minutes` treats `verify-fix` like `implementation` so the fix gets the long budget. The fix round gets the same recovery as implementation: instant-rejection resend with backoff and one same-agent continue (`VERIFY_FIX_RUN_ERROR_CONTINUE_PROMPT`) after an empty-detail drop. The suite is re-run after each fix.
+   - **A dead fix agent is not fatal.** If the follow-up still raises `AgentRunError` (bridge stream drop such as `WritableIterable is closed`, budget breach, backend refusal), `_run_orchestrator_verification` logs `Verification fix agent run failed; cyclopsctl keeps the cycle going …`, records a runtime fact (`verification`, `drop` tags), re-runs the suite to capture whatever state the agent left, and then applies `on_failure` as usual. Only an operator interrupt propagates. Before this, a 44-minute fix round that dropped ended the whole overnight run with exit code 2 even though the implementation was finished and `on_failure = "continue"` was set.
 5. Still red after `max_fix_attempts` → runtime fact (`verification`, `failing` tags), then `continue` or `stop`.
 
 The handover renders the matching rule: with `run_by = "orchestrator"`, `render_test_budget_block` / `implementation_rules` say **"Do not run the full `<cmd>` — cyclopsctl runs it once after your implementation"**; with `agent`, the old "at most once" wording is kept (`HandoverTestBudget.orchestrator_runs_verification`). The bundled `ai-context` / `update-handover` templates and the cursor rule were reworded the same way.
@@ -44,7 +46,7 @@ The handover renders the matching rule: with `run_by = "orchestrator"`, `render_
 - `_BRIDGE_CONNECT_FAILURE_HINTS` now includes `readerror`, `forcibly closed`, `10054`, `connection reset`, `remoteprotocolerror`.
 - `_run_cycle_with_retry` counts bridge deaths per cycle:
   - each death records a runtime fact (`bridge`, `resources` tags) with the host summary;
-  - after recovery it calls `_wait_for_memory_headroom` — polls `host.memory_status()` every 5 s until ≥ 25 % of RAM is free, bounded at 5 min, never blocks when memory is unknown;
+  - after recovery it calls `host.wait_for_memory_headroom` (imported in `loop` as `_wait_for_memory_headroom`) — polls `memory_status()` every 5 s until ≥ 25 % of RAM is free, bounded at 5 min, never blocks when memory is unknown;
   - after `MAX_BRIDGE_DEATHS_PER_CYCLE` (2) it raises `_host_pressure_error(exc)` — the original `AgentRunError` rewrapped with an actionable message (lower caps, let cyclopsctl own verification, task is still pending) instead of starting agent #3.
 - When the failed attempt left edits on disk (`exc.work_in_progress`), the retry prompt is prefixed with `_resume_after_drop_note`: inspect `git status`/`git diff --stat`, continue from that state, targeted tests only.
 
@@ -63,9 +65,9 @@ The handover renders the matching rule: with `run_by = "orchestrator"`, `render_
 | Module | Role |
 |--------|------|
 | `verification.py` | `VerificationConfig`, `parse_verification_config`, `run_verification_command`, `VerificationResult`, `build_verification_fix_prompt`, `VerificationFailedError` |
-| `host.py` | `memory_status`, `total_memory_bytes`, `available_memory_bytes`, `logical_cpus`, `format_host_summary` |
+| `host.py` | `memory_status`, resource summary helpers, memory-headroom constants and `wait_for_memory_headroom` (see `host-headroom.md`) |
 | `process_tree.py` | `snapshot_processes`, `descendant_pids`, `kill_descendants` |
-| `loop.py` | `_run_orchestrator_verification`, `_wait_for_memory_headroom`, `_host_pressure_error`, `_resume_after_drop_note`, bridge-death counting in `_run_cycle_with_retry` |
+| `loop.py` | `_run_orchestrator_verification`, `_host_pressure_error` (`is_host_pressure`), `_resume_after_drop_note`, bridge-death counting and headroom wait import in `_run_cycle_with_retry` |
 | `resources.py` | RAM-aware `default_build_jobs`, `default_max_memory_gb`, `project_build_jobs_limit`, `max_process_memory_bytes` |
 | `job_object.py` | `JOB_OBJECT_LIMIT_PROCESS_MEMORY` via `max_process_memory_bytes` |
 | `sdk_bridge.py` | orphan sweep in `_terminate_process`, `configure_bridge_log_path`, `_append_bridge_log` |

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 
+from cyclopsctl.bridge_store import is_backend_rejection_code
 from cyclopsctl.runner import AgentRunError, looks_like_productive_run_drop
 
 CURSOR_PROJECTS_DIRNAME = "projects"
@@ -189,10 +190,24 @@ def format_failure_report(
     detail = (exc.result_detail or "").strip()
     lines.append(f"  detail:     {detail or _NO_DETAIL}")
 
+    bridge_code = (getattr(exc, "bridge_error_code", None) or "").strip()
+    if bridge_code:
+        lines.append(f"  bridge:     {bridge_code}")
+        if is_backend_rejection_code(bridge_code):
+            lines.append(
+                "              (the Cursor backend refused the run before the agent "
+                "started; check login / API key / usage limits)"
+            )
+
     diagnostic = (getattr(exc, "diagnostic_detail", None) or "").strip()
     if diagnostic:
         lines.append(f"  context:    {diagnostic}")
 
+    instant_retries = int(getattr(exc, "instant_retries", 0) or 0)
+    if instant_retries:
+        lines.append(
+            f"  recovery:   same prompt resent {instant_retries}x after instant rejections"
+        )
     if getattr(exc, "same_agent_continued", False):
         lines.append("  recovery:   same-agent continue already attempted")
         if looks_like_productive_run_drop(exc):

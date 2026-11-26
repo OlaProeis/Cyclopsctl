@@ -13,7 +13,9 @@ from cyclopsctl.task_selection import (
     format_selection_mismatch_message,
     resolve_cycle_task,
 )
-from cyclopsctl.tasks.cli import get_task_by_id, list_pending_tasks
+from cyclopsctl.phases.definitions import resolve_phases_json_path
+from cyclopsctl.phases.state import GateRuntimeState, PhaseTagState, resolve_phase_state_path, save_phase_state
+from cyclopsctl.tasks.cli import get_next_task, get_task_by_id, list_pending_tasks
 from cyclopsctl.tasks.store import save_tag_tasks
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
 from cyclopsctl.task_selection import TaskSelectionError
@@ -388,3 +390,84 @@ def test_get_task_by_id_from_native_store(tmp_path: Path):
     assert lookup.found is True
     assert lookup.task is not None
     assert lookup.task.numeric_id == 16
+
+
+def _write_two_phase_defs(project_root: Path, *, tag: str = "master") -> None:
+    path = resolve_phases_json_path(project_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        tag: {
+            "phases": [
+                {"name": "phase-0", "gate": {"id": "G0", "replan": True}},
+                {"name": "phase-1", "gate": {"id": "G1"}},
+            ]
+        }
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_phase_gates(
+    project_root: Path,
+    gates: dict[str, GateRuntimeState],
+    *,
+    tag: str = "master",
+) -> None:
+    state_path = resolve_phase_state_path(project_root)
+    save_phase_state(state_path, PhaseTagState(tag=tag, gates=gates), merge=True)
+
+
+def _phased_task(
+    task_id: int,
+    *,
+    phase: str,
+    status: str = "pending",
+    dependencies: list[int] | None = None,
+    title: str = "Sample",
+) -> dict:
+    task: dict = {
+        "id": task_id,
+        "title": title,
+        "status": status,
+        "dependencies": [str(d) for d in (dependencies or [])],
+        "phase": phase,
+    }
+    return task
+
+
+def test_handover_phase_blocked_falls_back_to_eligible_task(project_tree: Path):
+    _write_two_phase_defs(project_tree)
+    _write_phase_gates(project_tree, {"G0": GateRuntimeState(state="pending")})
+    _seed_tasks(
+        project_tree,
+        [
+            _phased_task(10, phase="phase-0", title="P0"),
+            _phased_task(20, phase="phase-1", title="P1"),
+        ],
+    )
+    (project_tree / "current-handover-prompt.md").write_text(
+        "# Task ID: 20\n\nStale handover for closed phase.\n",
+        encoding="utf-8",
+    )
+    cfg = build_run_config({**_base_cli(project_tree), "task_source": "handover"})
+
+    lookup = resolve_cycle_task(cfg, get_next_task_fn=get_next_task)
+
+    assert lookup.found is True
+    assert lookup.task is not None
+    assert lookup.task.numeric_id == 10
+
+
+def test_pinned_task_id_rejects_phase_blocked_by_g0(project_tree: Path):
+    _write_two_phase_defs(project_tree)
+    _write_phase_gates(project_tree, {"G0": GateRuntimeState(state="pending")})
+    _seed_tasks(
+        project_tree,
+        [
+            _phased_task(10, phase="phase-0", title="P0", status="done"),
+            _phased_task(20, phase="phase-1", title="P1", dependencies=[10]),
+        ],
+    )
+    cfg = build_run_config({**_base_cli(project_tree), "pinned_task_id": 20})
+
+    with pytest.raises(TaskSelectionError, match="G0"):
+        resolve_cycle_task(cfg, get_task_by_id_fn=get_task_by_id)

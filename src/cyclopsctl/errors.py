@@ -14,6 +14,7 @@ from cyclopsctl.task_selection import TaskQueueBlockedError, TaskSelectionError
 from cyclopsctl.tasks.cli import TasksCliError
 from cyclopsctl.alignment import HandoverAlignmentError
 from cyclopsctl.verification import VerificationFailedError
+from cyclopsctl.phases.definitions import PhasesDefinitionError
 from cyclopsctl.verify import (
     AiContextVerificationError,
     HandoverVerificationError,
@@ -21,6 +22,14 @@ from cyclopsctl.verify import (
 )
 
 GENERAL_EXIT_CODE = RUN_FAILURE_EXIT_CODE
+
+from cyclopsctl.phase_exit import (  # noqa: E402
+    PHASE_EXIT_ERROR,
+    PHASE_EXIT_FAILED,
+    PHASE_EXIT_STUCK,
+    PHASE_EXIT_WAITING,
+    resolve_run_exit_code,
+)
 
 KNOWN_RUN_ERRORS = (
     AgentRunError,
@@ -30,6 +39,7 @@ KNOWN_RUN_ERRORS = (
     HandoverAlignmentError,
     HandoverVerificationError,
     ImplementationHandoverViolationError,
+    PhasesDefinitionError,
     PreflightError,
     PromptError,
     RunInterruptedError,
@@ -45,8 +55,13 @@ __all__ = [
     "GENERAL_EXIT_CODE",
     "INTERRUPT_EXIT_CODE",
     "KNOWN_RUN_ERRORS",
+    "PHASE_EXIT_ERROR",
+    "PHASE_EXIT_FAILED",
+    "PHASE_EXIT_STUCK",
+    "PHASE_EXIT_WAITING",
     "STARTUP_EXIT_CODE",
     "exit_code_for",
+    "resolve_run_exit_code",
 ]
 
 

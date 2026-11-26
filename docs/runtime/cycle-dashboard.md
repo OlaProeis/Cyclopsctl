@@ -26,6 +26,8 @@ Steps advance as the run loop emits structured log events:
 4. Update phase — after before-snapshot
 5. Verify handover — after update and after-snapshot
 
+A cloud cycle (`model_id="cloud"`) hides the local steps and shows Cloud preconditions, Cloud agent, and Write result. Failed preconditions use a red cross. The panel also lists every `PreconditionCheck` under **Cloud checks** and repeats each failure as a yellow warning, including repo checks that already passed while `[cloud]` is still off. At run start, a queue that still needs a cloud agent or an origin remote adds the `Queue needs` line to those warnings.
+
 ## Logging behavior
 
 `RichCycleLogger` overrides `_emit` to skip INFO text lines when `suppress_plain_logs=True` (default). Optional JSONL output via `jsonl_path` is unchanged — every event still appends structured JSON when configured.
@@ -57,7 +59,7 @@ Parsing and stream consumption live in `runner.py` (`format_activity_from_event`
 A long but legitimate agent step (e.g. a slow test suite) can produce no stream
 events for minutes, making the dashboard look hung. To reassure the user that
 `cyclopsctl` is still alive, `render_heartbeat` adds a yellow **still running**
-line whenever the run is in an active SDK phase (`implementation` or `update`)
+line whenever the run is in an active SDK phase (`implementation`, `verify-fix`, `update`, or `cloud`)
 and no new activity has arrived for at least `HEARTBEAT_IDLE_THRESHOLD_SECONDS`
 (15s):
 
@@ -67,7 +69,7 @@ and no new activity has arrived for at least `HEARTBEAT_IDLE_THRESHOLD_SECONDS`
 
 | Aspect | Detail |
 |--------|--------|
-| Active phases | `ACTIVE_RUN_PHASES = {implementation, update}` |
+| Active phases | `ACTIVE_RUN_PHASES = {implementation, verify-fix, update, cloud}` |
 | Idle/elapsed tracking | `RunDashboardState.last_activity_monotonic` / `phase_started_monotonic`, set by `RichCycleLogger` on phase start and each activity/plan event |
 | Display threshold | `HEARTBEAT_IDLE_THRESHOLD_SECONDS = 15` |
 | Live updates without events | `managed_cycle_display` runs `Live` with `auto_refresh=True` at `HEARTBEAT_REFRESH_PER_SECOND` so the elapsed counter ticks even while the stream is silent |

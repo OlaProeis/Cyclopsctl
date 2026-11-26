@@ -1,0 +1,78 @@
+{
+  "master": {
+    "tasks": [
+      {
+        "id": 1,
+        "title": "Local setup",
+        "description": "Local implementation task.",
+        "details": "No cloud executor.",
+        "testStrategy": "pytest",
+        "priority": "high",
+        "dependencies": [],
+        "status": "pending",
+        "subtasks": []
+      },
+      {
+        "id": 2,
+        "title": "Local core",
+        "description": "Local implementation task.",
+        "details": "No cloud executor.",
+        "testStrategy": "pytest",
+        "priority": "high",
+        "dependencies": [],
+        "status": "pending",
+        "subtasks": []
+      },
+      {
+        "id": 3,
+        "title": "Check the public status page in a browser",
+        "description": "Open the public status page and confirm it renders.",
+        "details": "Browser check on a public page. The cloud machine does not need this repository.",
+        "testStrategy": "Cloud agent reports the page rendered.",
+        "priority": "high",
+        "dependencies": [],
+        "status": "pending",
+        "subtasks": [],
+        "executor": "cloud",
+        "executorReason": "needs a browser to check a public web page",
+        "needsRepo": false
+      },
+      {
+        "id": 4,
+        "title": "Local follow-up after the browser check",
+        "description": "Local task that consumes the cloud browser-check result.",
+        "details": "Depends on task 3.",
+        "testStrategy": "pytest",
+        "priority": "high",
+        "dependencies": ["3"],
+        "status": "pending",
+        "subtasks": []
+      },
+      {
+        "id": 5,
+        "title": "Local extra",
+        "description": "Local implementation task with no dependencies.",
+        "details": "Can run beside the cloud browser check.",
+        "testStrategy": "pytest",
+        "priority": "medium",
+        "dependencies": [],
+        "status": "pending",
+        "subtasks": []
+      },
+      {
+        "id": 6,
+        "title": "Clean-machine install test",
+        "description": "Install from the pushed commit on a clean cloud machine.",
+        "details": "needsRepo clean-machine test. Depends on every earlier task.",
+        "testStrategy": "Cloud agent runs the project verification command.",
+        "priority": "high",
+        "dependencies": ["1", "2", "3", "4", "5"],
+        "status": "pending",
+        "subtasks": [],
+        "executor": "cloud",
+        "executorReason": "needs a clean machine with the repository",
+        "needsRepo": true
+      }
+    ]
+  }
+}

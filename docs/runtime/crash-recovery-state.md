@@ -16,7 +16,9 @@ Each write stores:
 | Field | Purpose |
 |-------|---------|
 | `cycle_number` / `total_cycles` | Progress within the configured run |
-| `phase` | Current step (`idle`, `resolve`, `implementation`, `update`, `verify`, `complete`, …) |
+| `phase` | Current step (`idle`, `resolve`, `implementation`, `update`, `verify`, `complete`, `gate`, `replan`, …) |
+| `gate_id` | Gate id when the run stopped on a gate or gate replan (`phase` is `gate` or `replan` with `replan_kind` `gate`) |
+| `replan_kind` | `gate` or `stuck` when `phase` is `replan` |
 | `task_id` / `task_title` | Selected parent task when known |
 | `agent_id` / `run_id` | Active Cursor agent run when known |
 | `last_event` | Human-readable milestone (e.g. `implementation finished`, `implementation failed`) |
@@ -34,6 +36,9 @@ Writes use a temp file and atomic rename (`write_atomic`).
 |-------|---------------------|
 | During run | Updated after meaningful loop steps (`RunStateTracker.persist`) |
 | Successful finish (all cycles or empty queue) | File **cleared** |
+| Gate or replan idle stop (waiting/failed gate, stuck cap, pending replan, dry-run at gate) | `phase` is `gate` or `replan` with `gate_id` / `replan_kind`; file is **not** cleared (`empty_queue` is false) |
+| Gate replan or stuck replan agent running | `phase` `replan`, `replan_kind` set, optional `gate_id` for gate replan |
+| Replan agent failure (`AgentRunError`) | `phase` `replan`, `status=failed`, agent/run ids when known |
 | Graceful Ctrl+C | Marked `interrupted` with final context (no auto-resume) |
 | Agent run failure (`AgentRunError`) | Marked `failed` with the failing phase and the `agent_id` / `run_id` from the exception |
 | Nothing runnable but pending tasks remain (`TaskQueueBlockedError`) | Left as is — **not** cleared, the phase is not complete |
@@ -60,7 +65,7 @@ Always exits **0**:
 
 - **Missing file** — reports no state found
 - **Corrupt JSON** — reports parse/schema error and path
-- **Valid file** — prints a human-readable summary (cycle, phase, task, agent, pid, tag, last event). A `running` status whose pid is gone says the next launch will record it as interrupted; otherwise it notes the process may still be active. A `failed` status notes the phase that failed and to inspect the agent transcript
+- **Valid file** — prints a human-readable summary (cycle, phase, task, agent, pid, tag, gate, replan kind, last event). A `running` status whose pid is gone says the next launch will record it as interrupted; otherwise it notes the process may still be active. A `failed` status notes the phase that failed and to inspect the agent transcript
 
 Supports `--config`, `--project-root`, and `--state-file` like other path-aware subcommands.
 
@@ -68,8 +73,8 @@ Supports `--config`, `--project-root`, and `--state-file` like other path-aware 
 
 | Module | Role |
 |--------|------|
-| `state.py` | `RunState` (`pid`, `tag`), `RunStateTracker`, atomic I/O, `read_state`, `format_state_summary`, `process_is_alive`, `recover_stale_running_state` |
-| `loop.py` | `_recover_unclean_exit` at startup; `_mark_task_in_progress` at cycle start; persists state at cycle checkpoints; marks `failed` on `AgentRunError` (`_persist_phase_failure`); clears on normal completion |
+| `state.py` | `RunState` (`pid`, `tag`, `gate_id`, `replan_kind`), `RunStateTracker`, atomic I/O, `read_state`, `format_state_summary`, `process_is_alive`, `recover_stale_running_state` |
+| `loop.py` | `_recover_unclean_exit` at startup; `_mark_task_in_progress` at cycle start; persists state at cycle checkpoints; marks `failed` on `AgentRunError` (`_persist_phase_failure`); `_persist_gate_or_replan_idle_stop` and `_persist_replan_agent_failure` on phased idle stops; clears on normal completion |
 | `cli.py` | `status` subcommand; marks interrupted on SIGINT exit path |
 | `config.py` | `state_file` resolution, disable via empty string |
 
@@ -79,4 +84,5 @@ Supports `--config`, `--project-root`, and `--state-file` like other path-aware 
 `tests/test_status_cli.py` — CLI with present, absent, corrupt, and disabled state.  
 `tests/test_loop.py` — clear on success, `failed` status on agent failure, disabled mode.  
 `tests/test_failure_report.py` — `failed` round-trip, summary note, and `_persist_phase_failure`.  
-`tests/test_queue_recovery.py` — pid/tag round-trip, stale `running` recovery, in-progress marking and continuation after a failed implementation.
+`tests/test_queue_recovery.py` — pid/tag round-trip, stale `running` recovery, in-progress marking and continuation after a failed implementation.  
+`tests/test_run_observability.py` — gate mechanical failure leaves `phase` `gate` and `gate_id` in `state.json`.

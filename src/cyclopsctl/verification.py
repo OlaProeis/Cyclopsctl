@@ -214,6 +214,34 @@ def format_verification_summary(config: VerificationConfig) -> str:
     )
 
 
+def verification_command_from_handover(handover_path: Path) -> str | None:
+    """Read the command inside the ``## Verification`` fenced block, if any."""
+    if not handover_path.is_file():
+        return None
+    try:
+        text = handover_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    in_section = False
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_section = stripped == "## Verification"
+            in_fence = False
+            continue
+        if not in_section:
+            continue
+        if stripped.startswith("```"):
+            if in_fence:
+                return None
+            in_fence = True
+            continue
+        if in_fence and stripped:
+            return stripped
+    return None
+
+
 @dataclass(frozen=True)
 class VerificationResult:
     """Outcome of one verification command run."""
@@ -247,13 +275,24 @@ class VerificationResult:
 
 
 def _low_priority_popen_kwargs() -> dict[str, Any]:
-    """Run the suite below normal priority so the desktop stays usable."""
+    """Run the suite below normal priority, in its own hidden console.
+
+    ``CREATE_NO_WINDOW`` matters more than it looks: without it the build tree
+    shares the operator's console, and when that console stops being read
+    (IDE terminal whose editor crashed) cargo/link.exe block on exit and
+    cannot even be killed until the console recovers.
+    """
     if sys.platform == "win32":
-        return {
-            "creationflags": (
-                subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NEW_PROCESS_GROUP
-            )
-        }
+        from cyclopsctl.console import detached_console_popen_kwargs, merge_creationflags
+
+        return merge_creationflags(
+            {
+                "creationflags": (
+                    subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+            },
+            detached_console_popen_kwargs(),
+        )
 
     def _nice() -> None:  # pragma: no cover - POSIX only
         try:
@@ -269,12 +308,15 @@ def _kill_process_tree(process: subprocess.Popen[Any]) -> None:
     from cyclopsctl.process_tree import kill_descendants
 
     if sys.platform == "win32":
+        from cyclopsctl.console import detached_console_popen_kwargs
+
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(process.pid), "/T", "/F"],
                 capture_output=True,
                 check=False,
                 timeout=30,
+                **detached_console_popen_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -406,6 +448,30 @@ def verification_log_path(project_root: Path, cycle_number: int, *, attempt: int
     return project_root / ".cyclopsctl" / "logs" / f"verify-cycle-{cycle_number}{suffix}.log"
 
 
+def unique_verification_log_path(
+    project_root: Path,
+    cycle_number: int,
+    *,
+    attempt: int = 0,
+    max_retries: int = 99,
+) -> Path:
+    """Like :func:`verification_log_path` but never reuses an existing file.
+
+    A cycle that is retried (bridge death, transient failure) runs
+    verification again under the same cycle number; the first run's log -
+    often the one that explains the failure - must not be overwritten.
+    Retries get ``verify-cycle-N-r2.log``, ``-r3`` ...
+    """
+    base = verification_log_path(project_root, cycle_number, attempt=attempt)
+    if not base.exists():
+        return base
+    for retry in range(2, max_retries + 2):
+        candidate = base.with_name(f"{base.stem}-r{retry}{base.suffix}")
+        if not candidate.exists():
+            return candidate
+    return base
+
+
 def build_verification_fix_prompt(
     result: VerificationResult,
     *,
@@ -447,5 +513,7 @@ __all__ = [
     "format_verification_summary",
     "parse_verification_config",
     "run_verification_command",
+    "unique_verification_log_path",
     "verification_log_path",
+    "verification_command_from_handover",
 ]

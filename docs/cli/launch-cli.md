@@ -1,11 +1,13 @@
 # Interactive launch CLI
 
-`cyclopsctl` (no subcommand) and `cyclopsctl launch` run pre-run interactive setup before dispatching `cyclopsctl run` internally. This complements `cyclopsctl doctor` (read-only checks) and the in-run Rich dashboard — it is for choosing how many cycles to run, not cycle progress.
+`cyclopsctl launch` runs pre-run interactive setup before dispatching `cyclopsctl run` internally. This complements `cyclopsctl doctor` (read-only checks) and the in-run Rich dashboard — it is for choosing how many cycles to run, not cycle progress.
+
+**Windows bare entry:** when argv is **empty**, `cyclopsctl` opens the **pipeline desk** TUI instead of `launch` (TTY + initialized project required). On other platforms, or whenever you pass any argument (`cyclopsctl --cycles 3` → `launch --cycles 3`), behavior is unchanged. See [desk-bare-entry.md](desk-bare-entry.md) and [../runtime/pipeline-desk.md](../runtime/pipeline-desk.md).
 
 ## Commands
 
 ```bash
-# Recommended interactive path (defaults to launch when no subcommand is given)
+# Windows: bare cyclopsctl opens the pipeline desk; elsewhere default is launch
 cyclopsctl
 cyclopsctl launch --project-root /path/to/project
 

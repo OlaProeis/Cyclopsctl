@@ -11,14 +11,25 @@ import pytest
 from cyclopsctl.bootstrap import (
     BootstrapConfig,
     BootstrapError,
+    _tech_stack_from_existing_handover,
     copy_workflow_templates,
     resolve_bootstrap_config,
     resolve_prd_path,
     run_bootstrap,
+    write_next_handover,
 )
 from cyclopsctl.cli import main
-from cyclopsctl.prompt import parse_task_id, render_synced_handover
-from cyclopsctl.tasks.store import save_tag_tasks
+from cyclopsctl.doctor import check_handover_task_id
+from cyclopsctl.prompt import (
+    EXTERNAL_AGENT_RESULTS_HEADING,
+    EXTERNAL_AGENT_RESULTS_INTRO,
+    ExternalAgentDependencyResult,
+    parse_task_id,
+    render_synced_handover,
+)
+from cyclopsctl.tasks.cli import get_next_task, get_task_show_detail
+from cyclopsctl.tasks.cloud_fields import default_result_path
+from cyclopsctl.tasks.store import TaskStore, save_tag_tasks
 from cyclopsctl.tasks.types import TaskShowDetail
 
 
@@ -137,6 +148,21 @@ def test_resolve_prd_path_missing_raises(project_root: Path):
         resolve_prd_path(config)
 
 
+def test_tech_stack_label_stays_stable_across_rewrites(tmp_path: Path):
+    handover = tmp_path / "current-handover-prompt.md"
+    handover.write_text(
+        "- **Tech stack:** ** ** See prd.md and ai-context.md\n",
+        encoding="utf-8",
+    )
+    value = _tech_stack_from_existing_handover(handover)
+    assert value == "See prd.md and ai-context.md"
+    handover.write_text(f"- **Tech stack:** {value}\n", encoding="utf-8")
+    assert _tech_stack_from_existing_handover(handover) == value
+
+    handover.write_text("- **Tech stack:** Python 3.11\n", encoding="utf-8")
+    assert _tech_stack_from_existing_handover(handover) == "Python 3.11"
+
+
 def test_render_synced_handover_contains_required_sections():
     task = TaskShowDetail(
         task_id="7",
@@ -183,6 +209,232 @@ def test_render_synced_handover_empty_queue_uses_task_id_zero():
     assert "# Task ID: 0" in text
     assert "## Status: Task queue complete" in text
     assert "## Current Task:" not in text
+
+
+def test_render_synced_handover_includes_done_cloud_dependency_results():
+    task = TaskShowDetail(
+        task_id="8",
+        title="Consume cloud output",
+        description="Wire handover.",
+        details=None,
+        test_strategy="pytest",
+        priority="medium",
+        dependencies=("3",),
+        status="pending",
+        complexity=4,
+    )
+    done_cloud = (
+        ExternalAgentDependencyResult(
+            task_id=3,
+            title="Cloud scout",
+            result_path=".cyclopsctl/cloud/results/master/3.md",
+        ),
+    )
+    text = render_synced_handover(
+        task=task,
+        project_name="Sample Project",
+        project_root=Path("G:/repo"),
+        tech_stack="Python 3.10+",
+        branch="main",
+        done_cloud_dependencies=done_cloud,
+    )
+    assert EXTERNAL_AGENT_RESULTS_HEADING in text
+    assert EXTERNAL_AGENT_RESULTS_INTRO in text
+    assert "- task 3: Cloud scout - .cyclopsctl/cloud/results/master/3.md" in text
+    assert parse_task_id(text, required=True) == 8
+
+
+def test_render_synced_handover_omits_external_agents_without_cloud_done_dep():
+    task = TaskShowDetail(
+        task_id="7",
+        title="Bootstrap wiring",
+        description="Wire CLI.",
+        details="Add subcommand.",
+        test_strategy="pytest",
+        priority="high",
+        dependencies=("6",),
+        status="pending",
+        complexity=4,
+    )
+    text = render_synced_handover(
+        task=task,
+        project_name="Sample Project",
+        project_root=Path("G:/repo"),
+        tech_stack="Python 3.10+",
+        branch="main",
+    )
+    assert EXTERNAL_AGENT_RESULTS_HEADING not in text
+    assert "## Test & Resource Budget" in text
+
+
+def _seed_handover_queue(root: Path, tasks: list[dict], *, tag: str = "master") -> None:
+    store = TaskStore(root)
+    store.ensure_native_layout()
+    store.save_tag_tasks(tasks, tag=tag)
+
+
+def test_write_next_handover_renders_external_agent_dependency_results(tmp_path: Path):
+    custom_path = ".cyclopsctl/cloud/results/master/3-custom.md"
+    _seed_handover_queue(
+        tmp_path,
+        [
+            {
+                "id": 3,
+                "title": "Cloud scout",
+                "description": "",
+                "details": "",
+                "testStrategy": "",
+                "priority": "medium",
+                "dependencies": [],
+                "status": "done",
+                "executor": "cloud",
+                "executorReason": "needs cloud",
+                "resultPath": custom_path,
+            },
+            {
+                "id": 8,
+                "title": "Local consumer",
+                "description": "Use scout output.",
+                "details": "",
+                "testStrategy": "pytest",
+                "priority": "medium",
+                "dependencies": ["3"],
+                "status": "pending",
+            },
+        ],
+    )
+    (tmp_path / ".cyclopsctl" / "reports").mkdir(parents=True, exist_ok=True)
+    report = tmp_path / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.write_text('{"complexityAnalysis": []}', encoding="utf-8")
+    handover = tmp_path / "current-handover-prompt.md"
+    handover.write_text("# Task ID: 1\n", encoding="utf-8")
+
+    text, task_id = write_next_handover(
+        project_root=tmp_path,
+        current_handover=handover,
+        complexity_report=report,
+        tag="master",
+        get_next_task_fn=get_next_task,
+        show_task_fn=get_task_show_detail,
+    )
+    assert task_id == 8
+    assert EXTERNAL_AGENT_RESULTS_HEADING in text
+    assert f"- task 3: Cloud scout - {custom_path}" in text
+    handover.write_text(text, encoding="utf-8")
+    assert check_handover_task_id(handover).passed is True
+
+
+def test_write_next_handover_omits_external_agents_for_pending_cloud_dep(tmp_path: Path):
+    _seed_handover_queue(
+        tmp_path,
+        [
+            {
+                "id": 1,
+                "title": "Local prep",
+                "description": "",
+                "details": "",
+                "testStrategy": "",
+                "priority": "medium",
+                "dependencies": [],
+                "status": "done",
+            },
+            {
+                "id": 2,
+                "title": "Local next",
+                "description": "",
+                "details": "",
+                "testStrategy": "",
+                "priority": "medium",
+                "dependencies": ["1"],
+                "status": "pending",
+            },
+            {
+                "id": 3,
+                "title": "Cloud scout",
+                "description": "",
+                "details": "",
+                "testStrategy": "",
+                "priority": "medium",
+                "dependencies": [],
+                "status": "pending",
+                "executor": "cloud",
+                "executorReason": "needs cloud",
+            },
+            {
+                "id": 4,
+                "title": "After cloud",
+                "description": "",
+                "details": "",
+                "testStrategy": "",
+                "priority": "medium",
+                "dependencies": ["2", "3"],
+                "status": "pending",
+            },
+        ],
+    )
+    (tmp_path / ".cyclopsctl" / "reports").mkdir(parents=True, exist_ok=True)
+    report = tmp_path / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.write_text('{"complexityAnalysis": []}', encoding="utf-8")
+    handover = tmp_path / "current-handover-prompt.md"
+    handover.write_text("# Task ID: 1\n", encoding="utf-8")
+
+    text, task_id = write_next_handover(
+        project_root=tmp_path,
+        current_handover=handover,
+        complexity_report=report,
+        tag="master",
+        get_next_task_fn=get_next_task,
+        show_task_fn=get_task_show_detail,
+    )
+    assert task_id == 2
+    assert EXTERNAL_AGENT_RESULTS_HEADING not in text
+
+
+def test_write_next_handover_default_result_path_for_done_cloud_dep(tmp_path: Path):
+    _seed_handover_queue(
+        tmp_path,
+        [
+            {
+                "id": 5,
+                "title": "Cloud only",
+                "description": "",
+                "details": "",
+                "testStrategy": "",
+                "priority": "medium",
+                "dependencies": [],
+                "status": "done",
+                "executor": "cloud",
+                "executorReason": "needs cloud",
+            },
+            {
+                "id": 6,
+                "title": "Follow-up",
+                "description": "",
+                "details": "",
+                "testStrategy": "",
+                "priority": "medium",
+                "dependencies": ["5"],
+                "status": "pending",
+            },
+        ],
+    )
+    (tmp_path / ".cyclopsctl" / "reports").mkdir(parents=True, exist_ok=True)
+    report = tmp_path / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.write_text('{"complexityAnalysis": []}', encoding="utf-8")
+    handover = tmp_path / "current-handover-prompt.md"
+    handover.write_text("# Task ID: 1\n", encoding="utf-8")
+    expected = default_result_path("master", 5)
+
+    text, task_id = write_next_handover(
+        project_root=tmp_path,
+        current_handover=handover,
+        complexity_report=report,
+        tag="master",
+        get_next_task_fn=get_next_task,
+        show_task_fn=get_task_show_detail,
+    )
+    assert task_id == 6
+    assert f"- task 5: Cloud only - {expected}" in text
 
 
 def test_run_bootstrap_full_pipeline_native_backend(

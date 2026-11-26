@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from cyclopsctl.config import (
     DEFAULT_AI_CONTEXT,
     DEFAULT_COMPLEXITY_REPORT,
     DEFAULT_CURRENT_HANDOVER,
+    CloudConfig,
+    discover_config_path,
     load_config_file,
+    parse_cloud_config,
 )
 from cyclopsctl.env import load_project_env
-from cyclopsctl.prompt import HandoverTestBudget, render_synced_handover
+from cyclopsctl.prompt import (
+    ExternalAgentDependencyResult,
+    HandoverTestBudget,
+    render_synced_handover,
+)
 from cyclopsctl.routing import ComplexityReport, load_complexity_report
 from cyclopsctl.tasks.backend import (
     TaskBackend,
@@ -23,7 +32,14 @@ from cyclopsctl.tasks.backend import (
     get_task_backend,
 )
 from cyclopsctl.tasks.cli import TasksCliError
-from cyclopsctl.tasks.store import NATIVE_COMPLEXITY_REPORT_REL, TaskStoreError
+from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR, default_result_path
+from cyclopsctl.tasks.store import (
+    DEFAULT_TAG,
+    NATIVE_COMPLEXITY_REPORT_REL,
+    TaskStore,
+    TaskStoreError,
+    native_tasks_storage_exists,
+)
 from cyclopsctl.tasks.types import NextTaskResult, TaskShowDetail, call_get_next_task
 from cyclopsctl.workflow_gen import (
     WorkflowGenError,
@@ -43,6 +59,40 @@ WORKFLOW_TEMPLATE_MAP: dict[str, str] = {
 
 class BootstrapError(RuntimeError):
     """Invalid bootstrap inputs or pipeline failure."""
+
+
+def _log_bootstrap_parse_outcome(message: str) -> None:
+    print(f"cyclopsctl bootstrap: {message}", file=sys.stderr)
+
+
+@dataclass(frozen=True)
+class _ParseOutcomeConfig:
+    cloud: CloudConfig
+
+
+def report_after_successful_parse(
+    project_root: Path,
+    tag: str | None,
+    cloud_assessment: object | None,
+    *,
+    console: Callable[[str], None] = _log_bootstrap_parse_outcome,
+) -> None:
+    """After tasks are persisted, print queue needs, assessment, and cloud task reasons."""
+    from cyclopsctl.capabilities import check_queue_capabilities, report_parse_outcome
+
+    resolved_root = project_root.resolve()
+    store = TaskStore(resolved_root, backend="native")
+    active_tag = (tag or store.current_tag() or DEFAULT_TAG).strip() or DEFAULT_TAG
+    tasks = store.load_tag_tasks(active_tag)
+
+    config_path = discover_config_path(None, resolved_root)
+    file_cfg: dict = {}
+    if config_path is not None and config_path.is_file():
+        file_cfg = load_config_file(config_path)
+    cloud = parse_cloud_config({}, file_cfg)
+    caps_cfg = _ParseOutcomeConfig(cloud=cloud)
+    caps = check_queue_capabilities(store, active_tag, caps_cfg, resolved_root)
+    report_parse_outcome(console, caps, cloud_assessment, tasks)
 
 
 def _guard_destructive_reparse(config: "BootstrapConfig") -> None:
@@ -103,6 +153,8 @@ class BootstrapConfig:
     force_workflow_paths: frozenset[str] = frozenset()
     tech_stack: str | None = None
     test_cmd: str | None = None
+    allow_phases: bool | None = None
+    mark_cloud: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +183,8 @@ def resolve_bootstrap_config(
     force_workflow_paths: list[str] | None = None,
     tech_stack: str | None = None,
     test_cmd: str | None = None,
+    allow_phases: bool | None = None,
+    mark_cloud: bool | None = None,
 ) -> BootstrapConfig:
     root = (project_root or Path.cwd()).resolve()
     if not root.is_dir():
@@ -159,6 +213,8 @@ def resolve_bootstrap_config(
         force_workflow_paths=normalize_force_paths(root, force_workflow_paths),
         tech_stack=tech_stack.strip() if tech_stack and tech_stack.strip() else None,
         test_cmd=test_cmd.strip() if test_cmd and test_cmd.strip() else None,
+        allow_phases=allow_phases,
+        mark_cloud=mark_cloud,
     )
 
 
@@ -207,6 +263,9 @@ def config_project_fallback_name(project_root: Path) -> str:
     return project_root.name or "Project"
 
 
+_TECH_STACK_PREFIX = "- **Tech stack:**"
+
+
 def _tech_stack_from_existing_handover(handover_path: Path) -> str | None:
     if not handover_path.is_file():
         return None
@@ -216,8 +275,15 @@ def _tech_stack_from_existing_handover(handover_path: Path) -> str | None:
         return None
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("- **Tech stack:**"):
-            return stripped.split(":", 1)[1].strip()
+        if not stripped.startswith(_TECH_STACK_PREFIX):
+            continue
+        # The label's closing ``**`` sits after the colon. Splitting on the
+        # first colon captured that marker and the next rewrite prepended
+        # another ``** ``, so the line grew on every cycle.
+        value = stripped[len(_TECH_STACK_PREFIX) :].strip()
+        while value.startswith("** "):
+            value = value[3:].lstrip()
+        return value or None
     return None
 
 
@@ -226,30 +292,9 @@ DEFAULT_VERIFICATION_COMMAND = "python -m pytest"
 
 def _verification_command_from_existing_handover(handover_path: Path) -> str | None:
     """Read the command inside the ``## Verification`` fenced block, if any."""
-    if not handover_path.is_file():
-        return None
-    try:
-        text = handover_path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    in_section = False
-    in_fence = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("## "):
-            in_section = stripped == "## Verification"
-            in_fence = False
-            continue
-        if not in_section:
-            continue
-        if stripped.startswith("```"):
-            if in_fence:
-                return None
-            in_fence = True
-            continue
-        if in_fence and stripped:
-            return stripped
-    return None
+    from cyclopsctl.verification import verification_command_from_handover
+
+    return verification_command_from_handover(handover_path)
 
 
 def _detect_git_branch(project_root: Path) -> str:
@@ -297,6 +342,62 @@ def copy_workflow_templates(project_root: Path) -> tuple[str, ...]:
     return tuple(copied)
 
 
+def _task_id_index(tasks: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    by_id: dict[int, dict[str, Any]] = {}
+    for record in tasks:
+        raw_id = record.get("id")
+        if isinstance(raw_id, bool):
+            continue
+        if isinstance(raw_id, int):
+            by_id[raw_id] = record
+        elif isinstance(raw_id, str) and raw_id.isdigit():
+            by_id[int(raw_id)] = record
+    return by_id
+
+
+def collect_done_cloud_dependency_results(
+    project_root: Path,
+    tag: str | None,
+    task: TaskShowDetail,
+) -> tuple[ExternalAgentDependencyResult, ...]:
+    """Done cloud dependencies of ``task`` for the handover results section."""
+    if not task.dependencies:
+        return ()
+    if not native_tasks_storage_exists(project_root):
+        return ()
+    store = TaskStore(project_root, backend="native")
+    try:
+        resolved_tag = tag if tag is not None else store.current_tag()
+        by_id = _task_id_index(store.load_tag_tasks(resolved_tag))
+    except TaskStoreError:
+        return ()
+
+    results: list[ExternalAgentDependencyResult] = []
+    for dep_str in task.dependencies:
+        if not dep_str.isdigit():
+            continue
+        dep_id = int(dep_str)
+        dep = by_id.get(dep_id)
+        if dep is None or dep.get("status") != "done":
+            continue
+        if dep.get("executor") != CLOUD_EXECUTOR:
+            continue
+        title = str(dep.get("title") or "").strip() or f"Task {dep_id}"
+        path_raw = dep.get("resultPath")
+        if isinstance(path_raw, str) and path_raw.strip():
+            result_path = path_raw.strip()
+        else:
+            result_path = default_result_path(resolved_tag, dep_id)
+        results.append(
+            ExternalAgentDependencyResult(
+                task_id=dep_id,
+                title=title,
+                result_path=result_path,
+            )
+        )
+    return tuple(results)
+
+
 def task_show_from_next_result(task: NextTaskResult) -> TaskShowDetail:
     """Build a minimal show record when the task queue has no full detail."""
     return TaskShowDetail(
@@ -325,6 +426,7 @@ def write_next_handover(
     branch: str | None = None,
     verification_command: str | None = None,
     exclude_task_ids: set[int] | None = None,
+    hold_fallback_task_ids: Sequence[int] | None = None,
     test_budget: HandoverTestBudget | None = None,
 ) -> tuple[str, int | None]:
     """Write ``current-handover-prompt.md`` for dependency-aware ``tasks next``.
@@ -361,6 +463,32 @@ def write_next_handover(
         if complexity is not None and task_detail.complexity != complexity:
             task_detail = _replace_complexity(task_detail, complexity)
 
+    if task_detail is None and hold_fallback_task_ids and show_task_fn is not None:
+        for fallback_id in hold_fallback_task_ids:
+            try:
+                task_detail = show_task_fn(project_root, str(fallback_id), tag=tag)
+            except (TasksCliError, TaskStoreError):
+                task_detail = None
+            if task_detail is not None:
+                task_id = int(task_detail.numeric_id)
+                report = load_complexity_report(complexity_report)
+                complexity = _complexity_for_task(report, task_detail)
+                if complexity is not None and task_detail.complexity != complexity:
+                    task_detail = _replace_complexity(task_detail, complexity)
+                break
+
+    gate_hold = None
+    if task_detail is None:
+        from cyclopsctl.phases.selection import load_phase_queue_hold
+
+        gate_hold = load_phase_queue_hold(project_root, tag)
+    done_cloud_dependencies: tuple[ExternalAgentDependencyResult, ...] = ()
+    if task_detail is not None:
+        done_cloud_dependencies = collect_done_cloud_dependency_results(
+            project_root,
+            tag,
+            task_detail,
+        )
     handover_text = render_synced_handover(
         task=task_detail,
         project_name=project_name or config_project_fallback_name(project_root),
@@ -371,6 +499,8 @@ def write_next_handover(
         branch=branch or _detect_git_branch(project_root),
         verification_command=verification_command,
         test_budget=test_budget,
+        gate_hold=gate_hold,
+        done_cloud_dependencies=done_cloud_dependencies,
     )
     current_handover.parent.mkdir(parents=True, exist_ok=True)
     current_handover.write_text(handover_text, encoding="utf-8", newline="\n")
@@ -442,11 +572,39 @@ def run_bootstrap(
                 resolved_backend.init_project(config.project_root)
             prd_path = resolve_prd_path(config)
             load_project_env(config.project_root)
-            resolved_backend.parse_prd(
+            from cyclopsctl.prd_capabilities import resolve_prd_capabilities
+            from cyclopsctl.tasks.store import DEFAULT_TAG, TaskStore
+
+            store = TaskStore(config.project_root, backend="native")
+            try:
+                current_tag = store.current_tag()
+            except TaskStoreError:
+                current_tag = None
+            active_tag = config.tag or current_tag or DEFAULT_TAG
+            capability = resolve_prd_capabilities(
+                config.project_root,
+                prd_path,
+                tag=active_tag,
+                allow_phases=config.allow_phases,
+                mark_cloud=config.mark_cloud,
+            )
+            parse_result = resolved_backend.parse_prd(
                 config.project_root,
                 prd_path,
                 append=config.append,
                 tag=config.tag,
+                allow_phases=capability.allow_phases,
+                mark_tasks=capability.mark_cloud,
+            )
+            cloud_assessment = (
+                parse_result.cloud_assessment
+                if parse_result is not None
+                else None
+            )
+            report_after_successful_parse(
+                config.project_root,
+                config.tag,
+                cloud_assessment,
             )
             if not config.skip_analyze:
                 resolved_backend.analyze_complexity(

@@ -13,6 +13,8 @@ from cyclopsctl.project_setup import (
     LAST_PARSED_PRD_REL,
     PRD_CHANGED_MESSAGE,
     PRD_CONTINUE_CONFIRM_MESSAGE,
+    NewTagPipelineConfig,
+    NewTagPipelineState,
     ProjectSetupError,
     backfill_last_parsed_prd_if_missing,
     format_ready_message,
@@ -20,6 +22,7 @@ from cyclopsctl.project_setup import (
     prd_changed_with_existing_tasks,
     repo_has_existing_content,
     resolve_project_setup_config,
+    run_new_tag_pipeline,
     run_project_setup,
     sha256_file,
     tasks_exist_in_tag,
@@ -697,6 +700,137 @@ def test_prd_continue_from_custom_prd_path(
     state = load_last_parsed_prd(root)
     assert state is not None
     assert state.path == "docs/product.md"
+
+
+def test_run_new_tag_pipeline_calls_steps_in_order(
+    greenfield_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    root = greenfield_root
+    (root / "cyclopsctl.toml").write_text("cycles = 1\n", encoding="utf-8")
+    prd = root / "prd.md"
+    tag = "phase-2"
+    handover = root / "current-handover-prompt.md"
+    report = root / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    ai_context = root / "ai-context.md"
+    ai_context.write_text("# AI Context\n", encoding="utf-8")
+    handover.write_text("# stub\n", encoding="utf-8")
+
+    call_log: list[str] = []
+
+    class FakeBackend:
+        def add_tag(self, project_root: Path, name: str) -> None:
+            call_log.append(f"add_tag:{project_root}:{name}")
+
+        def use_tag(self, project_root: Path, name: str) -> None:
+            call_log.append(f"use_tag:{project_root}:{name}")
+
+        def parse_prd(self, project_root: Path, path: Path, **kwargs: object) -> object:
+            call_log.append(
+                f"parse_prd:{path}:{kwargs.get('tag')}:{kwargs.get('parse_model')}"
+            )
+            return None
+
+        def analyze_complexity(self, project_root: Path, **kwargs: object) -> bool:
+            call_log.append(
+                f"analyze_complexity:{kwargs.get('tag')}:{kwargs.get('analyze_model')}"
+            )
+            return True
+
+    def fake_resolve_settings(**kwargs: object) -> object:
+        from types import SimpleNamespace
+
+        call_log.append("resolve_bootstrap_tasks_settings")
+        return SimpleNamespace(
+            parse_model=kwargs.get("parse_model") or "composer-test",
+            analyze_model=kwargs.get("analyze_model") or "composer-test",
+            max_tasks=None,
+        )
+
+    def fake_report(*_args: object, **_kwargs: object) -> None:
+        call_log.append("report_after_successful_parse")
+
+    def fake_workflow(*_args: object, **_kwargs: object) -> object:
+        from types import SimpleNamespace
+
+        call_log.append("generate_workflow_files")
+        return SimpleNamespace(generated_paths=("update-handover-prompt.md",))
+
+    def fake_sync(*_args: object, **_kwargs: object) -> None:
+        call_log.append("sync_current_handover")
+
+    def fake_last_parsed(project_root: Path, path: Path, *, tag: str) -> None:
+        call_log.append(f"write_last_parsed_prd:{path}:{tag}")
+
+    def fake_load_env(project_root: Path) -> None:
+        call_log.append(f"load_project_env:{project_root}")
+
+    monkeypatch.setattr(
+        "cyclopsctl.tasks.bootstrap_model.resolve_bootstrap_tasks_settings",
+        fake_resolve_settings,
+    )
+    monkeypatch.setattr(
+        "cyclopsctl.bootstrap.report_after_successful_parse",
+        fake_report,
+    )
+    monkeypatch.setattr(
+        "cyclopsctl.project_setup.generate_workflow_files",
+        fake_workflow,
+    )
+    monkeypatch.setattr(
+        "cyclopsctl.project_setup.sync_current_handover",
+        fake_sync,
+    )
+    monkeypatch.setattr(
+        "cyclopsctl.project_setup.write_last_parsed_prd",
+        fake_last_parsed,
+    )
+    monkeypatch.setattr(
+        "cyclopsctl.project_setup.load_project_env",
+        fake_load_env,
+    )
+
+    config = NewTagPipelineConfig(
+        current_handover=handover,
+        complexity_report=report,
+        ai_context=ai_context,
+        parse_model="parse-model",
+        analyze_model="analyze-model",
+        backend=FakeBackend(),
+        stdin_is_tty=False,
+        assume_yes=True,
+    )
+    state = NewTagPipelineState(create_tag=True)
+
+    run_new_tag_pipeline(
+        root,
+        prd,
+        tag,
+        "bootstrap-x",
+        config,
+        state,
+    )
+
+    assert state.steps == [
+        "add-tag",
+        "use-tag",
+        "parse-prd",
+        "analyze-complexity",
+        "workflow refresh",
+        "handover sync",
+        "last-parsed-prd",
+    ]
+    assert call_log[0] == "resolve_bootstrap_tasks_settings"
+    assert call_log[1] == f"add_tag:{root.resolve()}:{tag}"
+    assert call_log[2] == f"use_tag:{root.resolve()}:{tag}"
+    assert call_log[3] == f"load_project_env:{root.resolve()}"
+    assert "parse_prd:" in call_log[4] and ":phase-2:parse-model" in call_log[4]
+    assert call_log[5] == "report_after_successful_parse"
+    assert "analyze_complexity:phase-2:analyze-model" in call_log[6]
+    assert call_log[7] == "generate_workflow_files"
+    assert call_log[8] == "sync_current_handover"
+    assert call_log[9] == f"write_last_parsed_prd:{prd.resolve()}:phase-2"
 
 
 def test_format_ready_message_includes_status():

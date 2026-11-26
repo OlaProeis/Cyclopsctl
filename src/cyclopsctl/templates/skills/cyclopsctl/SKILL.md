@@ -75,16 +75,16 @@ A plain PRD does not create `phases.json`. Parse asks when the PRD has a phase l
 
 ## Cloud tasks (held run, exit code 6)
 
-Cloud tasks have `executor: "cloud"` in the queue. They are checks (a browser walk-through, a clean Ubuntu machine), not implementation. Cyclopsctl runs them remotely only when `[cloud] enabled = true` in `cyclopsctl.toml` (billing is normal Cursor usage on `CURSOR_API_KEY`).
+Cloud tasks have `executor: "cloud"` in the queue. They are checks (a browser walk-through, a clean Ubuntu machine), not implementation. Cyclopsctl runs them remotely only when `[cloud] enabled = true` in `cyclopsctl.toml` (billing is normal Cursor usage on `CURSOR_API_KEY`). A blank `[cloud] model` uses Grok 4.7 high. The project must be on GitHub: before the cloud agent starts, the run commits and pushes outstanding project files. Files under `.cyclopsctl` and `.env` stay uncommitted. A private repository must be granted to the Cursor GitHub app.
 
-A plain PRD does not mark cloud tasks. Parse asks only when the PRD describes a check a local checkout cannot do (wording is in `prd.example.md`). The question defaults to no. `--mark-cloud` records cloud tasks; `--no-mark-cloud` forbids them. Neither flag sets `[cloud] enabled`. `--yes` does not answer the question.
+A plain PRD does not mark cloud tasks. Parse asks only when the PRD describes a check a local checkout cannot do (wording is in `prd.example.md`). The question defaults to no. `--mark-cloud` records cloud tasks and sets `[cloud] enabled = true`. `--no-mark-cloud` forbids them and leaves the switch alone. `--yes` does not answer the question. `enabled = false` still pauses cloud tasks that are already in the queue. A later run turns the switch on when the stored answer is yes and the file never set `enabled`.
 
 | User intent | What to check |
 |-------------|----------------|
 | See which tasks are cloud | `tasks list` — **Executor** column appears when any listed task is cloud |
 | Why a task is cloud | `tasks show <id>` — plain text adds executor reason, needs-repo, and result path |
 
-A **`cyclopsctl run`** that stops with **exit code 6** means one or more **cloud tasks are held**: the executor is disabled, only cloud work remains, or a `needsRepo` task needs a clean pushed tree. Stderr prints one line per held task with remediation (enable cloud, commit/push, or skip). This is not an empty queue and not a phase gate stop (3–5).
+A **`cyclopsctl run`** that stops with **exit code 6** means one or more **cloud tasks are held**: the executor is disabled, only cloud work remains, or a `needsRepo` task needs a clean pushed tree. The run window lists every cloud check that passed or failed, and stderr prints the hold line again under the run summary (enable cloud, commit/push, or skip). This is not an empty queue and not a phase gate stop (3–5).
 
 | Situation | Action |
 |-----------|--------|

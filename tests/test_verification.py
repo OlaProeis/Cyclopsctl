@@ -17,6 +17,7 @@ from cyclopsctl.verification import (
     format_verification_summary,
     parse_verification_config,
     run_verification_command,
+    unique_verification_log_path,
     verification_log_path,
 )
 
@@ -221,6 +222,24 @@ def test_run_verification_command_missing_cwd_reports_launch_error(tmp_path: Pat
     assert result.launch_error
 
 
+def test_unique_log_path_never_overwrites_a_previous_attempt(tmp_path: Path):
+    """A retried cycle keeps the first attempt's log (that log explains the retry)."""
+    first = unique_verification_log_path(tmp_path, 2)
+    assert first == verification_log_path(tmp_path, 2)
+    first.parent.mkdir(parents=True)
+    first.write_text("attempt one\n", encoding="utf-8")
+    second = unique_verification_log_path(tmp_path, 2)
+    assert second.name == "verify-cycle-2-r2.log"
+    second.write_text("attempt two\n", encoding="utf-8")
+    assert unique_verification_log_path(tmp_path, 2).name == "verify-cycle-2-r3.log"
+    # Fix-attempt logs get the same treatment, independently.
+    fix = unique_verification_log_path(tmp_path, 2, attempt=1)
+    assert fix.name == "verify-cycle-2-fix1.log"
+    fix.write_text("", encoding="utf-8")
+    assert unique_verification_log_path(tmp_path, 2, attempt=1).name == "verify-cycle-2-fix1-r2.log"
+    assert first.read_text(encoding="utf-8") == "attempt one\n"
+
+
 def test_log_path_and_fix_prompt(tmp_path: Path):
     assert verification_log_path(tmp_path, 4) == tmp_path / ".cyclopsctl" / "logs" / "verify-cycle-4.log"
     assert verification_log_path(tmp_path, 4, attempt=2).name == "verify-cycle-4-fix2.log"
@@ -319,6 +338,42 @@ def test_loop_runs_verification_once_between_phases(project_tree: Path, fake_ver
     assert sent[1][1].startswith("# Update")
 
 
+def test_loop_emits_suite_events_and_keeps_previous_attempt_log(
+    project_tree: Path, fake_verification_runs, tmp_path: Path
+):
+    """The dashboard/JSONL get explicit suite events; a retried cycle never overwrites the old log."""
+    import json
+
+    from tests.conftest import scripted_next_task
+    from tests.test_retry import _FakeAgent, _make_session_factory, _router
+    from cyclopsctl.logging import CycleLogger
+    from cyclopsctl.loop import run_cycles
+
+    stale_log = project_tree / ".cyclopsctl" / "logs" / "verify-cycle-1.log"
+    stale_log.parent.mkdir(parents=True, exist_ok=True)
+    stale_log.write_text("output of the attempt that was interrupted\n", encoding="utf-8")
+    jsonl = tmp_path / "cycles.jsonl"
+
+    run_cycles(
+        _config(project_tree),
+        get_next_task_fn=scripted_next_task(8, 8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(project_tree, agent_factory=_FakeAgent),
+        sleep_fn=lambda _s: None,
+        cycle_logger=CycleLogger(jsonl_path=jsonl),
+    )
+
+    assert fake_verification_runs.calls[0]["log_path"].name == "verify-cycle-1-r2.log"
+    assert stale_log.read_text(encoding="utf-8").startswith("output of the attempt")
+    events = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
+    suite_events = [e for e in events if e["event"].startswith("suite_")]
+    assert [e["event"] for e in suite_events] == ["suite_start", "suite_result"]
+    assert suite_events[0]["command"] == "cargo test"
+    assert suite_events[0]["log_path"].endswith("verify-cycle-1-r2.log")
+    assert suite_events[1]["passed"] is True
+    assert suite_events[1]["elapsed_seconds"] >= 0
+
+
 def test_loop_sends_bounded_fix_followup_then_continues(project_tree: Path, fake_verification_runs):
     fake_verification_runs.exit_codes = [1, 1]  # initial run red, re-run red
     cfg = _config(project_tree)
@@ -346,6 +401,129 @@ def test_loop_fix_followup_that_passes_records_fact(project_tree: Path, fake_ver
     assert len(_fix_prompts(sent)) == 1
     facts = (project_tree / ".cyclopsctl" / "memory" / "facts.jsonl").read_text(encoding="utf-8")
     assert "passed after 1 fix attempt" in facts
+
+
+class _FixAgentDropsAgent:
+    """Implementation and update finish; every verify-fix send drops mid-work.
+
+    Mirrors the overnight failure: the fix run errors with no SDK detail after
+    a long time (``WritableIterable is closed``), and the same-agent continue
+    drops too.
+    """
+
+    _counter = 0
+    # (agent_id, prompt) across all instances; reset by the tests that use it.
+    sent_all: list[tuple[str, str]] = []
+
+    def __init__(self) -> None:
+        from tests.test_retry import _FakeRun
+
+        _FixAgentDropsAgent._counter += 1
+        self.agent_id = f"agent-{_FixAgentDropsAgent._counter}"
+        self.sent: list[str] = []
+        self.closed = False
+        self._run_cls = _FakeRun
+
+    def send(self, prompt: str):
+        from cursor_sdk import RunResult
+
+        self.sent.append(prompt)
+        _FixAgentDropsAgent.sent_all.append((self.agent_id, prompt))
+        run = self._run_cls(f"{self.agent_id}-run-{len(self.sent)}", self.agent_id)
+        is_fix_round = prompt.startswith("# Verification failed") or (
+            "verification-fix run ended with status=error" in prompt
+        )
+        if is_fix_round:
+            run.wait = lambda: RunResult(
+                id=run.id,
+                agent_id=run.agent_id,
+                status="error",
+                duration_ms=2_657_000,
+            )
+        return run
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_loop_survives_verify_fix_agent_drop_and_continues(
+    project_tree: Path, fake_verification_runs
+):
+    """Regression for the overnight exit-code-2: a dead fix agent is not fatal.
+
+    ``on_failure = "continue"`` promised that a red suite never stops the run,
+    yet an ``AgentRunError`` from the fix follow-up ended it. The cycle must
+    re-run the suite, record the drop, and move on to the update phase.
+    """
+    fake_verification_runs.exit_codes = [1, 1]
+    _FixAgentDropsAgent.sent_all = []
+    cfg = _config(project_tree)
+    result, _sent = _run_one_cycle(project_tree, cfg, agent_cls=_FixAgentDropsAgent)
+
+    assert result.completed_cycles == 1
+    # Initial run + the re-run after the (failed) fix round.
+    assert len(fake_verification_runs.calls) == 2
+    agents = {agent for agent, _p in _FixAgentDropsAgent.sent_all}
+    assert len(agents) == 1  # no fresh agent redid the task
+    prompts = [p for _agent, p in _FixAgentDropsAgent.sent_all]
+    assert "Implement task 8" in prompts[0]
+    assert prompts[1].startswith("# Verification failed")
+    # Same-agent continue was attempted before giving up on the fix round.
+    assert "verification-fix run ended with status=error" in prompts[2]
+    assert prompts[3].startswith("# Update")
+    facts = (project_tree / ".cyclopsctl" / "memory" / "facts.jsonl").read_text(encoding="utf-8")
+    assert "verification-fix agent run failed" in facts
+    assert "still failing" in facts
+
+
+def test_loop_verify_fix_agent_drop_then_green_rerun_counts_as_fixed(
+    project_tree: Path, fake_verification_runs
+):
+    """The agent may have landed the fix before the stream died; the re-run decides."""
+    fake_verification_runs.exit_codes = [1, 0]
+    _FixAgentDropsAgent.sent_all = []
+    cfg = _config(project_tree)
+    result, _sent = _run_one_cycle(project_tree, cfg, agent_cls=_FixAgentDropsAgent)
+
+    assert result.completed_cycles == 1
+    assert len(fake_verification_runs.calls) == 2
+    update_prompts = [p for _a, p in _FixAgentDropsAgent.sent_all if p.startswith("# Update")]
+    assert len(update_prompts) == 1
+    facts = (project_tree / ".cyclopsctl" / "memory" / "facts.jsonl").read_text(encoding="utf-8")
+    assert "passed after 1 fix attempt" in facts
+
+
+def test_loop_verify_fix_agent_drop_respects_on_failure_stop(
+    project_tree: Path, fake_verification_runs
+):
+    """With ``on_failure = "stop"`` the run still ends, but as a verification
+    failure (exit path the operator configured), not as an agent crash."""
+    from cyclopsctl.verification import VerificationFailedError
+
+    fake_verification_runs.exit_codes = [1, 1]
+    cfg = _config(project_tree, verification_on_failure="stop")
+    with pytest.raises(VerificationFailedError):
+        _run_one_cycle(project_tree, cfg, agent_cls=_FixAgentDropsAgent)
+    assert len(fake_verification_runs.calls) == 2
+
+
+def test_describe_verify_fix_failure_reasons():
+    from cyclopsctl.loop import _describe_verify_fix_failure
+    from cyclopsctl.runner import AgentRunError, RunFailureKind
+
+    drop = AgentRunError("x", kind=RunFailureKind.RUN, exit_code=2, phase="verify-fix")
+    assert "infrastructure drop" in _describe_verify_fix_failure(drop)
+    drop.bridge_error_code = "WritableIterable is closed"
+    assert _describe_verify_fix_failure(drop) == "run error: WritableIterable is closed"
+    budget = AgentRunError(
+        "x",
+        kind=RunFailureKind.RUN,
+        exit_code=2,
+        phase="verify-fix",
+        budget_exceeded=True,
+        result_detail="budget exceeded after 120m",
+    )
+    assert _describe_verify_fix_failure(budget) == "budget exceeded after 120m"
 
 
 def test_loop_stops_when_on_failure_stop(project_tree: Path, fake_verification_runs):

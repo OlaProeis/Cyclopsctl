@@ -1,0 +1,343 @@
+"""Targeted coverage for desk integration inside ``cli._run_command``."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+from cyclopsctl.cli import _build_parser, _dispatch_bare_argv_desk, _run_command, main
+from cyclopsctl.loop import RunLoopResult
+
+
+def _run_args(root: Path):
+    report = root / ".cyclopsctl" / "reports"
+    report.mkdir(parents=True)
+    (report / "complexity-report.json").write_text("{}", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text("# Task ID: 1\n", encoding="utf-8")
+    (root / "update-handover-prompt.md").write_text("# update\n", encoding="utf-8")
+    parser = _build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "--project-root",
+            str(root),
+            "--no-env",
+            "--no-state",
+            "--cycles",
+            "1",
+            "--plain",
+            "--dry-run",
+            "--current-handover",
+            "current-handover-prompt.md",
+            "--update-handover",
+            "update-handover-prompt.md",
+        ]
+    )
+    return args, parser
+
+
+def _patch_loaded_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("cyclopsctl.cli.run_preflight", lambda: "test-key")
+    monkeypatch.setattr(
+        "cyclopsctl.cli.run_cycles",
+        lambda *args, **kwargs: RunLoopResult(completed_cycles=0, empty_queue=True),
+    )
+
+
+def test_run_command_desk_integration_call_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    order: list[str] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    def _mark(name: str):
+        def _inner(*_args, **_kwargs):
+            order.append(name)
+            return None
+
+        return _inner
+
+    @contextmanager
+    def _lock(*_args, **_kwargs):
+        order.append("take_run_lock")
+        yield
+
+    def _run_with_result(*_args, **_kwargs):
+        order.append("run_with_result")
+        return 0
+
+    monkeypatch.setattr(
+        "cyclopsctl.desk_run.is_desk_integration_on",
+        lambda *_args, **_kwargs: order.append("is_desk_integration_on") or True,
+    )
+    monkeypatch.setattr(
+        "cyclopsctl.desk_run.generate_run_id",
+        lambda: order.append("generate_run_id") or "abc123",
+    )
+    monkeypatch.setattr("cyclopsctl.desk_run.take_run_lock", _lock)
+    monkeypatch.setattr("cyclopsctl.desk_run.write_registration", _mark("write_registration"))
+    monkeypatch.setattr("cyclopsctl.desk_run.ensure_desk_running", _mark("ensure_desk_running"))
+    monkeypatch.setattr("cyclopsctl.desk_run.start_stop_watcher", _mark("start_stop_watcher"))
+    monkeypatch.setattr(
+        "cyclopsctl.desk_run.install_console_close_handler",
+        _mark("install_console_close_handler"),
+    )
+    monkeypatch.setattr("cyclopsctl.desk_run.run_with_result", _run_with_result)
+    monkeypatch.setattr(
+        "cyclopsctl.interrupt.set_desk_run_result_context",
+        _mark("set_desk_run_result_context"),
+    )
+
+    args, parser = _run_args(tmp_path)
+    assert _run_command(args, parser) == 0
+    assert order == [
+        "is_desk_integration_on",
+        "generate_run_id",
+        "take_run_lock",
+        "write_registration",
+        "ensure_desk_running",
+        "start_stop_watcher",
+        "install_console_close_handler",
+        "set_desk_run_result_context",
+        "run_with_result",
+    ]
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    assert (desk_dir / "runs").is_dir()
+    assert (desk_dir / "results").is_dir()
+    assert (desk_dir / "stop").is_dir()
+
+
+def test_run_command_skips_desk_when_integration_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[str] = []
+
+    def _forbid(name: str):
+        def _inner(*_args, **_kwargs):
+            called.append(name)
+            raise AssertionError(name)
+
+        return _inner
+
+    monkeypatch.setattr(
+        "cyclopsctl.desk_run.is_desk_integration_on",
+        lambda *_args, **_kwargs: False,
+    )
+    monkeypatch.setattr("cyclopsctl.desk_run.take_run_lock", _forbid("take_run_lock"))
+    monkeypatch.setattr("cyclopsctl.desk_run.write_registration", _forbid("write_registration"))
+    monkeypatch.setattr("cyclopsctl.desk_run.ensure_desk_running", _forbid("ensure_desk_running"))
+    monkeypatch.setattr("cyclopsctl.desk_run.run_with_result", _forbid("run_with_result"))
+    _patch_loaded_body(monkeypatch)
+
+    args, parser = _run_args(tmp_path)
+    assert _run_command(args, parser) == 0
+    assert called == []
+    assert not (tmp_path / ".cyclopsctl" / "desk").exists()
+
+
+def test_run_command_continues_when_desk_lock_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned: list[str] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        "cyclopsctl.desk_run.is_desk_integration_on",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr("cyclopsctl.desk_run.generate_run_id", lambda: "abc123")
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("lock busy")
+
+    monkeypatch.setattr("cyclopsctl.desk_run.take_run_lock", _boom)
+    monkeypatch.setattr(
+        "cyclopsctl.desk_run.ensure_desk_running",
+        lambda *_args, **_kwargs: spawned.append("ensure"),
+    )
+    monkeypatch.setattr(
+        "cyclopsctl.desk_run.write_registration",
+        lambda *_args, **_kwargs: spawned.append("write"),
+    )
+    _patch_loaded_body(monkeypatch)
+
+    args, parser = _run_args(tmp_path)
+    assert _run_command(args, parser) == 0
+    assert spawned == []
+
+
+def _write_launch_ready_project(root: Path) -> None:
+    from cyclopsctl.tasks.store import save_tag_tasks, set_current_tag
+
+    (root / "cyclopsctl.toml").write_text("cycles = 1\n", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text("# Task ID: 1\n", encoding="utf-8")
+    (root / "update-handover-prompt.md").write_text("# update\n", encoding="utf-8")
+    (root / "ai-context.md").write_text("# AI context\n", encoding="utf-8")
+    report = root / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(
+        '{"complexityAnalysis": [{"taskId": 1, "complexityScore": 4}]}',
+        encoding="utf-8",
+    )
+    tasks_path = root / ".cyclopsctl" / "tasks" / "tasks.json"
+    tasks_path.parent.mkdir(parents=True, exist_ok=True)
+    save_tag_tasks(
+        tasks_path,
+        [
+            {
+                "id": 1,
+                "title": "Desk entry test",
+                "status": "pending",
+                "priority": "high",
+                "dependencies": [],
+                "subtasks": [],
+            }
+        ],
+        tag="master",
+        merge=False,
+    )
+    set_current_tag(tasks_path.parent / "state.json", "master")
+
+
+def test_bare_cyclopsctl_subprocess_no_tty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_launch_ready_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(_REPO_ROOT / "src")
+    env["CYCLOPSCTL_NO_DESK"] = "1"
+    # PIPE (not DEVNULL): on Windows both handles still report TTY with DEVNULL.
+    result = subprocess.run(
+        [sys.executable, "-m", "cyclopsctl"],
+        input="",
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=30,
+    )
+    if sys.platform == "win32":
+        assert result.returncode == 2
+        assert "requires a terminal" in (result.stderr or "")
+    else:
+        assert result.returncode != 2
+
+
+def test_dispatch_bare_argv_ignores_non_empty() -> None:
+    assert _dispatch_bare_argv_desk(["launch"]) is None
+
+
+def test_dispatch_bare_argv_non_windows_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert _dispatch_bare_argv_desk([]) is None
+
+
+def test_dispatch_bare_argv_requires_tty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    assert _dispatch_bare_argv_desk([]) == 2
+    assert "requires a terminal" in capsys.readouterr().err
+
+
+def test_dispatch_bare_argv_uninitialized_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    assert _dispatch_bare_argv_desk([]) == 1
+    err = capsys.readouterr().err
+    assert "cyclopsctl init" in err
+
+
+def test_dispatch_bare_argv_desk_already_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_launch_ready_project(tmp_path)
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    (desk_dir / "desk.json").write_text('{"pid": 4242}', encoding="utf-8")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("cyclopsctl.tasks.lock.try_lock", lambda *_a, **_k: False)
+    assert _dispatch_bare_argv_desk([]) == 0
+    assert "desk running (pid 4242)" in capsys.readouterr().out
+
+
+def test_dispatch_bare_argv_ide_terminal_spawns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_launch_ready_project(tmp_path)
+    calls: list[str] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("cyclopsctl.tasks.lock.try_lock", lambda *_a, **_k: True)
+    monkeypatch.setattr("cyclopsctl.tasks.lock.release_lock", lambda *_a, **_k: None)
+    monkeypatch.setattr("cyclopsctl.cli.ide_terminal_name", lambda: "Cursor")
+
+    def _ensure(project_root, desk_dir, popen=None):
+        calls.append("ensure")
+        if popen is not None:
+            popen(
+                [sys.executable, "-m", "cyclopsctl.desk", "--project-root", str(project_root)],
+                cwd=str(project_root),
+            )
+
+    monkeypatch.setattr("cyclopsctl.desk_run.ensure_desk_running", _ensure)
+    monkeypatch.setattr(
+        "cyclopsctl.cli.subprocess.Popen",
+        lambda *_a, **_k: MagicMock(pid=9999),
+    )
+
+    assert _dispatch_bare_argv_desk([]) == 0
+    assert calls == ["ensure"]
+    assert "desk spawned (pid 9999)" in capsys.readouterr().out
+
+
+def test_dispatch_bare_argv_standalone_runs_in_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_launch_ready_project(tmp_path)
+    ran: list[Path] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("cyclopsctl.tasks.lock.try_lock", lambda *_a, **_k: True)
+    monkeypatch.setattr("cyclopsctl.tasks.lock.release_lock", lambda *_a, **_k: None)
+    monkeypatch.setattr("cyclopsctl.cli.ide_terminal_name", lambda: None)
+
+    def _run_desk(root: Path, **_kwargs):
+        ran.append(root)
+        return 0
+
+    monkeypatch.setattr("cyclopsctl.desk.run_desk", _run_desk)
+    assert _dispatch_bare_argv_desk([]) == 0
+    assert ran == [tmp_path.resolve()]
+
+
+def test_main_bare_argv_skips_launch_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_launch_ready_project(tmp_path)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("cyclopsctl.cli._dispatch_bare_argv_desk", lambda _argv: 0)
+    monkeypatch.setattr("cyclopsctl.cli._main", lambda _argv: (_ for _ in ()).throw(AssertionError("launch")))
+    monkeypatch.setattr("cyclopsctl.cli._pause_before_exit", lambda _code: None)
+    assert main([]) == 0

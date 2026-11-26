@@ -43,7 +43,8 @@ The recommended user path is **install → init → bootstrap → launch**:
 │   → complexity report + task backfill (no PRD parse)             │
 ├──────────────────────────────────────────────────────────────────┤
 │ LAUNCH / RUN                                                     │
-│   cyclopsctl launch  (default `cyclopsctl` command)          │
+│   cyclopsctl launch  (default off Windows; bare cyclopsctl on  │
+│     Windows → pipeline desk — see runtime/pipeline-desk.md)      │
 │   OR cyclopsctl run --config cyclopsctl.toml --cycles N      │
 │   → doctor preflight, implement → update → verify cycles         │
 └──────────────────────────────────────────────────────────────────┘
@@ -204,7 +205,7 @@ Entry point: `cyclopsctl = cyclopsctl.cli:main` (`pyproject.toml`).
 | `bootstrap` | `cyclopsctl bootstrap`; handover sync from native `tasks show` |
 | `workflow_gen` | `--with-workflow` PRD-aware file generation |
 | `task_selection` | Per-cycle task source resolution |
-| `launcher` | Default `cyclopsctl` / `launch` interactive flow |
+| `launcher` | Interactive `launch`; bare `cyclopsctl` → desk on Windows, `launch` elsewhere |
 | `loop` | Cycle orchestration; empty queue stop; verify after update |
 | `history` | `.cyclopsctl/run-history.json`; cycle-1 handover vs bootstrap selection |
 
@@ -213,7 +214,7 @@ Entry point: `cyclopsctl = cyclopsctl.cli:main` (`pyproject.toml`).
 ## CLI surface
 
 ```bash
-cyclopsctl                    # default: launch
+cyclopsctl                    # Windows bare argv: pipeline desk; else → launch
 cyclopsctl launch             # preflight + menu → run
 cyclopsctl init               # scaffold config + workflow stubs
 cyclopsctl bootstrap          # PRD → tasks → complexity → handover sync
@@ -268,7 +269,7 @@ Reads `.cyclopsctl/reports/complexity-report.json` (read-only). Maps parent `tas
 |-------|-------|
 | 1–5 | Composer (`composer_tier`: standard/fast) |
 | 6–8 | Grok 4.7 (`grok_tier`: standard/fast; default standard) |
-| 9–10 | Fable 5.1 **high thinking** (not Max Mode) |
+| 9–10 | Fable 5.2 **high thinking** (not Max Mode) |
 
 Optional **`[routing]`** TOML: score bands, `composer_tier`, `grok_tier`, `fable_enabled`, `opus_enabled`, `rules_file`, fallbacks. See [`docs/runtime/model-routing.md`](../runtime/model-routing.md).
 
@@ -364,4 +365,4 @@ The built system can:
 - Preflight via `cyclopsctl doctor`; Rich dashboard + plain log mode
 - Graceful Ctrl+C with exit 130; Windows SDK bridge bootstrap
 
-Full product spec: `prd.md`. Module-level docs: `docs/index.md`. User-facing overview: `README.md`.
+Full product spec: `docs/archive/prd.md`. Module-level docs: `docs/index.md`. User-facing overview: `README.md`.

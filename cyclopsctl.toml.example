@@ -237,13 +237,15 @@ strict_handover = false
 # Cursor cloud agent executor (optional). Tasks with executor: "cloud" run on
 # Cursor-hosted Ubuntu machines instead of the local agent. Cloud agents are
 # billed by Cursor as usage; see docs/archive/prd-cloud-executor.md.
-#   enabled:          run cloud tasks when true ("configured" means enabled = true)
+#   enabled:          run cloud tasks when true ("configured" means enabled = true).
+#                     Answering yes or passing --mark-cloud writes enabled = true.
+#                     enabled = false is a pause for cloud tasks already in the queue.
 #   mark_tasks:       when false, a later replan cannot add executor: "cloud" tasks.
 #                     Parse-time marking follows the PRD scan (see prd.example.md):
 #                     a plain PRD never marks cloud tasks. --mark-cloud or answering
-#                     yes records them; that still does not set enabled.
+#                     yes records them and turns enabled on.
 #   max_tasks:        cap on non-done cloud tasks per tag (0 allows none)
-#   model:            Cursor cloud model id (blank = Cursor default)
+#   model:            Cursor cloud model id (blank = Grok 4.7 high)
 #   timeout_seconds:  wall clock for one cloud attempt before cancel
 #   poll_seconds:     how often cyclopsctl polls the remote run status
 [cloud]

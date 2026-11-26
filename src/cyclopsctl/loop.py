@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import sys
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from typing import Any
 
 from pathlib import Path
 
@@ -31,6 +32,15 @@ from cyclopsctl.prompt import (
     snapshot_handover,
 )
 from cyclopsctl.interrupt import RunInterruptController, RunInterruptedError
+from cyclopsctl.phase_exit import (
+    EXIT_CLOUD_TASKS_HELD,
+    PhaseRunStop,
+    format_held_cloud_task_line,
+    phase_run_stop_from_evaluation,
+    phase_run_stop_from_gate_hold,
+    phase_run_stop_from_step_limit,
+    phase_run_stop_from_stuck,
+)
 from cyclopsctl.logging import CycleLogRecord, CycleLogger, DEFAULT_CYCLE_LOGGER
 from cyclopsctl.routing import ModelRouter, RoutingDecision
 from cyclopsctl.session import CycleSession
@@ -64,15 +74,20 @@ from cyclopsctl.task_selection import (
 )
 from cyclopsctl.memory import FactsSnapshot
 from cyclopsctl.runner import (
+    INSTANT_FAILURE_BACKOFF_SECONDS,
     AgentRunError,
     RunFailureKind,
     SendRunResult,
+    is_empty_detail_run_failure,
     retry_delay_seconds,
     should_retry_transient_failure,
     should_retry_with_composer_after_opus_failure,
 )
 from cyclopsctl.sdk_bridge import active_managed_bridge, recover_managed_bridge
+from cyclopsctl.host import wait_for_memory_headroom as _wait_for_memory_headroom
 from cyclopsctl.state import RunStateStatus, RunStateTracker, recover_stale_running_state
+
+CLOUD_CYCLE_MODEL_ID = "cloud"
 from cyclopsctl.git_summary import (
     WorktreeFingerprint,
     capture_cycle_git_diff_summary,
@@ -86,7 +101,7 @@ from cyclopsctl.verification import (
     VerificationResult,
     build_verification_fix_prompt,
     run_verification_command,
-    verification_log_path,
+    unique_verification_log_path,
 )
 from cyclopsctl.verify import (
     HandoverVerificationError,
@@ -96,6 +111,12 @@ from cyclopsctl.verify import (
     read_post_update_snapshot,
     verify_ai_context_after_update,
     verify_handover_advanced,
+)
+from cyclopsctl.phases.agent_guard import (
+    PhaseFilesGuardResult,
+    PhaseFilesSnapshot,
+    capture_phase_files_snapshot,
+    guard_phase_files_after_agent_activity,
 )
 
 logger = logging.getLogger(__name__)
@@ -127,6 +148,41 @@ class CycleOutcome:
     verification_result: str
     duration_seconds: float
     git_diff_summary: str | None = None
+    verification_detail: str = ""
+
+
+@dataclass
+class CloudCycleContext:
+    """Inputs for one cloud cycle. ``cloud_sdk`` overrides ``CloudSdk.real`` in tests."""
+
+    config: CyclopsctlConfig
+    cloud_sdk: Any = None
+    api_key: str | None = None
+    log: CycleLogger | None = None
+    cycle_number: int = 1
+    get_next_task_fn: GetNextTaskFn | None = None
+    exclude_task_ids: set[int] | None = None
+    clock: Callable[[], float] | None = None
+    sleep_fn: SleepFn | None = None
+    state_tracker: RunStateTracker | None = None
+    interrupt: RunInterruptController | None = None
+
+
+@dataclass(frozen=True)
+class CloudCycleResult:
+    """Cloud attempt plus the cycle summary. Failures keep the executor outcome."""
+
+    outcome: Any
+    cycle: CycleOutcome
+
+
+@dataclass(frozen=True)
+class HeldTask:
+    """In-memory cloud hold for the rest of one cyclopsctl run."""
+
+    task_id: int
+    reason: str
+    advice: str
 
 
 @dataclass
@@ -139,6 +195,15 @@ class RunLoopResult:
     empty_queue: bool = False
     empty_queue_tag: str | None = None
     dry_run: bool = False
+    dry_run_gate_id: str | None = None
+    # Set when the loop stops on a gate or stuck replan.
+    phase_stop: str | None = None
+    phase_stop_exit: int | None = None
+    phase_run_stop: PhaseRunStop | None = None
+    # Latest cloud precondition or remote failure, unchanged for a later hold.
+    cloud_outcome: Any = None
+    # Cloud tasks held after precondition or remote failure (not persisted between runs).
+    held: dict[int, HeldTask] = field(default_factory=dict)
 
 
 def _resolve_router(
@@ -587,6 +652,12 @@ def _run_orchestrator_verification(
     ``[verification] max_fix_attempts`` targeted fix follow-ups; a suite that
     is still red afterwards either stops the run (``on_failure = "stop"``) or
     is recorded as a runtime fact and the cycle continues.
+
+    A fix follow-up whose agent run fails (bridge stream drop, budget breach,
+    backend refusal) is absorbed the same way as a fix that did not help: the
+    suite is re-run and ``on_failure`` decides. Only an operator interrupt
+    propagates. The implementation itself is already finished on disk, so an
+    ``AgentRunError`` here must never end the run with exit code 2.
     """
     verification = config.verification
     if not verification.due(cycle_number):
@@ -618,16 +689,20 @@ def _run_orchestrator_verification(
         return interrupt is not None and interrupt.stop_requested
 
     def _run(attempt: int) -> VerificationResult:
-        log_path = verification_log_path(config.project_root, cycle_number, attempt=attempt)
+        # A retried cycle must not overwrite the previous attempt's log: the
+        # first run's output is exactly what explains why the retry happened.
+        log_path = unique_verification_log_path(
+            config.project_root, cycle_number, attempt=attempt
+        )
         _persist("verification running" if attempt == 0 else f"verification re-run {attempt}")
-        log.log_warning(
-            "Running project verification (cyclopsctl-owned)",
+        log.log_suite_start(
             cycle_number=cycle_number,
             command=command,
             attempt=attempt,
+            log_path=log_path,
             timeout_minutes=verification.timeout_minutes,
-            log_path=str(log_path),
         )
+        started = time.monotonic()
         result = run_verification_command(
             command,
             project_root=config.project_root,
@@ -644,12 +719,13 @@ def _run_orchestrator_verification(
             agent_id=impl.agent_id,
             run_id=impl.run_id,
         )
-        log.log_warning(
-            "Verification passed" if result.passed else "Verification failed",
+        log.log_suite_result(
             cycle_number=cycle_number,
             attempt=attempt,
+            passed=result.passed,
             detail=result.describe(),
-            log_path=str(result.log_path) if result.log_path else None,
+            log_path=result.log_path or log_path,
+            elapsed_seconds=time.monotonic() - started,
         )
         return result
 
@@ -670,9 +746,48 @@ def _run_orchestrator_verification(
         if interrupt is not None:
             interrupt.set_active_session(session)
         try:
-            fix = session.run_followup(
+            fix = session.run_verify_fix(
                 _agent_prompt(config, prompt, attach_ai_context=False),
-                phase="verify-fix",
+            )
+        except AgentRunError as fix_exc:
+            if fix_exc.interrupted:
+                raise
+            # The implementation is finished and on disk; only the optional
+            # fix round died (bridge stream drop, budget, backend refusal).
+            # Ending the whole run here would discard a completed task over a
+            # best-effort follow-up, so treat it like a fix that did not help:
+            # re-run the suite to see what state the agent left, then apply
+            # [verification] on_failure as usual.
+            fix = SendRunResult(
+                agent_id=fix_exc.agent_id or impl.agent_id,
+                run_id=fix_exc.run_id or "",
+                status="cancelled" if fix_exc.budget_exceeded else "error",
+                result=fix_exc.result_detail or "",
+            )
+            reason = _describe_verify_fix_failure(fix_exc)
+            log.log_warning(
+                "Verification fix agent run failed; cyclopsctl keeps the cycle going "
+                "and re-runs the suite to record the state the agent left behind.",
+                cycle_number=cycle_number,
+                task_id=task.numeric_id,
+                attempt=attempt,
+                max_attempts=max_fix,
+                reason=reason,
+                agent_id=fix_exc.agent_id,
+                run_id=fix_exc.run_id,
+                same_agent_continued=fix_exc.same_agent_continued,
+                instant_retries=fix_exc.instant_retries,
+            )
+            _record_runtime_fact(
+                config,
+                task_id=task.numeric_id,
+                text=(
+                    f"Task {task.numeric_id}: the verification-fix agent run failed "
+                    f"({reason}) in fix attempt {attempt}/{max_fix}; cyclopsctl "
+                    "continued the cycle. Long fix rounds that re-run the full suite "
+                    "are the usual cause; keep fix tests targeted."
+                ),
+                extra_tags=("verification", "drop"),
             )
         finally:
             if interrupt is not None:
@@ -684,6 +799,13 @@ def _run_orchestrator_verification(
             agent_id=fix.agent_id,
             run_id=fix.run_id,
             status=fix.status,
+        )
+        _raise_if_interrupted(
+            interrupt,
+            cycle_number=cycle_number,
+            phase="verify-fix",
+            agent_id=fix.agent_id,
+            run_id=fix.run_id,
         )
         result = _run(attempt)
         if result.passed:
@@ -865,6 +987,7 @@ def _run_single_cycle(
         config.update_handover,
         allow_missing=False,
     )
+    phase_files_at_start = capture_phase_files_snapshot(config.project_root)
     log.log_cycle_start(
         cycle_number=cycle_number,
         total_cycles=config.cycles,
@@ -894,6 +1017,13 @@ def _run_single_cycle(
             aligned=aligned,
             timestamp=started_at,
         )
+        if _task_is_cloud(config, selected_task):
+            _report_cloud_dry_run(
+                config,
+                selected_task,
+                log,
+                cycle_number=cycle_number,
+            )
         completed_at = datetime.now(timezone.utc)
         duration_seconds = max(0.0, (completed_at - started_at).total_seconds())
         git_diff_summary = None
@@ -948,6 +1078,11 @@ def _run_single_cycle(
     _mark_task_in_progress(
         config,
         task=selected_task,
+        log=log,
+        cycle_number=cycle_number,
+    )
+    _record_protected_hashes_at_cycle_start(
+        config,
         log=log,
         cycle_number=cycle_number,
     )
@@ -1006,8 +1141,20 @@ def _run_single_cycle(
                     "handover file(s); cyclopsctl restored them. Implementation agents "
                     "must never touch current-handover-prompt.md or update-handover-prompt.md."
                 ),
-                extra_tags=("handover",),
-            )
+                    extra_tags=("handover",),
+                )
+
+        phase_guard_impl = guard_phase_files_after_agent_activity(
+            config.project_root,
+            phase_files_at_start,
+        )
+        _log_phase_files_guard(
+            log=log,
+            cycle_number=cycle_number,
+            task_id=selected_task.numeric_id,
+            phase="implementation",
+            result=phase_guard_impl,
+        )
 
         log.log_run_complete(
             cycle_number=cycle_number,
@@ -1096,32 +1243,50 @@ def _run_single_cycle(
                 # bookkeeping agent overran. Cyclopsctl does the bookkeeping
                 # itself instead of throwing the whole task away.
                 update_degraded = True
+                failure_reason = _describe_update_failure(update_exc)
                 update = SendRunResult(
                     agent_id=update_exc.agent_id or impl.agent_id,
                     run_id=update_exc.run_id or "",
-                    status="cancelled",
+                    status="cancelled" if update_exc.budget_exceeded else "error",
                     result=update_exc.result_detail or "",
                 )
                 log.log_warning(
-                    "Update phase exceeded its budget; cyclopsctl is finishing the "
-                    "bookkeeping itself (set-status done, next handover). Docs and "
-                    "facts for this task were not written by the agent.",
+                    (
+                        "Update phase exceeded its budget; "
+                        if update_exc.budget_exceeded
+                        else "Update phase run failed before finishing; "
+                    )
+                    + "cyclopsctl is finishing the bookkeeping itself (set-status done, "
+                    "next handover). Docs and facts for this task were not written by "
+                    "the agent.",
                     cycle_number=cycle_number,
                     task_id=selected_task.numeric_id,
-                    result_detail=update_exc.result_detail,
+                    reason=failure_reason,
                     agent_id=update_exc.agent_id,
                     run_id=update_exc.run_id,
+                    instant_retries=update_exc.instant_retries,
                 )
+                if update_exc.budget_exceeded:
+                    fact_text = (
+                        f"Task {selected_task.numeric_id}: the update phase was cancelled "
+                        f"({failure_reason}); cyclopsctl marked the task done and wrote the "
+                        "next handover. The update phase is bookkeeping only: never run "
+                        "tests or builds there."
+                    )
+                    fact_tags: tuple[str, ...] = ("budget", "update")
+                else:
+                    fact_text = (
+                        f"Task {selected_task.numeric_id}: the update-phase agent run failed "
+                        f"({failure_reason}); cyclopsctl marked the task done and wrote the "
+                        "next handover. Docs/facts for this task may be missing - check "
+                        "docs/index.md and ai-context.md when touching the same area."
+                    )
+                    fact_tags = ("infrastructure", "update")
                 _record_runtime_fact(
                     config,
                     task_id=selected_task.numeric_id,
-                    text=(
-                        f"Task {selected_task.numeric_id}: the update phase was cancelled "
-                        f"({update_exc.result_detail}); cyclopsctl marked the task done and "
-                        "wrote the next handover. The update phase is bookkeeping only: "
-                        "never run tests or builds there."
-                    ),
-                    extra_tags=("budget", "update"),
+                    text=fact_text,
+                    extra_tags=fact_tags,
                 )
             _raise_if_interrupted(
                 interrupt,
@@ -1143,6 +1308,18 @@ def _run_single_cycle(
         finally:
             if interrupt is not None:
                 interrupt.set_active_session(None)
+
+        phase_guard_update = guard_phase_files_after_agent_activity(
+            config.project_root,
+            phase_files_at_start,
+        )
+        _log_phase_files_guard(
+            log=log,
+            cycle_number=cycle_number,
+            task_id=selected_task.numeric_id,
+            phase="update",
+            result=phase_guard_update,
+        )
 
         log.log_run_complete(
             cycle_number=cycle_number,
@@ -1198,14 +1375,22 @@ def _run_single_cycle(
             handover_path=config.current_handover,
         )
         if written_task_id is None and list_pending_fn is not None:
-            # ``# Task ID: 0`` means "phase complete". Refuse it while runnable
-            # work remains behind the excluded frontier.
-            _raise_if_queue_blocked(
-                config,
-                lookup=NextTaskLookup.empty(tag=config.tag),
-                resume_exclude=write_exclude,
-                raw_list_pending=list_pending_fn,
-            )
+            # ``# Task ID: 0`` is a finished queue only when no phase gate is
+            # still holding work. Runnable pending tasks are still an error.
+            # Deferred tasks parked by a failed gate are not a finished queue;
+            # when a gate still holds the queue, the next resolve runs gate steps.
+            from cyclopsctl.phases.selection import load_phase_queue_hold
+
+            if (
+                load_phase_queue_hold(config.project_root, config.tag) is None
+                and not _exclude_holds_pending_cloud_task(config, write_exclude)
+            ):
+                _raise_if_queue_blocked(
+                    config,
+                    lookup=NextTaskLookup.empty(tag=config.tag),
+                    resume_exclude=write_exclude,
+                    raw_list_pending=list_pending_fn,
+                )
 
         after = read_post_update_snapshot(config.current_handover)
         log.log_handover_snapshot(
@@ -1347,71 +1532,12 @@ _BRIDGE_CONNECT_FAILURE_HINTS = (
 # third fresh agent would start a third build on the same box.
 MAX_BRIDGE_DEATHS_PER_CYCLE = 2
 
-# Retry after a bridge death waits until this much of physical RAM is free
-# again (the orphaned build tree has been killed and its pages reclaimed).
-MEMORY_HEADROOM_MIN_FRACTION = 0.25
-MEMORY_HEADROOM_MAX_WAIT_SECONDS = 300.0
-MEMORY_HEADROOM_POLL_SECONDS = 5.0
-
-
 def _is_bridge_connect_failure(exc: AgentRunError) -> bool:
     """Whether the failure is the local bridge refusing/dropping connections."""
     message = str(exc).lower()
     if "bridge request failed" not in message:
         return False
     return any(hint in message for hint in _BRIDGE_CONNECT_FAILURE_HINTS)
-
-
-def _wait_for_memory_headroom(
-    *,
-    log: CycleLogger,
-    cycle_number: int,
-    sleep_fn: SleepFn,
-    min_fraction: float = MEMORY_HEADROOM_MIN_FRACTION,
-    max_wait_seconds: float = MEMORY_HEADROOM_MAX_WAIT_SECONDS,
-    poll_seconds: float = MEMORY_HEADROOM_POLL_SECONDS,
-) -> bool:
-    """Block until free RAM is above ``min_fraction`` or the wait times out.
-
-    Returns ``True`` when headroom was reached (or cannot be measured, in which
-    case pressure is never assumed) and ``False`` on timeout.
-    """
-    from cyclopsctl.host import memory_status
-
-    waited = 0.0
-    while True:
-        status = memory_status()
-        if status is None:
-            return True
-        if status.available_fraction >= min_fraction:
-            if waited > 0:
-                log.log_warning(
-                    "Memory headroom recovered; resuming retry",
-                    cycle_number=cycle_number,
-                    available_gb=round(status.available_gb, 1),
-                    waited_seconds=int(waited),
-                )
-            return True
-        if waited >= max_wait_seconds:
-            log.log_warning(
-                "Memory headroom did not recover within the wait budget",
-                cycle_number=cycle_number,
-                available_gb=round(status.available_gb, 1),
-                total_gb=round(status.total_gb, 1),
-                waited_seconds=int(waited),
-            )
-            return False
-        if waited == 0:
-            log.log_warning(
-                "Host is low on memory after the agent run dropped; waiting for "
-                "headroom before retrying",
-                cycle_number=cycle_number,
-                available_gb=round(status.available_gb, 1),
-                total_gb=round(status.total_gb, 1),
-                min_free_fraction=min_fraction,
-            )
-        sleep_fn(poll_seconds)
-        waited += poll_seconds
 
 
 def _host_pressure_error(exc: AgentRunError, *, deaths: int) -> AgentRunError:
@@ -1438,7 +1564,12 @@ def _host_pressure_error(exc: AgentRunError, *, deaths: int) -> AgentRunError:
         budget_exceeded=exc.budget_exceeded,
         interrupted=exc.interrupted,
         work_in_progress=exc.work_in_progress,
+        bridge_error_code=exc.bridge_error_code,
+        run_duration_seconds=exc.run_duration_seconds,
+        activity_seen=exc.activity_seen,
     )
+    wrapped.instant_retries = exc.instant_retries
+    wrapped.is_host_pressure = True
     wrapped.__cause__ = exc
     return wrapped
 
@@ -1655,6 +1786,51 @@ def _validate_first_prompt_when_required(
     )
 
 
+def _log_run_queue_capabilities(
+    config: CyclopsctlConfig,
+    log: CycleLogger,
+    *,
+    active_tag: str | None,
+) -> None:
+    """Best-effort queue capability line at run start (never stops the run)."""
+    if config.dry_run or not active_tag:
+        return
+    try:
+        from cyclopsctl.capabilities import (
+            check_queue_capabilities,
+            format_capabilities,
+            report_queue_capabilities_line,
+        )
+        from cyclopsctl.console import print_operator_line
+        from cyclopsctl.tasks.store import TaskStore
+
+        store = TaskStore(config.project_root)
+        caps = check_queue_capabilities(
+            store, active_tag, config, config.project_root
+        )
+        report_queue_capabilities_line(
+            caps,
+            console=print_operator_line,
+            log_info=log._logger.info,
+        )
+        line = format_capabilities(caps)
+        needs_attention = caps.cloud_tasks > 0 and (
+            not caps.cloud_configured
+            or (
+                caps.cloud_tasks_needing_repo > 0
+                and caps.has_origin_remote is False
+            )
+        )
+        note = getattr(log, "note_run_warning", None)
+        if line and needs_attention and callable(note):
+            note(line)
+    except Exception:
+        logging.getLogger(__name__).debug(
+            "Queue capability check failed; continuing run",
+            exc_info=True,
+        )
+
+
 def _log_startup_resolution(
     log: CycleLogger,
     resolution: StartupResolution,
@@ -1707,12 +1883,103 @@ def _log_startup_resolution(
 def _should_degrade_update_breach(exc: AgentRunError) -> bool:
     """Whether an update-phase failure can be absorbed by orchestrator bookkeeping.
 
-    Only a budget cancellation qualifies: the implementation already finished,
-    and the update agent merely ran out of time (typically by re-running a
-    test suite it was told not to run). Interrupts and real run failures still
-    propagate.
+    The implementation is already finished and on disk, and the update phase
+    is bookkeeping cyclopsctl can do itself. Two failures qualify:
+
+    - a budget cancellation (the update agent ran out of time, typically by
+      re-running a test suite it was told not to run);
+    - an empty-detail run error, i.e. an infrastructure drop or a backend
+      refusal ("Authentication error ...") that the session's in-place
+      resends and same-agent continue could not get past. Ending the whole
+      run there would throw away a verified implementation over bookkeeping.
+
+    Interrupts and failures the SDK explains (``result_detail``) propagate.
     """
-    return exc.budget_exceeded and not exc.interrupted
+    if exc.interrupted:
+        return False
+    if exc.budget_exceeded:
+        return True
+    return is_empty_detail_run_failure(exc)
+
+
+def _describe_update_failure(exc: AgentRunError) -> str:
+    if exc.budget_exceeded:
+        return exc.result_detail or "budget exceeded"
+    if exc.bridge_error_code:
+        return f"run error: {exc.bridge_error_code}"
+    return "run error with no SDK detail (infrastructure drop)"
+
+
+def _describe_verify_fix_failure(exc: AgentRunError) -> str:
+    """One-line reason for a verify-fix agent failure (log line and runtime fact)."""
+    if exc.budget_exceeded:
+        return exc.result_detail or "budget exceeded"
+    if exc.result_detail:
+        return f"run error: {exc.result_detail}"
+    if exc.bridge_error_code:
+        return f"run error: {exc.bridge_error_code}"
+    if exc.kind == RunFailureKind.STARTUP:
+        return f"send/wait failed: {exc}"
+    return "run error with no SDK detail (infrastructure drop)"
+
+
+def _record_protected_hashes_at_cycle_start(
+    config: CyclopsctlConfig,
+    *,
+    log: CycleLogger,
+    cycle_number: int,
+) -> None:
+    """Snapshot protected-file digests when phased gates are configured."""
+    from cyclopsctl.phases.definitions import load_phases_definitions
+    from cyclopsctl.phases.protected import record_protected_hashes_at_cycle_start
+    from cyclopsctl.phases.state import load_phase_state, resolve_phase_state_path, save_phase_state
+
+    tag = config.tag or "master"
+    try:
+        phases_config = load_phases_definitions(config.project_root, tag)
+    except Exception as exc:
+        log.log_warning(
+            "Could not load phases definitions at cycle start",
+            cycle_number=cycle_number,
+            error=str(exc),
+        )
+        return
+    if phases_config is None:
+        return
+    path = resolve_phase_state_path(config.project_root)
+    tag_state = load_phase_state(path, tag)
+    if not record_protected_hashes_at_cycle_start(config.project_root, phases_config, tag_state):
+        return
+    try:
+        save_phase_state(path, tag_state)
+    except Exception as exc:
+        log.log_warning(
+            "Could not persist protected-file hashes at cycle start",
+            cycle_number=cycle_number,
+            error=str(exc),
+        )
+
+
+def _log_phase_files_guard(
+    *,
+    log: CycleLogger,
+    cycle_number: int,
+    task_id: int,
+    phase: str,
+    result: PhaseFilesGuardResult,
+) -> None:
+    if not (result.phases_modified or result.phase_state_modified):
+        return
+    log.log_warning(
+        f"Restored phase JSON file(s) modified during {phase}",
+        cycle_number=cycle_number,
+        task_id=task_id,
+        phase=phase,
+        phases_modified=result.phases_modified,
+        phase_state_modified=result.phase_state_modified,
+        phases_restored=result.phases_restored,
+        phase_state_restored=result.phase_state_restored,
+    )
 
 
 def _mark_task_in_progress(
@@ -1776,6 +2043,7 @@ def _reconcile_task_status_after_update(
         return
     status = (lookup.task.status or "").strip()
     if status == DONE_STATUS:
+        _reset_stuck_replans_after_done(config, lookup.task, log=log, cycle_number=cycle_number)
         return
 
     message = (
@@ -1804,6 +2072,39 @@ def _reconcile_task_status_after_update(
         task_status=status,
         auto_set_done=True,
     )
+    _reset_stuck_replans_after_done(config, lookup.task, log=log, cycle_number=cycle_number)
+
+
+def _reset_stuck_replans_after_done(
+    config: CyclopsctlConfig,
+    task_detail: object,
+    *,
+    log: CycleLogger,
+    cycle_number: int,
+) -> None:
+    """Zero the phase stuck-replan counter once a task in that phase is done."""
+    phase_name = getattr(task_detail, "phase", None)
+    tag = (config.tag or "").strip()
+    if not tag or not isinstance(phase_name, str) or not phase_name.strip():
+        return
+    from cyclopsctl.phases.replan_stuck import reset_stuck_replans_for_phase
+    from cyclopsctl.phases.state import PhaseStateError
+
+    try:
+        reset_stuck_replans_for_phase(
+            config.project_root,
+            tag=tag,
+            phase=phase_name.strip(),
+        )
+    except (OSError, PhaseStateError) as exc:
+        numeric = getattr(task_detail, "numeric_id", None)
+        log.log_warning(
+            "Could not reset stuck replan counter after task became done",
+            cycle_number=cycle_number,
+            task_id=numeric,
+            phase=phase_name.strip(),
+            error=str(exc),
+        )
 
 
 def _persist_run_history_after_failure(
@@ -1994,6 +2295,38 @@ def _remaining_runnable_ids(
     return tuple(sorted(ids))
 
 
+def _exclude_holds_pending_cloud_task(
+    config: CyclopsctlConfig,
+    exclude: set[int],
+) -> bool:
+    """True when ``exclude`` contains a still-pending cloud task.
+
+    A held cloud task stays pending. Later tasks that depend on it are not a
+    deadlock: the run should stop with exit 6 instead of ``TaskQueueBlockedError``.
+    """
+    if not exclude:
+        return False
+    try:
+        from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR
+        from cyclopsctl.tasks.store import TaskStore
+
+        tasks = TaskStore(config.project_root).load_tag_tasks(config.tag or "")
+    except (TaskStoreError, OSError, ValueError):
+        return False
+    for task in tasks:
+        if task.get("executor") != CLOUD_EXECUTOR:
+            continue
+        status = str(task.get("status", "pending")).strip().lower()
+        if status in {"done", "cancelled"}:
+            continue
+        raw_id = task.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+            continue
+        if raw_id in exclude:
+            return True
+    return False
+
+
 def _raise_if_queue_blocked(
     config: CyclopsctlConfig,
     *,
@@ -2082,6 +2415,1391 @@ def _resolve_runnable_task(
         return lookup, skipped, dropped
 
 
+_MAX_PHASE_STEPS_PER_RUN = 32
+_PhaseIdleAction = str  # "retry" selects again; "stop" means the run already finished
+
+
+def _load_task_record(config: CyclopsctlConfig, task_id: int) -> dict[str, Any] | None:
+    """Return the stored task dict for ``task_id`` on the active tag."""
+    from cyclopsctl.tasks.store import TaskStore
+
+    try:
+        store = TaskStore(config.project_root)
+        tag = config.tag or store.current_tag()
+        records = store.load_tag_tasks(tag)
+    except (TaskStoreError, OSError, ValueError):
+        return None
+    for record in records:
+        raw_id = record.get("id")
+        if raw_id == task_id or (isinstance(raw_id, str) and raw_id.isdigit() and int(raw_id) == task_id):
+            return record
+    return None
+
+
+def _task_is_cloud(config: CyclopsctlConfig, task: NextTaskResult) -> bool:
+    from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR
+
+    record = _load_task_record(config, task.numeric_id)
+    if record is None:
+        return False
+    return record.get("executor") == CLOUD_EXECUTOR
+
+
+def _report_cloud_dry_run(
+    config: CyclopsctlConfig,
+    task: NextTaskResult,
+    log: CycleLogger,
+    *,
+    cycle_number: int,
+) -> None:
+    """Log cloud executor dry-run lines without SDK calls or cloud on-disk writes."""
+    from cyclopsctl.cloud_executor import (
+        CloudPaths,
+        format_precondition_check,
+        format_precondition_summary,
+        list_precondition_checks,
+        load_record,
+    )
+    from cyclopsctl.console import print_operator_line
+    from cyclopsctl.tasks.store import TaskStore
+
+    store_record = _load_task_record(config, task.numeric_id) or {}
+    checks = list_precondition_checks(store_record, config.cloud, config.project_root)
+
+    lines = [
+        "executor: cloud",
+        format_precondition_summary(checks),
+    ]
+    for check in checks:
+        state = "ok" if check.ok else "failed"
+        lines.append(f"check {state}: {format_precondition_check(check)}")
+
+    tag = config.tag or ""
+    if not tag:
+        tag = TaskStore(config.project_root).current_tag()
+    paths = CloudPaths(project_root=config.project_root, tag=tag)
+    cloud_record = load_record(config.project_root / paths.record_path(task.numeric_id))
+    if (
+        cloud_record is not None
+        and cloud_record.is_open_attempt()
+        and cloud_record.run_id.strip()
+    ):
+        lines.append(f"would reattach run {cloud_record.run_id}")
+
+    for line in lines:
+        message = f"[cycle {cycle_number}/{config.cycles}] dry-run {line}"
+        print_operator_line(message)
+        log._logger.info(message)
+
+
+def _cloud_sdk_for_cycle(ctx: CloudCycleContext) -> Any:
+    if ctx.cloud_sdk is not None:
+        return ctx.cloud_sdk
+    from cyclopsctl.cloud_executor import CloudSdk
+
+    # Disabled cloud returns PreconditionFailure before any SDK call. Building a
+    # bridge Client here would fail runs that only need the startup log.
+    if not ctx.config.cloud.is_configured():
+        def _unavailable(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("cloud executor is not enabled")
+
+        return CloudSdk(
+            create_agent=_unavailable,
+            send=_unavailable,
+            get_run=_unavailable,
+            cancel_run=_unavailable,
+            resume_agent=_unavailable,
+            list_runs=_unavailable,
+        )
+
+    from cursor_sdk import _client as sdk_client
+
+    client = getattr(sdk_client, "_DEFAULT_CLIENT", None)
+    if client is None:
+        from cursor_sdk import Client
+
+        client = Client(api_key=ctx.api_key) if ctx.api_key else Client()
+    return CloudSdk.real(client)
+
+
+def _result_path_for_task(record: Mapping[str, Any], *, tag: str, task_id: int) -> str:
+    from cyclopsctl.tasks.cloud_fields import default_result_path
+
+    raw = record.get("resultPath")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return default_result_path(tag, task_id)
+
+
+def _cloud_failure_hold_details(outcome: Any) -> tuple[str, str] | None:
+    from cyclopsctl.cloud_executor import CloudOutcome, PreconditionFailure
+
+    if isinstance(outcome, PreconditionFailure):
+        return outcome.reason, outcome.advice
+    if isinstance(outcome, CloudOutcome) and outcome.kind == "remote_failure":
+        error = (outcome.error or outcome.kind).strip()
+        return error or outcome.kind, ""
+    return None
+
+
+def _write_cloud_precondition_last_error(
+    config: CyclopsctlConfig,
+    *,
+    tag: str,
+    task_id: int,
+    error: str,
+) -> None:
+    from cyclopsctl.cloud_executor import CloudPaths, CloudTaskRecord, load_record, save_record
+
+    paths = CloudPaths(project_root=config.project_root, tag=tag)
+    record_path = config.project_root / paths.record_path(task_id)
+    record = load_record(record_path) or CloudTaskRecord()
+    record.last_error = error
+    save_record(record_path, record)
+
+
+def _hold_failed_cloud_task(
+    config: CyclopsctlConfig,
+    *,
+    task: NextTaskResult,
+    outcome: Any,
+    held: dict[int, HeldTask],
+    resume_exclude: set[int],
+    log: CycleLogger,
+    cycle_number: int,
+) -> None:
+    """Revert a failed cloud attempt to pending and exclude the task for this run."""
+    details = _cloud_failure_hold_details(outcome)
+    if details is None:
+        return
+
+    reason, advice = details
+    from cyclopsctl.cloud_executor import CloudOutcome, PreconditionFailure
+    from cyclopsctl.tasks.store import TaskStore
+
+    store_tag = config.tag or ""
+    try:
+        store = TaskStore(config.project_root)
+        if not store_tag:
+            store_tag = store.current_tag()
+    except (TaskStoreError, OSError, ValueError):
+        store_tag = config.tag or ""
+
+    try:
+        set_task_status(config.project_root, task.task_id, "pending", tag=config.tag)
+    except (TasksCliError, TaskStoreError) as exc:
+        log.log_warning(
+            "Could not reset held cloud task to pending",
+            cycle_number=cycle_number,
+            task_id=task.numeric_id,
+            error=str(exc),
+        )
+
+    if isinstance(outcome, PreconditionFailure):
+        _write_cloud_precondition_last_error(
+            config,
+            tag=store_tag,
+            task_id=task.numeric_id,
+            error=reason,
+        )
+
+    if isinstance(outcome, CloudOutcome) and outcome.kind == "remote_failure":
+        fact = (outcome.error or outcome.kind).strip() or outcome.kind
+        _record_runtime_fact(
+            config,
+            task_id=task.numeric_id,
+            text=f"cloud task {task.numeric_id} remote failure: {fact}",
+            extra_tags=("cloud",),
+        )
+
+    held[task.numeric_id] = HeldTask(
+        task_id=task.numeric_id,
+        reason=reason,
+        advice=advice,
+    )
+    resume_exclude.add(task.numeric_id)
+    message = f"task {task.numeric_id} held: {reason}"
+    if advice:
+        message = f"{message}; {advice}"
+    log.log_warning(
+        message,
+        cycle_number=cycle_number,
+        task_id=task.numeric_id,
+        hold_reason=reason,
+        hold_advice=advice,
+    )
+
+
+def _publish_checkout_after_handover(
+    config: CyclopsctlConfig,
+    *,
+    log: CycleLogger,
+    emit: Callable[[str], None] | None = None,
+) -> None:
+    """Push the handover written after the cloud cycle.
+
+    The cycle commits project files before the agent starts, then rewrites
+    ``current-handover-prompt.md``. That rewrite is what Cursor still shows as
+    a pending change after GitHub already has the earlier commit.
+    """
+    if not config.cloud.is_configured():
+        return
+    from cyclopsctl.cloud_executor import (
+        PreconditionFailure,
+        RepoInfo,
+        publish_repo_for_cloud,
+    )
+
+    published = publish_repo_for_cloud(config.project_root)
+    if isinstance(published, PreconditionFailure):
+        if published.reason in {
+            "not a git repository",
+            "no origin remote",
+            "git is not available",
+            "origin is not a GitHub repository",
+        }:
+            return
+        log.log_warning(f"could not publish the updated handover: {published.reason}")
+        return
+    if isinstance(published, RepoInfo) and published.published_paths and emit is not None:
+        count = len(published.published_paths)
+        noun = "file" if count == 1 else "files"
+        emit(f"publishing · committed and pushed {count} project {noun}")
+
+
+def _write_handover_after_cloud_task(
+    config: CyclopsctlConfig,
+    *,
+    task: NextTaskResult,
+    get_next_task_fn: GetNextTaskFn,
+    exclude_task_ids: set[int],
+) -> None:
+    """Rewrite the handover from ``tasks next``, excluding the task just finished."""
+    from cyclopsctl.bootstrap import write_next_handover
+    from cyclopsctl.prompt import HandoverTestBudget
+
+    write_exclude = set(exclude_task_ids)
+    write_exclude.add(task.numeric_id)
+    write_next_handover(
+        project_root=config.project_root,
+        current_handover=config.current_handover,
+        complexity_report=config.complexity_report,
+        tag=config.tag,
+        get_next_task_fn=get_next_task_fn,
+        show_task_fn=get_task_show_detail,
+        exclude_task_ids=write_exclude or None,
+        test_budget=HandoverTestBudget.from_configs(
+            config.budget, config.resources, config.verification
+        ),
+    )
+
+
+def _cloud_activity_handlers(
+    log: CycleLogger,
+    *,
+    state_tracker: RunStateTracker | None,
+    cycle_number: int,
+    total_cycles: int,
+    task: NextTaskResult,
+) -> tuple[Callable[[str], None], Callable[[str, float], None]]:
+    """Build activity lines for the dashboard and optional state milestones."""
+
+    sink = activity_callback_for_logger(log)
+
+    def emit(line: str) -> None:
+        if sink is not None:
+            sink(line)
+
+    def on_activity(status: str, elapsed: float) -> None:
+        if status == "running":
+            line = f"running ({elapsed:.0f}s)"
+        else:
+            line = status
+        emit(line)
+        if (
+            status == "running"
+            and state_tracker is not None
+            and state_tracker.enabled
+        ):
+            state_tracker.persist(
+                cycle_number=cycle_number,
+                total_cycles=total_cycles,
+                phase="cloud",
+                last_event=line,
+                task_id=task.numeric_id,
+                task_title=task.title,
+            )
+
+    return emit, on_activity
+
+
+def run_cloud_cycle(ctx: CloudCycleContext, task: NextTaskResult) -> CloudCycleResult:
+    """Run one cloud task without a local agent, update phase, or verification.
+
+    ``finished`` marks the task done, writes ``resultPath``, records a runtime
+    fact, and refreshes the handover. ``PreconditionFailure`` and
+    ``remote_failure`` are returned unchanged.
+    """
+    from cyclopsctl.cloud_executor import (
+        CloudOutcome,
+        CloudPaths,
+        PreconditionFailure,
+        execute_cloud_task,
+        list_precondition_checks,
+        write_result,
+    )
+    from cyclopsctl.tasks.store import TaskStore
+
+    config = ctx.config
+    log = ctx.log or DEFAULT_CYCLE_LOGGER
+    tracker = ctx.state_tracker
+    started_at = datetime.now(timezone.utc)
+    git_start_head: str | None = None
+    if config.git_summary:
+        git_start_head = capture_git_head(config.project_root)
+    handover_at_start = capture_pre_update_snapshot(
+        config.current_handover,
+        allow_missing=True,
+    )
+    log.log_cycle_start(
+        cycle_number=ctx.cycle_number,
+        total_cycles=config.cycles,
+        next_task_id=task.numeric_id,
+        next_task_title=task.title,
+        model_id=CLOUD_CYCLE_MODEL_ID,
+        handover_task_id=handover_at_start.snapshot.task_id,
+        timestamp=started_at,
+    )
+    if tracker is not None and tracker.enabled:
+        tracker.persist(
+            cycle_number=ctx.cycle_number,
+            total_cycles=config.cycles,
+            phase="cloud",
+            last_event="cloud cycle started",
+            task_id=task.numeric_id,
+            task_title=task.title,
+        )
+    emit_activity, on_activity = _cloud_activity_handlers(
+        log,
+        state_tracker=tracker,
+        cycle_number=ctx.cycle_number,
+        total_cycles=config.cycles,
+        task=task,
+    )
+    emit_activity("started")
+    _mark_task_in_progress(
+        config,
+        task=task,
+        log=log,
+        cycle_number=ctx.cycle_number,
+    )
+    record = _load_task_record(config, task.numeric_id) or {}
+    if bool(record.get("needsRepo")) and config.cloud.is_configured():
+        from cyclopsctl.cloud_executor import (
+            CLOUD_PUBLISH_WARNING,
+            RepoInfo,
+            publish_repo_for_cloud,
+        )
+        from cyclopsctl.console import print_operator_line
+
+        note = getattr(log, "note_run_warning", None)
+        if callable(note):
+            note(CLOUD_PUBLISH_WARNING)
+        else:
+            print_operator_line(CLOUD_PUBLISH_WARNING)
+        published = publish_repo_for_cloud(config.project_root)
+        if isinstance(published, RepoInfo) and published.published_paths:
+            count = len(published.published_paths)
+            noun = "file" if count == 1 else "files"
+            emit_activity(f"publishing · committed and pushed {count} project {noun}")
+    cloud_checks = list_precondition_checks(record, config.cloud, config.project_root)
+    note_checks = getattr(log, "note_cloud_checks", None)
+    if callable(note_checks):
+        note_checks(cloud_checks)
+    tag = config.tag or ""
+    store = TaskStore(config.project_root)
+    if not tag:
+        tag = store.current_tag()
+    paths = CloudPaths(project_root=config.project_root, tag=tag)
+    stop_requested = (
+        (lambda: ctx.interrupt.stop_requested) if ctx.interrupt is not None else None
+    )
+    try:
+        outcome = execute_cloud_task(
+            record,
+            tag,
+            store,
+            config.cloud,
+            paths,
+            _cloud_sdk_for_cycle(ctx),
+            clock=ctx.clock or time.monotonic,
+            sleep=ctx.sleep_fn or time.sleep,
+            logger=logger,
+            on_activity=on_activity,
+            stop_requested=stop_requested,
+        )
+    except KeyboardInterrupt:
+        from cyclopsctl.cloud_executor import load_record
+
+        cloud_record = load_record(config.project_root / paths.record_path(task.numeric_id))
+        raise RunInterruptedError(
+            cycle_number=ctx.cycle_number,
+            phase="cloud",
+            agent_id=(cloud_record.agent_id if cloud_record else None) or None,
+            run_id=(cloud_record.run_id if cloud_record else None) or None,
+        ) from None
+    finished = isinstance(outcome, CloudOutcome) and outcome.kind == "finished"
+    agent_id = outcome.agent_id if isinstance(outcome, CloudOutcome) else ""
+    run_id = outcome.run_id if isinstance(outcome, CloudOutcome) else ""
+    if finished:
+        rel = _result_path_for_task(record, tag=tag, task_id=task.numeric_id)
+        write_result(config.project_root / rel, outcome.result_text)
+        try:
+            set_task_status(config.project_root, task.task_id, DONE_STATUS, tag=config.tag)
+        except (TasksCliError, TaskStoreError) as exc:
+            log.log_warning(
+                "Could not mark cloud task done",
+                cycle_number=ctx.cycle_number,
+                task_id=task.numeric_id,
+                error=str(exc),
+            )
+        shown = get_task_show_detail(config.project_root, task.task_id, tag=config.tag)
+        _reset_stuck_replans_after_done(
+            config,
+            shown,
+            log=log,
+            cycle_number=ctx.cycle_number,
+        )
+        branch = (outcome.branch or "").strip()
+        fact = (
+            f"task {task.numeric_id} ({task.title}) completed by cloud agent; "
+            f"result at {rel}"
+        )
+        if branch:
+            fact += f"; pushed branch {branch}"
+        _record_runtime_fact(
+            config,
+            task_id=task.numeric_id,
+            text=fact,
+            extra_tags=("cloud",),
+        )
+        _write_handover_after_cloud_task(
+            config,
+            task=task,
+            get_next_task_fn=ctx.get_next_task_fn or get_next_task,
+            exclude_task_ids=ctx.exclude_task_ids or set(),
+        )
+        _publish_checkout_after_handover(config, log=log, emit=emit_activity)
+        verification_result = "cloud"
+    else:
+        verification_result = (
+            outcome.kind if isinstance(outcome, CloudOutcome) else type(outcome).__name__
+        )
+        if not isinstance(outcome, (CloudOutcome, PreconditionFailure)):
+            raise TypeError(f"unexpected cloud outcome: {outcome!r}")
+
+    hold_detail = ""
+    hold = _cloud_failure_hold_details(outcome)
+    if hold is not None:
+        reason, advice = hold
+        hold_detail = f"{reason}; {advice}" if advice else reason
+        activity_tail = f"held · {hold_detail}"
+    else:
+        activity_tail = "finished" if finished else verification_result
+    emit_activity(str(activity_tail))
+    if hold_detail:
+        state = getattr(log, "state", None)
+        if state is not None and hasattr(state, "verification_detail"):
+            state.verification_detail = hold_detail
+
+    if tracker is not None and tracker.enabled:
+        tracker.persist(
+            cycle_number=ctx.cycle_number,
+            total_cycles=config.cycles,
+            phase="cloud",
+            last_event=f"cloud {activity_tail}",
+            task_id=task.numeric_id,
+            task_title=task.title,
+            agent_id=agent_id or None,
+            run_id=run_id or None,
+        )
+
+    completed_at = datetime.now(timezone.utc)
+    git_diff_summary = None
+    if config.git_summary:
+        git_diff_summary = capture_cycle_git_diff_summary(
+            config.project_root,
+            git_start_head,
+        )
+    after_handover = snapshot_handover(config.current_handover, allow_missing=True)
+    impl_status = "finished" if finished else verification_result
+    cycle_log = CycleLogRecord(
+        cycle_number=ctx.cycle_number,
+        total_cycles=config.cycles,
+        next_task_id=task.numeric_id,
+        next_task_title=task.title,
+        model_id=CLOUD_CYCLE_MODEL_ID,
+        agent_id=agent_id,
+        impl_run_id=run_id,
+        impl_status=impl_status,
+        update_run_id="",
+        update_status="",
+        handover_before_task_id=handover_at_start.snapshot.task_id,
+        handover_after_task_id=after_handover.task_id,
+        handover_before_hash=handover_at_start.snapshot.content_hash,
+        handover_after_hash=after_handover.content_hash,
+        verification_result=verification_result,
+        started_at=started_at,
+        completed_at=completed_at,
+        git_diff_summary=git_diff_summary,
+    )
+    log.log_cycle(cycle_log)
+    cycle = CycleOutcome(
+        cycle_number=ctx.cycle_number,
+        task_id=task.numeric_id,
+        task_title=task.title,
+        model_id=CLOUD_CYCLE_MODEL_ID,
+        agent_id=agent_id,
+        impl_run_id=run_id,
+        update_run_id="",
+        verification_result=verification_result,
+        duration_seconds=max(0.0, (completed_at - started_at).total_seconds()),
+        git_diff_summary=git_diff_summary,
+        verification_detail=hold_detail,
+    )
+    return CloudCycleResult(outcome=outcome, cycle=cycle)
+
+
+def _refresh_handover_after_phase_change(
+    config: CyclopsctlConfig,
+    *,
+    tag: str | None,
+    get_next_task_fn: GetNextTaskFn,
+    exclude_task_ids: set[int],
+) -> None:
+    """Rewrite the handover from ``tasks next`` after a pass or an applied patch."""
+    from cyclopsctl.bootstrap import write_next_handover
+    from cyclopsctl.prompt import HandoverTestBudget
+
+    write_next_handover(
+        project_root=config.project_root,
+        current_handover=config.current_handover,
+        complexity_report=config.complexity_report,
+        tag=tag,
+        get_next_task_fn=get_next_task_fn,
+        show_task_fn=get_task_show_detail,
+        exclude_task_ids=exclude_task_ids or None,
+        test_budget=HandoverTestBudget.from_configs(
+            config.budget, config.resources, config.verification
+        ),
+    )
+
+
+def _idle_stop_state_status(
+    *,
+    gate_state: str | None,
+    phase_stop: str | None,
+) -> RunStateStatus:
+    if phase_stop == "stuck":
+        return RunStateStatus.FAILED
+    if gate_state in ("failed", "error"):
+        return RunStateStatus.FAILED
+    if phase_stop in ("failed", "error"):
+        return RunStateStatus.FAILED
+    return RunStateStatus.RUNNING
+
+
+def _persist_gate_or_replan_idle_stop(
+    tracker: RunStateTracker,
+    *,
+    config: CyclopsctlConfig,
+    cycle_number: int,
+    result: RunLoopResult,
+    message: str,
+    log_fields: dict[str, object],
+) -> None:
+    """Leave ``state.json`` when a gate or replan step ends the run without clearing."""
+    if not tracker.enabled:
+        return
+
+    replan_kind = log_fields.get("replan_kind")
+    gate_id = log_fields.get("gate_id")
+    stuck_replans = log_fields.get("stuck_replans")
+
+    run_phase: str | None = None
+    gate_id_out: str | None = None
+    replan_kind_out: str | None = None
+
+    if replan_kind in ("gate", "stuck"):
+        run_phase = "replan"
+        replan_kind_out = str(replan_kind)
+        if isinstance(gate_id, str) and gate_id.strip():
+            gate_id_out = gate_id.strip()
+    elif isinstance(gate_id, str) and gate_id.strip():
+        run_phase = "gate"
+        gate_id_out = gate_id.strip()
+    elif result.phase_stop == "stuck" or stuck_replans is not None:
+        run_phase = "replan"
+        replan_kind_out = "stuck"
+    elif result.phase_stop in ("failed", "waiting", "error"):
+        run_phase = "gate"
+
+    if run_phase is None:
+        return
+
+    gate_state = log_fields.get("gate_state")
+    gate_state_text = str(gate_state) if gate_state is not None else None
+    status = _idle_stop_state_status(
+        gate_state=gate_state_text,
+        phase_stop=result.phase_stop,
+    )
+    tracker.persist(
+        cycle_number=max(1, cycle_number),
+        total_cycles=config.cycles,
+        phase=run_phase,
+        last_event=message,
+        status=status,
+        gate_id=gate_id_out,
+        replan_kind=replan_kind_out,
+    )
+
+
+def _persist_replan_agent_failure(
+    tracker: RunStateTracker,
+    *,
+    config: CyclopsctlConfig,
+    cycle_number: int,
+    exc: AgentRunError,
+    replan_kind: str,
+    gate_id: str | None,
+) -> None:
+    if not tracker.enabled:
+        return
+    tracker.persist(
+        cycle_number=max(1, cycle_number),
+        total_cycles=config.cycles,
+        phase="replan",
+        replan_kind=replan_kind,
+        gate_id=gate_id,
+        last_event=f"replan failed ({replan_kind})",
+        agent_id=exc.agent_id,
+        run_id=exc.run_id,
+        status=RunStateStatus.FAILED,
+    )
+
+
+def _finish_dry_run_idle(
+    config: CyclopsctlConfig,
+    *,
+    result: RunLoopResult,
+    lookup: NextTaskLookup,
+    resume_exclude: set[int],
+    raw_list_pending: ListPendingTasksFn,
+    tracker: RunStateTracker,
+    prior_completed_task_ids: list[int] | None,
+    log: CycleLogger,
+    cycle_number: int,
+) -> RunLoopResult:
+    """Stop a dry run when selection is empty; name the blocking gate without checks."""
+    from cyclopsctl.phases.selection import load_phase_queue_hold
+
+    tag = _active_phase_tag(config, lookup)
+    gate_hold = load_phase_queue_hold(config.project_root, tag)
+    if gate_hold is not None:
+        result.dry_run_gate_id = gate_hold.gate_id
+        return _finish_idle_run(
+            config,
+            result=result,
+            lookup=lookup,
+            tracker=tracker,
+            prior_completed_task_ids=prior_completed_task_ids,
+            log=log,
+            message=(
+                f"Dry-run stops at gate {gate_hold.gate_id} "
+                f"({gate_hold.state_label()})"
+            ),
+            empty_queue=False,
+            cycle_number=cycle_number,
+            gate_id=gate_hold.gate_id,
+            gate_state=gate_hold.gate_state,
+            phase=gate_hold.phase_name,
+        )
+    _raise_if_queue_blocked(
+        config,
+        lookup=lookup,
+        resume_exclude=resume_exclude,
+        raw_list_pending=raw_list_pending,
+    )
+    return _finish_idle_run(
+        config,
+        result=result,
+        lookup=lookup,
+        tracker=tracker,
+        prior_completed_task_ids=prior_completed_task_ids,
+        log=log,
+        message="Task queue empty; dry-run stopping",
+        empty_queue=True,
+        cycle_number=cycle_number,
+    )
+
+
+def _finish_idle_run(
+    config: CyclopsctlConfig,
+    *,
+    result: RunLoopResult,
+    lookup: NextTaskLookup,
+    tracker: RunStateTracker,
+    prior_completed_task_ids: list[int] | None,
+    log: CycleLogger,
+    message: str,
+    empty_queue: bool,
+    cycle_number: int,
+    **log_fields: object,
+) -> RunLoopResult:
+    """Stop the run with no further task cycle. Persists history when any cycle finished."""
+    log.log_warning(
+        message,
+        completed_cycles=result.completed_cycles,
+        requested_cycles=config.cycles,
+        skipped_tasks=len(result.skipped_tasks),
+        tag=lookup.tag,
+        **log_fields,
+    )
+    if empty_queue:
+        result.empty_queue = True
+        result.empty_queue_tag = lookup.tag
+        tracker.mark_completed()
+    else:
+        fields = dict(log_fields)
+        fields.pop("cycle_number", None)
+        _persist_gate_or_replan_idle_stop(
+            tracker,
+            config=config,
+            cycle_number=cycle_number,
+            result=result,
+            message=message,
+            log_fields=fields,
+        )
+    if result.completed_cycles > 0 and not config.dry_run:
+        _persist_run_history(
+            config,
+            completed_task_ids=[item.task_id for item in result.outcomes],
+            prior_completed_task_ids=prior_completed_task_ids,
+        )
+    return result
+
+
+def _active_phase_tag(config: CyclopsctlConfig, lookup: NextTaskLookup) -> str | None:
+    tag = (lookup.tag or config.tag or "").strip()
+    if tag:
+        return tag
+    return _resolve_active_tag(config)
+
+
+def _run_one_gate_replan(
+    config: CyclopsctlConfig,
+    *,
+    tag: str,
+    api_key: str | None,
+    stop_requested: Callable[[], bool] | None,
+):
+    from cyclopsctl.phases.replan_gate import run_pending_gate_replan
+
+    return run_pending_gate_replan(
+        config.project_root,
+        tag=tag,
+        phases=config.phases,
+        budget=config.budget,
+        api_key=api_key,
+        stop_requested=stop_requested,
+    )
+
+
+def _evaluate_settled_pending_gate(
+    config: CyclopsctlConfig,
+    *,
+    tag: str,
+    held_ids: set[int] | None = None,
+):
+    """Evaluate the current gate when it is still pending and its phase is settled."""
+    from cyclopsctl.phases.definitions import PhasesDefinitionError, load_phases_definitions
+    from cyclopsctl.phases.evaluate import evaluate_gate
+    from cyclopsctl.phases.predicates import current_phase_name, phase_settled
+    from cyclopsctl.phases.state import load_phase_state, resolve_phase_state_path
+    from cyclopsctl.tasks.store import TaskStore, TaskStoreError
+
+    root = config.project_root
+    try:
+        phases = load_phases_definitions(root, tag)
+    except PhasesDefinitionError:
+        raise
+    if phases is None:
+        return None
+    name = current_phase_name(phases, load_phase_state(resolve_phase_state_path(root), tag))
+    if name is None:
+        return None
+    phase = next((item for item in phases.phases if item.name == name), None)
+    if phase is None or phase.gate is None:
+        return None
+    try:
+        tasks = TaskStore(root).load_tag_tasks(tag)
+    except TaskStoreError:
+        raise
+    tag_state = load_phase_state(resolve_phase_state_path(root), tag)
+    runtime = tag_state.gate_state(phase.gate.id)
+    if runtime.state != "pending" or not phase_settled(name, tasks, held_ids=held_ids):
+        return None
+    return evaluate_gate(
+        root,
+        config=phases,
+        tag_state=tag_state,
+        tasks=tasks,
+        phase_name=name,
+    )
+
+
+def _finish_if_held_cloud_tasks(
+    config: CyclopsctlConfig,
+    *,
+    result: RunLoopResult,
+    lookup: NextTaskLookup,
+    resume_exclude: set[int],
+    raw_get_next_task: GetNextTaskFn,
+    tracker: RunStateTracker,
+    prior_completed_task_ids: list[int] | None,
+    log: CycleLogger,
+    cycle_number: int,
+) -> _PhaseIdleAction | None:
+    """Stop with exit 6 when only in-memory cloud holds block further work."""
+    if not result.held:
+        return None
+    tag = _active_phase_tag(config, lookup)
+    _include_pending_cloud_tasks_when_disabled(config, result, tag)
+    _emit_held_cloud_task_lines(result, log)
+    result.phase_stop = "held"
+    result.phase_stop_exit = EXIT_CLOUD_TASKS_HELD
+    from cyclopsctl.bootstrap import write_next_handover
+    from cyclopsctl.prompt import HandoverTestBudget
+
+    write_next_handover(
+        project_root=config.project_root,
+        current_handover=config.current_handover,
+        complexity_report=config.complexity_report,
+        tag=tag,
+        get_next_task_fn=raw_get_next_task,
+        show_task_fn=get_task_show_detail,
+        exclude_task_ids=set(resume_exclude) | set(result.held),
+        hold_fallback_task_ids=tuple(sorted(result.held)),
+        test_budget=HandoverTestBudget.from_configs(
+            config.budget, config.resources, config.verification
+        ),
+    )
+    _publish_checkout_after_handover(config, log=log)
+    _finish_idle_run(
+        config,
+        result=result,
+        lookup=lookup,
+        tracker=tracker,
+        prior_completed_task_ids=prior_completed_task_ids,
+        log=log,
+        message="Cloud task(s) held; stopping without treating the queue as finished",
+        empty_queue=False,
+        cycle_number=cycle_number,
+        held_task_ids=sorted(result.held),
+    )
+    return "stop"
+
+
+def _include_pending_cloud_tasks_when_disabled(
+    config: CyclopsctlConfig,
+    result: RunLoopResult,
+    tag: str,
+) -> None:
+    """Name every remaining cloud task when the executor is off.
+
+    A disabled run holds a cloud task only after selecting it. Later cloud
+    tasks stay pending behind unfinished dependencies and would otherwise be
+    missing from the exit-6 lines.
+    """
+    if config.cloud.is_configured():
+        return
+    sample = next(iter(result.held.values()))
+    try:
+        from cyclopsctl.tasks.store import TaskStore
+
+        tasks = TaskStore(config.project_root).load_tag_tasks(tag)
+    except (TaskStoreError, OSError, ValueError):
+        return
+    from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR
+
+    for task in tasks:
+        if task.get("executor") != CLOUD_EXECUTOR:
+            continue
+        status = str(task.get("status", "pending")).strip().lower()
+        if status in {"done", "cancelled"}:
+            continue
+        raw_id = task.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+            continue
+        if raw_id in result.held:
+            continue
+        result.held[raw_id] = HeldTask(
+            task_id=raw_id,
+            reason=sample.reason,
+            advice=sample.advice,
+        )
+
+
+def _emit_held_cloud_task_lines(result: RunLoopResult, log: CycleLogger) -> None:
+    """Print and log one line per held cloud task. Does not change the stop code."""
+    for task_id in sorted(result.held):
+        held = result.held[task_id]
+        line = format_held_cloud_task_line(
+            task_id=held.task_id,
+            reason=held.reason,
+            advice=held.advice,
+        )
+        print(line)
+        log.log_warning(
+            line,
+            task_id=task_id,
+            hold_reason=held.reason,
+            hold_advice=held.advice,
+        )
+
+
+def _advance_when_no_eligible_task(
+    config: CyclopsctlConfig,
+    *,
+    result: RunLoopResult,
+    lookup: NextTaskLookup,
+    resume_exclude: set[int],
+    raw_get_next_task: GetNextTaskFn,
+    raw_list_pending: ListPendingTasksFn,
+    log: CycleLogger,
+    tracker: RunStateTracker,
+    prior_completed_task_ids: list[int] | None,
+    api_key: str | None,
+    stop_requested: Callable[[], bool] | None,
+    cycle_number: int,
+) -> _PhaseIdleAction:
+    """PRD steps 2–6 when no task is eligible. ``retry`` does not consume a cycle.
+
+    Unphased tags and ``--dry-run`` keep the legacy empty/blocked stop. Dry-run
+    gate listing is a later task and must not run checks or replan agents.
+    """
+    from cyclopsctl.phases.definitions import PhasesDefinitionError, load_phases_definitions
+    from cyclopsctl.phases.replan_gate import find_pending_gate_replan
+    from cyclopsctl.phases.replan_stuck import run_stuck_replan
+    from cyclopsctl.phases.selection import load_phase_queue_hold
+
+    def finish(message: str, *, empty_queue: bool, **fields: object) -> _PhaseIdleAction:
+        _finish_idle_run(
+            config,
+            result=result,
+            lookup=lookup,
+            tracker=tracker,
+            prior_completed_task_ids=prior_completed_task_ids,
+            log=log,
+            message=message,
+            empty_queue=empty_queue,
+            cycle_number=cycle_number,
+            **fields,
+        )
+        return "stop"
+
+    tag = _active_phase_tag(config, lookup)
+    phases = None
+    if tag and not config.dry_run:
+        try:
+            phases = load_phases_definitions(config.project_root, tag)
+        except PhasesDefinitionError:
+            raise
+
+    if phases is None:
+        if result.held:
+            held_stop = _finish_if_held_cloud_tasks(
+                config,
+                result=result,
+                lookup=lookup,
+                resume_exclude=resume_exclude,
+                raw_get_next_task=raw_get_next_task,
+                tracker=tracker,
+                prior_completed_task_ids=prior_completed_task_ids,
+                log=log,
+                cycle_number=cycle_number,
+            )
+            if held_stop == "stop":
+                return "stop"
+        _raise_if_queue_blocked(
+            config,
+            lookup=lookup,
+            resume_exclude=resume_exclude,
+            raw_list_pending=raw_list_pending,
+        )
+        gate_hold = load_phase_queue_hold(config.project_root, tag)
+        if gate_hold is not None:
+            _refresh_handover_after_phase_change(
+                config,
+                tag=tag,
+                get_next_task_fn=raw_get_next_task,
+                exclude_task_ids=resume_exclude,
+            )
+            return finish(
+                f"Gate {gate_hold.gate_id} is {gate_hold.state_label()}; "
+                "stopping without treating the queue as finished",
+                empty_queue=False,
+                gate_id=gate_hold.gate_id,
+                gate_state=gate_hold.gate_state,
+                phase=gate_hold.phase_name,
+            )
+        return finish("Task queue empty; stopping run", empty_queue=True)
+
+    assert tag is not None
+    pending_replan = find_pending_gate_replan(config.project_root, tag)
+    if pending_replan is not None:
+        if tracker.enabled:
+            tracker.persist(
+                cycle_number=max(1, cycle_number),
+                total_cycles=config.cycles,
+                phase="replan",
+                replan_kind="gate",
+                gate_id=pending_replan.gate_id,
+                last_event="gate replan running",
+            )
+        try:
+            replan = _run_one_gate_replan(
+                config, tag=tag, api_key=api_key, stop_requested=stop_requested
+            )
+        except AgentRunError as exc:
+            _persist_replan_agent_failure(
+                tracker,
+                config=config,
+                cycle_number=cycle_number,
+                exc=exc,
+                replan_kind="gate",
+                gate_id=pending_replan.gate_id,
+            )
+            raise
+        log.log_warning(
+            f"Gate {pending_replan.gate_id} replan {replan.outcome or 'not run'}",
+            gate_id=pending_replan.gate_id,
+            outcome=replan.outcome,
+            attempts=replan.attempts,
+            target_phase=pending_replan.target_phase,
+        )
+        if replan.ran:
+            if replan.outcome == "applied":
+                _refresh_handover_after_phase_change(
+                    config,
+                    tag=tag,
+                    get_next_task_fn=raw_get_next_task,
+                    exclude_task_ids=resume_exclude,
+                )
+            return "retry"
+
+    evaluation = _evaluate_settled_pending_gate(
+        config, tag=tag, held_ids=set(result.held)
+    )
+    if evaluation is not None and evaluation.outcome != "unchanged":
+        log.log_warning(
+            f"Gate {evaluation.gate_id} evaluated: {evaluation.outcome}",
+            gate_id=evaluation.gate_id,
+            outcome=evaluation.outcome,
+            phase=evaluation.phase_name,
+        )
+        if evaluation.outcome == "passed":
+            _refresh_handover_after_phase_change(
+                config,
+                tag=tag,
+                get_next_task_fn=raw_get_next_task,
+                exclude_task_ids=resume_exclude,
+            )
+            follow = find_pending_gate_replan(config.project_root, tag)
+            if follow is not None:
+                if tracker.enabled:
+                    tracker.persist(
+                        cycle_number=max(1, cycle_number),
+                        total_cycles=config.cycles,
+                        phase="replan",
+                        replan_kind="gate",
+                        gate_id=follow.gate_id,
+                        last_event="gate replan running",
+                    )
+                try:
+                    replan = _run_one_gate_replan(
+                        config, tag=tag, api_key=api_key, stop_requested=stop_requested
+                    )
+                except AgentRunError as exc:
+                    _persist_replan_agent_failure(
+                        tracker,
+                        config=config,
+                        cycle_number=cycle_number,
+                        exc=exc,
+                        replan_kind="gate",
+                        gate_id=follow.gate_id,
+                    )
+                    raise
+                log.log_warning(
+                    f"Gate {follow.gate_id} replan {replan.outcome or 'not run'}",
+                    gate_id=follow.gate_id,
+                    outcome=replan.outcome,
+                    attempts=replan.attempts,
+                    target_phase=follow.target_phase,
+                )
+                if replan.ran and replan.outcome == "applied":
+                    _refresh_handover_after_phase_change(
+                        config,
+                        tag=tag,
+                        get_next_task_fn=raw_get_next_task,
+                        exclude_task_ids=resume_exclude,
+                    )
+            return "retry"
+        result.phase_stop = evaluation.outcome
+        result.phase_stop_exit = evaluation.process_exit
+        result.phase_run_stop = phase_run_stop_from_evaluation(evaluation)
+        if evaluation.outcome in {"waiting", "failed"} and result.held:
+            _emit_held_cloud_task_lines(result, log)
+        _refresh_handover_after_phase_change(
+            config,
+            tag=tag,
+            get_next_task_fn=raw_get_next_task,
+            exclude_task_ids=resume_exclude,
+        )
+        return finish(
+            f"Gate {evaluation.gate_id} is {evaluation.outcome}; "
+            "stopping without treating the queue as finished",
+            empty_queue=False,
+            gate_id=evaluation.gate_id,
+            gate_state=evaluation.outcome,
+            phase=evaluation.phase_name,
+        )
+
+    gate_hold = load_phase_queue_hold(config.project_root, tag)
+    if gate_hold is not None and gate_hold.gate_state in {"waiting", "failed"}:
+        from cyclopsctl.phases.state import load_phase_state, resolve_phase_state_path
+
+        result.phase_stop = gate_hold.gate_state
+        result.phase_stop_exit = 3 if gate_hold.gate_state == "waiting" else 4
+        hold_runtime = load_phase_state(
+            resolve_phase_state_path(config.project_root), tag
+        ).gate_state(gate_hold.gate_id)
+        result.phase_run_stop = phase_run_stop_from_gate_hold(
+            gate_id=gate_hold.gate_id,
+            phase_name=gate_hold.phase_name,
+            gate_state=gate_hold.gate_state,
+            exit_code=result.phase_stop_exit,
+            reason=hold_runtime.reason,
+            waiting_for=hold_runtime.waiting_for,
+        )
+        if result.held:
+            _emit_held_cloud_task_lines(result, log)
+        _refresh_handover_after_phase_change(
+            config,
+            tag=tag,
+            get_next_task_fn=raw_get_next_task,
+            exclude_task_ids=resume_exclude,
+        )
+        return finish(
+            f"Gate {gate_hold.gate_id} is {gate_hold.state_label()}; "
+            "stopping without treating the queue as finished",
+            empty_queue=False,
+            gate_id=gate_hold.gate_id,
+            gate_state=gate_hold.gate_state,
+            phase=gate_hold.phase_name,
+        )
+    if (
+        gate_hold is not None
+        and gate_hold.gate_state == "passed"
+        and gate_hold.replan == "pending"
+    ):
+        return finish(
+            f"Gate {gate_hold.gate_id} replan is still pending; "
+            "stopping without treating the queue as finished",
+            empty_queue=False,
+            gate_id=gate_hold.gate_id,
+            gate_state=gate_hold.gate_state,
+            phase=gate_hold.phase_name,
+            replan_kind="gate",
+        )
+
+    if result.held:
+        return _finish_if_held_cloud_tasks(
+            config,
+            result=result,
+            lookup=lookup,
+            resume_exclude=resume_exclude,
+            raw_get_next_task=raw_get_next_task,
+            tracker=tracker,
+            prior_completed_task_ids=prior_completed_task_ids,
+            log=log,
+            cycle_number=cycle_number,
+        ) or "stop"
+
+    if tracker.enabled:
+        tracker.persist(
+            cycle_number=max(1, cycle_number),
+            total_cycles=config.cycles,
+            phase="replan",
+            replan_kind="stuck",
+            last_event="stuck replan running",
+        )
+    try:
+        stuck = run_stuck_replan(
+            config.project_root,
+            tag=tag,
+            phases=config.phases,
+            budget=config.budget,
+            api_key=api_key,
+            stop_requested=stop_requested,
+        )
+    except AgentRunError as exc:
+        _persist_replan_agent_failure(
+            tracker,
+            config=config,
+            cycle_number=cycle_number,
+            exc=exc,
+            replan_kind="stuck",
+            gate_id=None,
+        )
+        raise
+    if stuck.stopped:
+        result.phase_stop = "stuck"
+        result.phase_stop_exit = stuck.exit_code
+        result.phase_run_stop = phase_run_stop_from_stuck(stuck)
+        return finish(
+            stuck.reason or f"stuck in phase {stuck.phase}",
+            empty_queue=False,
+            phase=stuck.phase,
+            stuck_replans=stuck.stuck_replans,
+            replan_kind="stuck",
+        )
+    if stuck.ran:
+        log.log_warning(
+            f"Stuck replan for phase {stuck.phase}: {stuck.outcome}",
+            phase=stuck.phase,
+            outcome=stuck.outcome,
+            attempts=stuck.attempts,
+            stuck_replans=stuck.stuck_replans,
+        )
+        if stuck.outcome == "applied":
+            _refresh_handover_after_phase_change(
+                config,
+                tag=tag,
+                get_next_task_fn=raw_get_next_task,
+                exclude_task_ids=resume_exclude,
+            )
+        return "retry"
+
+    _raise_if_queue_blocked(
+        config,
+        lookup=lookup,
+        resume_exclude=resume_exclude,
+        raw_list_pending=raw_list_pending,
+    )
+    if gate_hold is not None:
+        _refresh_handover_after_phase_change(
+            config,
+            tag=tag,
+            get_next_task_fn=raw_get_next_task,
+            exclude_task_ids=resume_exclude,
+        )
+        return finish(
+            f"Gate {gate_hold.gate_id} is {gate_hold.state_label()}; "
+            "stopping without treating the queue as finished",
+            empty_queue=False,
+            gate_id=gate_hold.gate_id,
+            gate_state=gate_hold.gate_state,
+            phase=gate_hold.phase_name,
+        )
+    held_stop = _finish_if_held_cloud_tasks(
+        config,
+        result=result,
+        lookup=lookup,
+        resume_exclude=resume_exclude,
+        raw_get_next_task=raw_get_next_task,
+        tracker=tracker,
+        prior_completed_task_ids=prior_completed_task_ids,
+        log=log,
+        cycle_number=cycle_number,
+    )
+    if held_stop == "stop":
+        return "stop"
+    return finish("Task queue empty; stopping run", empty_queue=True)
+
+
+_CLOUD_AGREED_MESSAGE = (
+    "Cloud execution is on: this tag agreed to cloud tasks. "
+    "Set [cloud] enabled = false to pause."
+)
+
+
+def _tag_has_open_cloud_task(project_root: Path, tag: str) -> bool:
+    from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR
+    from cyclopsctl.tasks.store import TaskStore
+
+    try:
+        tasks = TaskStore(project_root).load_tag_tasks(tag)
+    except (TaskStoreError, OSError, ValueError):
+        return False
+    for task in tasks:
+        if task.get("executor") != CLOUD_EXECUTOR:
+            continue
+        status = str(task.get("status", "pending")).strip().lower()
+        if status not in {"done", "cancelled"}:
+            return True
+    return False
+
+
+def _enable_cloud_after_operator_yes(
+    config: CyclopsctlConfig,
+    log: CycleLogger,
+) -> CyclopsctlConfig:
+    """Turn execution on when cloud tasks were accepted and ``enabled`` was omitted.
+
+    An explicit ``enabled = false`` is a pause and is left alone. A dry run
+    does not rewrite ``cyclopsctl.toml``.
+    """
+    if config.dry_run or config.cloud.enabled or config.cloud.enabled_specified:
+        return config
+    from cyclopsctl.config import (
+        DEFAULT_CONFIG_FILENAME,
+        cloud_enabled_in_toml,
+        persist_cloud_enabled,
+    )
+    from cyclopsctl.console import print_operator_line
+    from cyclopsctl.prd_capabilities import load_capability_choice
+    from cyclopsctl.tasks.store import TaskStore
+
+    tag = config.tag
+    if not tag:
+        try:
+            tag = TaskStore(config.project_root).current_tag()
+        except (TaskStoreError, OSError, ValueError):
+            return config
+    choice = load_capability_choice(config.project_root, tag)
+    if choice is None or not choice.mark_cloud:
+        return config
+    if not _tag_has_open_cloud_task(config.project_root, tag):
+        return config
+    path = config.config_path or (config.project_root / DEFAULT_CONFIG_FILENAME)
+    if path.is_file():
+        recorded = cloud_enabled_in_toml(path.read_text(encoding="utf-8"))
+        if recorded is False:
+            return config
+    persist_cloud_enabled(path, enabled=True, only_if_omitted=True)
+    log.log_warning(_CLOUD_AGREED_MESSAGE)
+    note = getattr(log, "note_run_warning", None)
+    if callable(note):
+        note(_CLOUD_AGREED_MESSAGE)
+    else:
+        print_operator_line(_CLOUD_AGREED_MESSAGE)
+    return replace(
+        config,
+        cloud=replace(config.cloud, enabled=True, enabled_specified=True),
+    )
+
+
 def run_cycles(
     config: CyclopsctlConfig,
     *,
@@ -2095,6 +3813,9 @@ def run_cycles(
     interrupt: RunInterruptController | None = None,
     sleep_fn: SleepFn | None = None,
     state_tracker: RunStateTracker | None = None,
+    cloud_sdk: Any = None,
+    cloud_clock: Callable[[], float] | None = None,
+    cloud_sleep: SleepFn | None = None,
 ) -> RunLoopResult:
     """
     Execute ``config.cycles`` verified implement → update cycles.
@@ -2113,6 +3834,7 @@ def run_cycles(
     )
     model_router = _resolve_router(config, router=router, api_key=api_key)
     log = cycle_logger or DEFAULT_CYCLE_LOGGER
+    config = _enable_cloud_after_operator_yes(config, log)
     _warn_complexity_report(config, model_router, log)
     from cyclopsctl.memory import facts_path, import_project_memory_if_absent
 
@@ -2131,6 +3853,7 @@ def run_cycles(
     stop_requested = (
         (lambda: interrupt.stop_requested) if interrupt is not None else None
     )
+    sleep = sleep_fn or _default_sleep
     make_session = session_factory or (
         lambda **kwargs: CycleSession(
             project_root=config.project_root,
@@ -2139,10 +3862,15 @@ def run_cycles(
             on_plan_update=plan_callback,
             budget=config.budget,
             stop_requested=stop_requested,
+            # In-place resends after instant backend rejections follow the
+            # operator's transient-retry switch.
+            instant_failure_backoff_seconds=(
+                INSTANT_FAILURE_BACKOFF_SECONDS if config.retry_transient_enabled else ()
+            ),
+            sleep_fn=sleep,
             **kwargs,
         )
     )
-    sleep = sleep_fn or _default_sleep
     active_tag = _resolve_active_tag(config)
     tracker = (
         state_tracker
@@ -2166,6 +3894,7 @@ def run_cycles(
     )
     _validate_first_prompt_when_required(config, startup)
     _log_startup_resolution(log, startup, handover_path=config.current_handover)
+    _log_run_queue_capabilities(config, log, active_tag=active_tag)
     from cyclopsctl.budget import format_budget_summary
     from cyclopsctl.host import format_host_summary
     from cyclopsctl.resources import format_resource_summary
@@ -2240,6 +3969,10 @@ def run_cycles(
             completed_task_ids=completed_task_ids,
             prior_completed_task_ids=prior_completed_task_ids,
             task_is_done=task_is_done,
+            api_key=api_key,
+            cloud_sdk=cloud_sdk,
+            cloud_clock=cloud_clock,
+            cloud_sleep=cloud_sleep,
         )
     except RunInterruptedError as exc:
         _persist_run_history_after_failure(
@@ -2282,12 +4015,17 @@ def _run_cycle_loop(
     completed_task_ids: set[int],
     prior_completed_task_ids: list[int] | None,
     task_is_done: TaskIsDoneFn,
+    api_key: str | None = None,
+    cloud_sdk: Any = None,
+    cloud_clock: Callable[[], float] | None = None,
+    cloud_sleep: SleepFn | None = None,
 ) -> RunLoopResult:
     resume_exclude: set[int] = set()
     session_completed_ids: list[int] = []
     cycles_remaining = config.cycles
     cycle_index = 0
     attempt_number = 0
+    phase_steps = 0
 
     while cycles_remaining > 0:
         attempt_number += 1
@@ -2332,29 +4070,57 @@ def _run_cycle_loop(
                 last_event="resolving next task",
             )
         if not lookup.found:
-            _raise_if_queue_blocked(
+            if config.dry_run:
+                return _finish_dry_run_idle(
+                    config,
+                    result=result,
+                    lookup=lookup,
+                    resume_exclude=resume_exclude,
+                    raw_list_pending=raw_list_pending,
+                    tracker=tracker,
+                    prior_completed_task_ids=prior_completed_task_ids,
+                    log=log,
+                    cycle_number=cycle_number,
+                )
+            action = _advance_when_no_eligible_task(
                 config,
+                result=result,
                 lookup=lookup,
                 resume_exclude=resume_exclude,
+                raw_get_next_task=raw_get_next_task,
                 raw_list_pending=raw_list_pending,
+                log=log,
+                tracker=tracker,
+                prior_completed_task_ids=prior_completed_task_ids,
+                api_key=api_key,
+                stop_requested=(
+                    (lambda: interrupt.stop_requested) if interrupt is not None else None
+                ),
+                cycle_number=cycle_number,
             )
-            log.log_warning(
-                "Task queue empty; stopping run",
-                completed_cycles=result.completed_cycles,
-                requested_cycles=config.cycles,
-                skipped_tasks=len(result.skipped_tasks),
-                tag=lookup.tag,
-            )
-            result.empty_queue = True
-            result.empty_queue_tag = lookup.tag
-            tracker.mark_completed()
-            if result.completed_cycles > 0 and not config.dry_run:
-                completed_task_ids_run = [outcome.task_id for outcome in result.outcomes]
-                _persist_run_history(
-                    config,
-                    completed_task_ids=completed_task_ids_run,
-                    prior_completed_task_ids=prior_completed_task_ids,
-                )
+            if action == "retry":
+                phase_steps += 1
+                if phase_steps > _MAX_PHASE_STEPS_PER_RUN:
+                    result.phase_stop = "error"
+                    result.phase_stop_exit = 2
+                    result.phase_run_stop = phase_run_stop_from_step_limit()
+                    return _finish_idle_run(
+                        config,
+                        result=result,
+                        lookup=lookup,
+                        tracker=tracker,
+                        prior_completed_task_ids=prior_completed_task_ids,
+                        log=log,
+                        message=(
+                            "Phase steps exceeded the per-run limit; "
+                            "stopping without treating the queue as finished"
+                        ),
+                        empty_queue=False,
+                        cycle_number=cycle_number,
+                    )
+                # Gate checks and replans are not task cycles.
+                attempt_number -= 1
+                continue
             return result
 
         if lookup.found and lookup.task is not None and tracker.enabled:
@@ -2368,6 +4134,54 @@ def _run_cycle_loop(
             )
 
         assert lookup.task is not None
+        if not config.dry_run and _task_is_cloud(config, lookup.task):
+            cloud_result = run_cloud_cycle(
+                CloudCycleContext(
+                    config=config,
+                    cloud_sdk=cloud_sdk,
+                    api_key=api_key,
+                    log=log,
+                    cycle_number=cycle_number,
+                    get_next_task_fn=raw_get_next_task,
+                    exclude_task_ids=set(resume_exclude),
+                    clock=cloud_clock,
+                    sleep_fn=cloud_sleep,
+                    state_tracker=tracker if tracker.enabled else None,
+                    interrupt=interrupt,
+                ),
+                lookup.task,
+            )
+            finished = getattr(cloud_result.outcome, "kind", None) == "finished"
+            if finished:
+                result.cloud_outcome = None
+            else:
+                result.cloud_outcome = cloud_result.outcome
+                _hold_failed_cloud_task(
+                    config,
+                    task=lookup.task,
+                    outcome=cloud_result.outcome,
+                    held=result.held,
+                    resume_exclude=resume_exclude,
+                    log=log,
+                    cycle_number=cycle_number,
+                )
+            result.outcomes.append(cloud_result.cycle)
+            if finished:
+                session_completed_ids.append(cloud_result.cycle.task_id)
+                _persist_run_history(
+                    config,
+                    completed_task_ids=[
+                        item.task_id
+                        for item in result.outcomes
+                        if item.verification_result not in {"remote_failure", "PreconditionFailure"}
+                    ],
+                    prior_completed_task_ids=prior_completed_task_ids,
+                )
+            result.completed_cycles += 1
+            cycles_remaining -= 1
+            cycle_index += 1
+            continue
+
         queue_snapshot = _capture_queue_snapshot(
             config,
             list_pending_fn=raw_list_pending,
@@ -2399,6 +4213,8 @@ def _run_cycle_loop(
         result.completed_cycles += 1
         cycles_remaining -= 1
         cycle_index += 1
+        if config.dry_run:
+            resume_exclude.add(outcome.task_id)
         # Persist right after the store says ``done`` (reconciled inside the
         # cycle) so a later hard kill cannot lose or invent completed ids.
         if not config.dry_run:
@@ -2407,6 +4223,31 @@ def _run_cycle_loop(
                 completed_task_ids=[item.task_id for item in result.outcomes],
                 prior_completed_task_ids=prior_completed_task_ids,
             )
+
+    if result.held:
+        lookup, _skipped, _dropped = _resolve_runnable_task(
+            config,
+            resolve_selected=resolve_selected,
+            completed_task_ids=completed_task_ids,
+            resume_exclude=resume_exclude,
+            task_is_done=task_is_done,
+            log=log,
+            cycle_number=max(cycle_index, 1),
+        )
+        if not lookup.found:
+            held_stop = _finish_if_held_cloud_tasks(
+                config,
+                result=result,
+                lookup=lookup,
+                resume_exclude=resume_exclude,
+                raw_get_next_task=raw_get_next_task,
+                tracker=tracker,
+                prior_completed_task_ids=prior_completed_task_ids,
+                log=log,
+                cycle_number=max(cycle_index, 1),
+            )
+            if held_stop == "stop":
+                return result
 
     tracker.mark_completed()
     if result.completed_cycles > 0 and not config.dry_run:

@@ -202,6 +202,10 @@ class ManagedBridge:
             from cursor_sdk._connect import post_bridge_shutdown
 
             post_bridge_shutdown(self.url, self.auth_token, grace_seconds=0)
+        except KeyboardInterrupt:
+            # A second Ctrl+C while we are already shutting down means "hurry
+            # up", not "print a traceback": skip the graceful RPC and kill.
+            logger.debug("Graceful bridge shutdown interrupted; killing the bridge tree")
         except Exception:
             logger.debug("Graceful bridge shutdown failed", exc_info=True)
         _terminate_process(self.process)
@@ -315,6 +319,11 @@ def install_env_fallback_default_client(*, url: str, auth_token: str) -> Any:
     return client
 
 
+def bridge_env_names() -> tuple[str, ...]:
+    """Environment variables that point the SDK at a bridge endpoint."""
+    return (_BRIDGE_URL_ENV, _BRIDGE_TOKEN_ENV, _BRIDGE_AUTH_TOKEN_ENV)
+
+
 def bridge_env_configured() -> bool:
     """Return True when the SDK can attach to an existing bridge endpoint."""
     url = os.environ.get(_BRIDGE_URL_ENV, "").strip()
@@ -399,6 +408,10 @@ def launch_bridge_for_windows(
 
             endpoint = BridgeEndpoint.from_discovery(discovery)
             _configure_bridge_env(url=endpoint.url, auth_token=endpoint.auth_token)
+            # Lets failure reports read the bridge's own ``runs.error_code``.
+            from cyclopsctl.bridge_store import configure_bridge_state_root
+
+            configure_bridge_state_root(endpoint.state_root or None)
             logger.info("Started cursor-sdk-bridge at %s for %s", endpoint.url, workspace)
             _append_bridge_log(
                 f"[pid {process.pid}] started cursor-sdk-bridge at {endpoint.url} "
@@ -504,6 +517,9 @@ def managed_sdk_bridge(
     install_client: InstallClientFn | None = None,
 ) -> Iterator[ManagedBridge | None]:
     """Context manager that starts and stops a Windows bridge when needed."""
+    from cyclopsctl.resources import apply_agent_session_env, clear_agent_session_env
+
+    apply_agent_session_env()
     bridge = ensure_sdk_bridge(
         workspace,
         timeout=timeout,
@@ -514,6 +530,7 @@ def managed_sdk_bridge(
     try:
         yield bridge
     finally:
+        clear_agent_session_env()
         if bridge is not None:
             bridge.close()
             # ``recover_managed_bridge`` may have replaced the bridge we
@@ -528,13 +545,18 @@ def bridge_spawn_kwargs() -> dict[str, Any]:
 
     Windows: ``CREATE_NEW_PROCESS_GROUP`` so a console Ctrl+C reaches only
     cyclopsctl (which then cancels the run and closes the bridge in order)
-    instead of racing node's own handler. POSIX: ``start_new_session`` so the
-    whole tree can be killed with ``killpg``, including grandchildren whose
-    intermediate shell already exited.
+    instead of racing node's own handler, plus ``CREATE_NO_WINDOW`` so the
+    bridge - and the agent, shells and builds under it - get their own hidden
+    console instead of sharing the operator's terminal (a frozen IDE terminal
+    would otherwise freeze the whole agent tree). POSIX: ``start_new_session``
+    so the whole tree can be killed with ``killpg``, including grandchildren
+    whose intermediate shell already exited.
     """
     if sys.platform == "win32":
+        from cyclopsctl.console import detached_console_popen_kwargs, merge_creationflags
+
         flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        return {"creationflags": flag} if flag else {}
+        return merge_creationflags({"creationflags": flag}, detached_console_popen_kwargs())
     return {"start_new_session": True}
 
 
@@ -611,12 +633,19 @@ def kill_active_bridges() -> None:
 
 def _taskkill_tree(pid: int) -> bool:
     """Kill a Windows process tree via ``taskkill /F /T``. Returns success."""
+    from cyclopsctl.console import detached_console_popen_kwargs
+
     try:
         result = subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(pid)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            # Bounded: taskkill itself hangs when a target is wedged in an
+            # unreadable console, and an unbounded wait here froze a run for
+            # hours. Its own hidden console keeps it out of that trap.
+            timeout=30,
+            **detached_console_popen_kwargs(),
         )
         return result.returncode == 0
     except Exception:

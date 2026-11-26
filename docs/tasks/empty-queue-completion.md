@@ -1,6 +1,6 @@
 # Empty queue completion
 
-When the native queue has no pending parent tasks, `TaskBackend.get_next()` returns `found: false`. The cyclopsctl treats that as **normal completion**, not a failure.
+When the native queue has no pending parent tasks, `TaskBackend.get_next()` returns `found: false`. The cyclopsctl treats that as **normal completion**, not a failure. **Phased tags** with a current gate or deferred later-phase work are not "empty" — see `docs/tasks/phase-queue-hold.md` and `docs/tasks/phase-gates.md`. A run that stops with only **held** cloud tasks left is not empty either (exit **6**, `docs/tasks/cloud-held-exit.md`).
 
 ## API
 
@@ -34,7 +34,7 @@ Before accepting an empty `next`, the loop lists the tag's non-done tasks (`list
 | `blocked_ids` | `NextTaskLookup.blocked_task_ids` from the backend (tasks waiting on unfinished dependencies), else `pending_ids` |
 | `reason` | The backend's own explanation (`NextTaskLookup.reason`) |
 
-The run stops with that error: no `Task queue empty` message, `empty_queue` stays `False`, the state file is **not** cleared (`tracker.mark_completed()` is not called), and history is not written. The same guard runs after each cycle when `write_next_handover` would otherwise write `# Task ID: 0` while runnable work remains. Tasks with parked statuses (`blocked`, `deferred`, `review`, `cancelled`) do not count as remaining work.
+The run stops with that error: no `Task queue empty` message, `empty_queue` stays `False`, the state file is **not** cleared (`tracker.mark_completed()` is not called), and history is not written. The same guard runs after each cycle when `write_next_handover` would otherwise write `# Task ID: 0` while runnable work remains. Tasks with parked statuses (`blocked`, `deferred`, `review`, `cancelled`) do not count as remaining work on an unphased tag. A phased tag with a current gate is not an empty queue even when the only leftover tasks are `deferred`; see `phase-queue-hold.md`.
 
 Regression: a relaunch mid-phase with a stale resume list used to skip the runnable frontier, find nothing left, and report the phase complete with tasks still pending.
 

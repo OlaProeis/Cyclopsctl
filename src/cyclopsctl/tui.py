@@ -42,7 +42,7 @@ ACTIVITY_PANEL_HORIZONTAL_PADDING = 6
 # Phases where an SDK agent run is actively in progress and may go silent
 # for long stretches (e.g. a slow test suite). A heartbeat reassures the
 # user that cyclopsctl has not hung during these windows.
-ACTIVE_RUN_PHASES = frozenset({"implementation", "update"})
+ACTIVE_RUN_PHASES = frozenset({"implementation", "verify-fix", "update", "cloud"})
 HEARTBEAT_IDLE_THRESHOLD_SECONDS = 15.0
 HEARTBEAT_REFRESH_PER_SECOND = 2
 
@@ -63,6 +63,7 @@ class StepStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
     DONE = "done"
+    FAILED = "failed"
 
 
 class AgentPlanItemStatus(str, Enum):
@@ -75,15 +76,30 @@ class AgentPlanItemStatus(str, Enum):
 STEP_DEFINITIONS: tuple[tuple[str, str], ...] = (
     ("resolve", "Resolve next task"),
     ("implementation", "Implementation"),
+    ("suite", "Full verification (cyclopsctl)"),
     ("snapshot", "Snapshot handover"),
     ("update", "Update phase"),
     ("verify", "Verify handover"),
+    ("cloud_preconditions", "Cloud preconditions"),
+    ("cloud_agent", "Cloud agent"),
+    ("cloud_result", "Write result"),
+)
+
+# Steps that only exist for some runs; hidden while nothing has happened.
+OPTIONAL_STEPS: frozenset[str] = frozenset({"suite"})
+LOCAL_CYCLE_STEPS: frozenset[str] = frozenset(
+    {"implementation", "snapshot", "update", "verify"}
+)
+CLOUD_CYCLE_STEPS: frozenset[str] = frozenset(
+    {"cloud_preconditions", "cloud_agent", "cloud_result"}
 )
 
 
 def _step_icon(status: StepStatus) -> str:
     if status is StepStatus.DONE:
         return "[green]✓[/green]"
+    if status is StepStatus.FAILED:
+        return "[red]✗[/red]"
     if status is StepStatus.RUNNING:
         return "[yellow]●[/yellow]"
     return "[dim]○[/dim]"
@@ -305,6 +321,10 @@ class RunDashboardState:
     impl_status: str = ""
     update_status: str = ""
     verification_result: str = ""
+    verification_detail: str = ""
+    cloud_cycle: bool = False
+    cloud_checks: list[Any] = field(default_factory=list)
+    operator_warnings: list[str] = field(default_factory=list)
     activity_lines: list[str] = field(default_factory=list)
     agent_plan: AgentPlanState = field(default_factory=AgentPlanState)
     queue_strip: TaskQueueStripState = field(default_factory=TaskQueueStripState)
@@ -314,6 +334,38 @@ class RunDashboardState:
     last_activity_monotonic: float | None = None
     phase_started_monotonic: float | None = None
     complexity_warning: str = ""
+    # Orchestrator-owned verification (full suite) for the current cycle.
+    suite_command: str = ""
+    suite_log_name: str = ""
+    suite_attempt: int = 0
+    suite_started_monotonic: float | None = None
+    suite_result: str = ""
+
+    def begin_suite(
+        self, *, command: str, log_name: str, attempt: int, now: float
+    ) -> None:
+        """Mark the start of a cyclopsctl-run verification command."""
+        self.suite_command = command
+        self.suite_log_name = log_name
+        self.suite_attempt = attempt
+        self.suite_started_monotonic = now
+        self.suite_result = ""
+
+    def end_suite(self, result: str) -> None:
+        self.suite_started_monotonic = None
+        self.suite_result = result
+
+    def clear_suite(self) -> None:
+        self.suite_command = ""
+        self.suite_log_name = ""
+        self.suite_attempt = 0
+        self.suite_started_monotonic = None
+        self.suite_result = ""
+
+    @property
+    def suite_seen(self) -> bool:
+        """True once cyclopsctl-run verification started in this cycle."""
+        return bool(self.suite_command)
 
     def note_activity(self, now: float) -> None:
         """Record the monotonic time of the most recent agent activity."""
@@ -392,6 +444,32 @@ class RichCycleLogger(CycleLogger):
         if self.on_update is not None:
             self.on_update()
 
+    def note_run_warning(self, message: str) -> None:
+        """Keep one operator warning on the dashboard until a cloud check list replaces it."""
+        text = message.strip()
+        if text and text not in self.state.operator_warnings:
+            self.state.operator_warnings.append(text)
+            self._refresh()
+
+    def note_cloud_checks(self, checks: Sequence[Any]) -> None:
+        """Show every cloud precondition, with failures as yellow warnings."""
+        from cyclopsctl.cloud_executor import format_precondition_check
+
+        self.state.cloud_checks = list(checks)
+        failed = [check for check in checks if not getattr(check, "ok", False)]
+        self.state.operator_warnings = [format_precondition_check(check) for check in failed]
+        if failed:
+            self.state.set_step("cloud_preconditions", StepStatus.FAILED)
+            first = failed[0]
+            detail = str(getattr(first, "detail", "") or "")
+            advice = str(getattr(first, "advice", "") or "")
+            self.state.verification_detail = f"{detail}; {advice}" if advice else detail
+        else:
+            self.state.set_step("cloud_preconditions", StepStatus.DONE)
+            self.state.set_step("cloud_agent", StepStatus.RUNNING)
+            self.state.verification_detail = ""
+        self._refresh()
+
     def append_activity(self, line: str) -> None:
         """Record one agent activity line and refresh the dashboard when due."""
         self.state.append_activity(line)
@@ -440,12 +518,15 @@ class RichCycleLogger(CycleLogger):
         self.state.next_task_id = next_task_id
         self.state.next_task_title = next_task_title
         self.state.model_id = model_id
-        self.state.phase = "implementation"
         self.state.agent_id = ""
         self.state.run_id = ""
         self.state.impl_status = ""
         self.state.update_status = ""
         self.state.verification_result = ""
+        self.state.verification_detail = ""
+        self.state.cloud_checks = []
+        self.state.cloud_cycle = model_id == "cloud"
+        self.state.clear_suite()
         self.state.clear_activity()
         self.state.clear_agent_plan()
         if queue_snapshot is not None:
@@ -453,8 +534,14 @@ class RichCycleLogger(CycleLogger):
         self._last_activity_refresh = -self.activity_refresh_interval
         self.state.reset_steps()
         self.state.set_step("resolve", StepStatus.DONE)
-        self.state.set_step("implementation", StepStatus.RUNNING)
-        self.state.begin_active_phase(self._monotonic())
+        if model_id == "cloud":
+            self.state.phase = "cloud"
+            self.state.set_step("cloud_preconditions", StepStatus.RUNNING)
+            self.state.begin_active_phase(self._monotonic())
+        else:
+            self.state.phase = "implementation"
+            self.state.set_step("implementation", StepStatus.RUNNING)
+            self.state.begin_active_phase(self._monotonic())
         self._refresh()
         return super().log_cycle_start(
             cycle_number=cycle_number,
@@ -485,6 +572,9 @@ class RichCycleLogger(CycleLogger):
             self.state.impl_status = status
             self.state.set_step("implementation", StepStatus.DONE)
             self.state.set_step("snapshot", StepStatus.RUNNING)
+        elif phase == "verify-fix":
+            # The agent's fix follow-up is done; cyclopsctl re-runs the suite next.
+            self.state.phase = "verification"
         elif phase == "update":
             self.state.phase = "verify"
             self.state.update_status = status
@@ -498,6 +588,70 @@ class RichCycleLogger(CycleLogger):
             agent_id=agent_id,
             run_id=run_id,
             status=status,
+            timestamp=timestamp,
+        )
+
+    def log_suite_start(
+        self,
+        *,
+        cycle_number: int,
+        command: str,
+        attempt: int,
+        log_path: Path,
+        timeout_minutes: int,
+        timestamp: Any = None,
+    ) -> None:
+        # Verification runs between implementation and the handover snapshot,
+        # so undo the "snapshot next" guess made when implementation finished.
+        self.state.phase = "verification"
+        self.state.set_step("snapshot", StepStatus.PENDING)
+        self.state.set_step("suite", StepStatus.RUNNING)
+        self.state.begin_suite(
+            command=command,
+            log_name=log_path.name,
+            attempt=attempt,
+            now=self._monotonic(),
+        )
+        self.state.end_active_phase()
+        self._refresh()
+        super().log_suite_start(
+            cycle_number=cycle_number,
+            command=command,
+            attempt=attempt,
+            log_path=log_path,
+            timeout_minutes=timeout_minutes,
+            timestamp=timestamp,
+        )
+
+    def log_suite_result(
+        self,
+        *,
+        cycle_number: int,
+        attempt: int,
+        passed: bool,
+        detail: str,
+        log_path: Path,
+        elapsed_seconds: float | None = None,
+        timestamp: Any = None,
+    ) -> None:
+        self.state.end_suite(detail)
+        if passed:
+            self.state.set_step("suite", StepStatus.DONE)
+            self.state.phase = "snapshot"
+            self.state.set_step("snapshot", StepStatus.RUNNING)
+        else:
+            # Stays RUNNING while a fix follow-up + re-run may follow; the
+            # step label shows the failure so the operator sees what is going on.
+            self.state.phase = "verify-fix"
+            self.state.begin_active_phase(self._monotonic())
+        self._refresh()
+        super().log_suite_result(
+            cycle_number=cycle_number,
+            attempt=attempt,
+            passed=passed,
+            detail=detail,
+            log_path=log_path,
+            elapsed_seconds=elapsed_seconds,
             timestamp=timestamp,
         )
 
@@ -515,6 +669,10 @@ class RichCycleLogger(CycleLogger):
         timestamp: Any = None,
     ) -> None:
         if label == "before":
+            # Verification that ended red with no fix budget left still hands
+            # over to the update phase ([verification] on_failure = "continue").
+            if self.state.step_status.get("suite") is StepStatus.RUNNING:
+                self.state.set_step("suite", StepStatus.DONE)
             self.state.phase = "update"
             self.state.set_step("update", StepStatus.RUNNING)
             self.state.begin_active_phase(self._monotonic())
@@ -565,6 +723,25 @@ class RichCycleLogger(CycleLogger):
         )
 
     def log_cycle(self, record: CycleLogRecord) -> None:
+        if record.model_id == "cloud":
+            self.state.phase = "complete"
+            self.state.verification_result = record.verification_result
+            self.state.agent_id = record.agent_id
+            self.state.run_id = record.impl_run_id
+            self.state.impl_status = record.impl_status
+            self.state.end_active_phase()
+            if record.verification_result == "cloud":
+                self.state.set_step("cloud_preconditions", StepStatus.DONE)
+                self.state.set_step("cloud_agent", StepStatus.DONE)
+                self.state.set_step("cloud_result", StepStatus.DONE)
+                self.state.operator_warnings = []
+            elif record.verification_result == "PreconditionFailure":
+                self.state.set_step("cloud_preconditions", StepStatus.FAILED)
+            elif record.verification_result == "remote_failure":
+                self.state.set_step("cloud_preconditions", StepStatus.DONE)
+                self.state.set_step("cloud_agent", StepStatus.FAILED)
+                if self.state.verification_detail:
+                    self.state.operator_warnings = [self.state.verification_detail]
         self._refresh()
         super().log_cycle(record)
 
@@ -660,6 +837,46 @@ def render_heartbeat(
     return Text.assemble(("\u23f3 ", "yellow"), (message, "yellow"))
 
 
+def format_suite_step_label(state: RunDashboardState, *, now: float | None = None) -> str:
+    """Label for the cyclopsctl-run verification step.
+
+    A running suite shows its elapsed time and log file so a long
+    ``cargo test`` never looks like a hung orchestrator; a finished one shows
+    its verdict.
+    """
+    label = "Full verification (cyclopsctl)"
+    if state.suite_attempt:
+        label += f" · re-run #{state.suite_attempt}"
+    if state.suite_started_monotonic is not None:
+        current = time.monotonic() if now is None else now
+        label += f" · running {format_elapsed_short(current - state.suite_started_monotonic)}"
+    elif state.suite_result:
+        label += f" · {state.suite_result}"
+    if state.suite_log_name:
+        label += f" · {state.suite_log_name}"
+    return label
+
+
+def render_cloud_check_section(checks: Sequence[Any]) -> RenderableType | None:
+    """Build the cloud precondition list, or ``None`` when there is nothing to show."""
+    if not checks:
+        return None
+    from cyclopsctl.cloud_executor import format_precondition_check
+
+    table = Table(show_header=False, box=None, padding=(0, 1))
+    table.add_column(width=2)
+    table.add_column()
+    for check in checks:
+        if getattr(check, "ok", False):
+            table.add_row("[green]✓[/green]", Text(str(getattr(check, "name", ""))))
+        else:
+            table.add_row(
+                "[red]✗[/red]",
+                Text(format_precondition_check(check), style="yellow"),
+            )
+    return Group(Text("Cloud checks", style="bold"), table)
+
+
 def render_dashboard(
     state: RunDashboardState,
     *,
@@ -703,18 +920,33 @@ def render_dashboard(
         meta.add_row("Agent", state.agent_id)
     if state.run_id:
         meta.add_row("Run", state.run_id)
-    if state.impl_status:
+    if state.impl_status and not (
+        state.cloud_cycle and state.impl_status == state.verification_result
+    ):
         meta.add_row("Impl status", state.impl_status)
     if state.update_status:
         meta.add_row("Update status", state.update_status)
     if state.verification_result:
-        meta.add_row("Verification", state.verification_result)
+        shown = state.verification_result
+        if state.verification_detail:
+            shown = f"{shown}: {state.verification_detail}"
+        meta.add_row("Verification", shown)
+    if state.suite_seen:
+        meta.add_row("Suite", state.suite_command)
 
     steps = Table(show_header=False, box=None, padding=(0, 1))
     steps.add_column(width=2)
     steps.add_column()
     for key, label in STEP_DEFINITIONS:
+        if key in OPTIONAL_STEPS and not state.suite_seen:
+            continue
+        if state.cloud_cycle and key in LOCAL_CYCLE_STEPS:
+            continue
+        if not state.cloud_cycle and key in CLOUD_CYCLE_STEPS:
+            continue
         status = state.step_status.get(key, StepStatus.PENDING)
+        if key == "suite":
+            label = format_suite_step_label(state, now=now)
         steps.add_row(_step_icon(status), label)
 
     sections: list[RenderableType] = [
@@ -728,6 +960,10 @@ def render_dashboard(
                 Text(""),
             ]
         )
+    if state.operator_warnings:
+        for warning in state.operator_warnings:
+            sections.append(Text(warning, style="yellow"))
+        sections.append(Text(""))
     heartbeat = render_heartbeat(state, now=now)
     if heartbeat is not None:
         sections.extend([heartbeat, Text("")])
@@ -741,6 +977,14 @@ def render_dashboard(
         Text(""),
         meta,
         Text(""),
+        ]
+    )
+    cloud_checks = render_cloud_check_section(state.cloud_checks)
+    if cloud_checks is not None:
+        sections.append(cloud_checks)
+        sections.append(Text(""))
+    sections.extend(
+        [
         Text("Steps", style="bold"),
         steps,
         ]
@@ -922,8 +1166,19 @@ def _truncate_title(title: str, *, max_len: int = SUMMARY_TITLE_MAX_LEN) -> str:
     return title[: max_len - 1] + "…"
 
 
+def outcome_verification_label(outcome: RunSummaryOutcome) -> str:
+    """Verification cell, including a cloud hold reason when one was recorded."""
+    result = outcome.verification_result
+    detail = str(getattr(outcome, "verification_detail", "") or "")
+    if detail and detail not in result:
+        return f"{result}: {detail}"
+    return result
+
+
 def _verification_style(result: str) -> str:
-    normalized = result.lower()
+    from rich.markup import escape
+
+    normalized = result.split(":", 1)[0].strip().lower()
     if normalized in {"passed", "pass", "ok", "success"}:
         return "[green]passed[/green]"
     if normalized in {"failed", "fail", "error"}:
@@ -932,7 +1187,9 @@ def _verification_style(result: str) -> str:
         return "[yellow]interrupted[/yellow]"
     if normalized == "dry-run":
         return "[cyan]dry-run[/cyan]"
-    return result
+    if normalized in {"preconditionfailure", "remote_failure"}:
+        return f"[yellow]{escape(result)}[/yellow]"
+    return escape(result)
 
 
 def render_summary_table(outcomes: list[RunSummaryOutcome]) -> Table:
@@ -952,7 +1209,7 @@ def render_summary_table(outcomes: list[RunSummaryOutcome]) -> Table:
             _truncate_title(outcome.task_title),
             outcome.model_id,
             format_duration(outcome.duration_seconds),
-            _verification_style(outcome.verification_result),
+            _verification_style(outcome_verification_label(outcome)),
         ]
         if "Agent ID" in columns:
             row.extend([_outcome_agent_id(outcome), _outcome_impl_run_id(outcome)])
@@ -976,7 +1233,7 @@ def format_plain_summary(outcomes: list[RunSummaryOutcome]) -> str:
             _truncate_title(outcome.task_title),
             outcome.model_id,
             format_duration(outcome.duration_seconds),
-            outcome.verification_result,
+            outcome_verification_label(outcome),
         ]
         if "Agent ID" in headers:
             row.extend([_outcome_agent_id(outcome), _outcome_impl_run_id(outcome)])

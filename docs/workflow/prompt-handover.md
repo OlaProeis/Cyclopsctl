@@ -41,4 +41,8 @@ Startup logs: `Using current-handover-prompt.md for cycle 1` vs `Starting fresh 
 
 `PromptError` — missing file, or missing/invalid marker when required.
 
-Tests: `tests/test_prompt.py`.
+## Synced handover from the queue
+
+`render_synced_handover` builds `current-handover-prompt.md` from `TaskShowDetail`. Done cloud dependency result paths are optional; see `tasks/handover-external-agent-results.md`.
+
+Tests: `tests/test_prompt.py`, `tests/test_bootstrap.py` (synced handover and external-agent section).

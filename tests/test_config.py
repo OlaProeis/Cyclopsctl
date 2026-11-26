@@ -9,13 +9,22 @@ import pytest
 
 from cyclopsctl.cli import main
 from cyclopsctl.config import (
+    DEFAULT_CONFIG_FILENAME,
+    CloudConfig,
     ConfigError,
+    DeskConfig,
+    PhasesRunConfig,
     build_doctor_config,
     build_run_config,
     build_status_config,
+    discover_config_path,
     load_run_config,
+    parse_cloud_config,
+    parse_desk_config,
+    parse_phases_run_config,
     resolve_project_root,
 )
+from cyclopsctl.tasks.models import resolve_replan_model
 
 
 @pytest.fixture
@@ -128,6 +137,77 @@ def test_config_file_with_cli_override(project_tree: Path, tmp_path: Path):
     )
     assert cfg.cycles == 2
     assert cfg.tag == "master"
+
+
+def test_discover_config_path_prefers_explicit_then_project_root(project_tree: Path, tmp_path):
+    explicit = tmp_path / "elsewhere.toml"
+    assert discover_config_path(explicit, project_tree) == explicit
+    assert discover_config_path(None, project_tree) is None
+    toml_path = project_tree / DEFAULT_CONFIG_FILENAME
+    toml_path.write_text("cycles = 1\n", encoding="utf-8")
+    assert discover_config_path(None, project_tree) == toml_path
+    # A directory of that name is not a config file.
+    toml_path.unlink()
+    toml_path.mkdir()
+    assert discover_config_path(None, project_tree) is None
+
+
+def test_project_root_toml_is_loaded_without_config_flag(project_tree: Path):
+    """The overnight bug: [resources]/[verification] were ignored unless --config was passed."""
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        textwrap.dedent(
+            """
+            cycles = 4
+            first_prompt = "prompts/first.md"
+            current_handover = "current-handover-prompt.md"
+            update_handover = "update-handover-prompt.md"
+
+            [resources]
+            max_build_jobs = 3
+            max_memory_gb = 6
+
+            [verification]
+            run_by = "orchestrator"
+            command = "cargo test"
+            timeout_minutes = 12
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_run_config(project_root=project_tree)
+    assert cfg.cycles == 4
+    assert cfg.resources.max_build_jobs == 3
+    assert cfg.resources.max_memory_gb == 6
+    assert cfg.verification.command == "cargo test"
+    assert cfg.verification.timeout_minutes == 12
+    assert cfg.config_path == (project_tree / DEFAULT_CONFIG_FILENAME).resolve()
+    # CLI flags still win over the discovered file.
+    assert load_run_config(project_root=project_tree, cycles=1).cycles == 1
+
+
+def test_no_project_root_toml_means_defaults_and_no_config_path(project_tree: Path):
+    cfg = load_run_config(
+        project_root=project_tree,
+        cycles=2,
+        first_prompt=project_tree / "prompts" / "first.md",
+        current_handover=project_tree / "current-handover-prompt.md",
+        update_handover=project_tree / "update-handover-prompt.md",
+    )
+    assert cfg.config_path is None
+    assert cfg.verification.command is None
+
+
+def test_launch_and_doctor_loaders_discover_project_root_toml(project_tree: Path):
+    from cyclopsctl.config import load_doctor_config, load_launch_config, load_status_config
+
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        'first_prompt = "prompts/first.md"\ntag = "night"\nstate_file = "custom-state.json"\n',
+        encoding="utf-8",
+    )
+    assert load_launch_config(project_root=project_tree).tag == "night"
+    assert load_doctor_config(project_root=project_tree).tag == "night"
+    status = load_status_config(project_root=project_tree)
+    assert status.state_file is not None and status.state_file.name == "custom-state.json"
 
 
 def test_plain_from_toml_when_cli_flag_not_set(project_tree: Path, tmp_path: Path):
@@ -353,6 +433,199 @@ def test_invalid_retry_on_raises(project_tree: Path):
     cli["retry_on"] = "always"
     with pytest.raises(ConfigError, match="retry-on"):
         build_run_config(cli)
+
+
+def test_parse_phases_run_config_defaults():
+    cfg = parse_phases_run_config({}, {})
+    assert cfg == PhasesRunConfig()
+
+
+def test_parse_phases_run_config_reads_phases_section():
+    file_cfg = {
+        "phases": {
+            "replan_on_stuck": False,
+            "max_stuck_replans": 5,
+            "max_new_tasks": 20,
+            "replan_model": "composer-2.5",
+        }
+    }
+    cfg = parse_phases_run_config({}, file_cfg)
+    assert cfg.replan_on_stuck is False
+    assert cfg.max_stuck_replans == 5
+    assert cfg.max_new_tasks == 20
+    assert cfg.replan_model == "composer-2.5"
+
+
+def test_build_run_config_includes_phases_defaults(project_tree: Path):
+    cfg = build_run_config(_base_cli(project_tree))
+    assert cfg.phases == PhasesRunConfig()
+
+
+def test_load_run_config_merges_phases_from_toml(project_tree: Path):
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        textwrap.dedent(
+            f"""
+            cycles = 2
+            project_root = "{project_tree.as_posix()}"
+            first_prompt = "prompts/first.md"
+            current_handover = "current-handover-prompt.md"
+            update_handover = "update-handover-prompt.md"
+
+            [phases]
+            replan_on_stuck = false
+            max_stuck_replans = 1
+            max_new_tasks = 4
+            replan_model = "custom-replan"
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_run_config(project_root=project_tree)
+    assert cfg.phases.replan_on_stuck is False
+    assert cfg.phases.max_stuck_replans == 1
+    assert cfg.phases.max_new_tasks == 4
+    assert cfg.phases.replan_model == "custom-replan"
+
+
+def test_phases_replan_model_resolves_explicit_id():
+    selection = resolve_replan_model("my-replan-model")
+    assert selection.id == "my-replan-model"
+
+
+def test_phases_replan_model_resolves_auto_like_parse_model():
+    from cursor_sdk import SDKModel
+
+    def list_models(**_kwargs):
+        return [
+            SDKModel(id="composer-2.5", display_name="Composer", description=""),
+        ]
+
+    selection = resolve_replan_model("auto", list_models=list_models)
+    assert selection.id == "composer-2.5"
+
+
+def test_parse_desk_config_defaults_without_section():
+    cfg = parse_desk_config({}, {})
+    assert cfg == DeskConfig()
+    assert cfg.auto_start is True
+
+
+def test_parse_desk_config_reads_auto_start_false():
+    cfg = parse_desk_config({}, {"desk": {"auto_start": False}})
+    assert cfg.auto_start is False
+
+
+def test_load_run_config_merges_desk_from_toml(project_tree: Path):
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        textwrap.dedent(
+            f"""
+            cycles = 2
+            project_root = "{project_tree.as_posix()}"
+            first_prompt = "prompts/first.md"
+            current_handover = "current-handover-prompt.md"
+            update_handover = "update-handover-prompt.md"
+
+            [desk]
+            auto_start = false
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_run_config(project_root=project_tree)
+    assert cfg.desk.auto_start is False
+
+
+def test_build_run_config_desk_defaults_without_section(project_tree: Path):
+    cfg = build_run_config(_base_cli(project_tree))
+    assert cfg.desk == DeskConfig()
+    assert cfg.desk.auto_start is True
+
+
+def test_parse_cloud_config_defaults():
+    cfg = parse_cloud_config({}, {})
+    assert cfg == CloudConfig()
+    assert cfg.enabled_specified is False
+    assert cfg.is_configured() is False
+
+
+def test_parse_cloud_config_round_trip():
+    file_cfg = {
+        "cloud": {
+            "enabled": True,
+            "mark_tasks": False,
+            "max_tasks": 12,
+            "model": "cloud-model-1",
+            "timeout_seconds": 7200,
+            "poll_seconds": 30,
+        }
+    }
+    cfg = parse_cloud_config({}, file_cfg)
+    assert cfg.enabled is True
+    assert cfg.enabled_specified is True
+    assert cfg.is_configured() is True
+    assert cfg.mark_tasks is False
+    assert cfg.max_tasks == 12
+    assert cfg.model == "cloud-model-1"
+    assert cfg.timeout_seconds == 7200
+    assert cfg.poll_seconds == 30
+
+
+@pytest.mark.parametrize(
+    ("toml_extra", "match"),
+    [
+        ("poll_seconds = 0", "poll_seconds must be positive"),
+        ("max_tasks = -1", "max_tasks must be non-negative"),
+        ("enabled = \"yes\"", "cloud.enabled must be a boolean"),
+        ("bogus = true", "unknown cloud key"),
+    ],
+)
+def test_parse_cloud_config_validation_errors(toml_extra: str, match: str):
+    body = textwrap.dedent(
+        f"""
+        [cloud]
+        {toml_extra}
+        """
+    )
+    import tomllib
+
+    file_cfg = tomllib.loads(body)
+    with pytest.raises(ConfigError, match=match):
+        parse_cloud_config({}, file_cfg)
+
+
+def test_build_run_config_cloud_defaults_without_section(project_tree: Path):
+    cfg = build_run_config(_base_cli(project_tree))
+    assert cfg.cloud == CloudConfig()
+
+
+def test_load_run_config_merges_cloud_from_toml(project_tree: Path):
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        textwrap.dedent(
+            f"""
+            cycles = 2
+            project_root = "{project_tree.as_posix()}"
+            first_prompt = "prompts/first.md"
+            current_handover = "current-handover-prompt.md"
+            update_handover = "update-handover-prompt.md"
+
+            [cloud]
+            enabled = true
+            mark_tasks = false
+            max_tasks = 0
+            model = "my-cloud"
+            timeout_seconds = 100
+            poll_seconds = 5
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_run_config(project_root=project_tree)
+    assert cfg.cloud.enabled is True
+    assert cfg.cloud.mark_tasks is False
+    assert cfg.cloud.max_tasks == 0
+    assert cfg.cloud.model == "my-cloud"
+    assert cfg.cloud.timeout_seconds == 100
+    assert cfg.cloud.poll_seconds == 5
 
 
 def test_cli_run_invalid_project_root_exits_nonzero():

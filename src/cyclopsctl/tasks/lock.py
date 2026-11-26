@@ -42,8 +42,8 @@ def _held() -> dict[str, int]:
     return held
 
 
-def _try_lock_fd(fd: int) -> bool:
-    """Non-blocking exclusive lock attempt; True on success."""
+def try_lock_fd(fd: int) -> bool:
+    """Non-blocking exclusive lock attempt on an open file descriptor; True on success."""
     if sys.platform == "win32":
         import msvcrt
 
@@ -61,7 +61,8 @@ def _try_lock_fd(fd: int) -> bool:
         return False
 
 
-def _unlock_fd(fd: int) -> None:
+def unlock_fd(fd: int) -> None:
+    """Release an exclusive lock previously acquired with ``try_lock_fd``."""
     if sys.platform == "win32":
         import msvcrt
 
@@ -117,7 +118,7 @@ def task_store_lock(
     if fd is not None:
         deadline = time.monotonic() + timeout
         while True:
-            if _try_lock_fd(fd):
+            if try_lock_fd(fd):
                 acquired = True
                 break
             if time.monotonic() >= deadline:
@@ -134,8 +135,69 @@ def task_store_lock(
         held[key] = 0
         if fd is not None:
             if acquired:
-                _unlock_fd(fd)
+                unlock_fd(fd)
             os.close(fd)
 
 
-__all__ = ["TaskStoreLockTimeout", "lock_path_for", "task_store_lock"]
+def _nb_handles() -> dict[str, int]:
+    handles = getattr(_local, "nb_handles", None)
+    if handles is None:
+        handles = {}
+        _local.nb_handles = handles
+    return handles
+
+
+def _path_lock_key(path: Path) -> str:
+    return str(path.resolve()) if path.is_absolute() else str(path)
+
+
+def try_lock(path: Path) -> bool:
+    """Attempt a non-blocking exclusive advisory lock for ``path``.
+
+    Returns ``True`` when this thread holds the lock (call ``release_lock`` to
+    release). Returns ``False`` when another holder already has the lock, or
+    when the lock file cannot be opened.
+    """
+    key = _path_lock_key(path)
+    handles = _nb_handles()
+    if key in handles:
+        return True
+
+    lock_file = lock_path_for(path)
+    try:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+        if sys.platform == "win32" and os.fstat(fd).st_size == 0:
+            os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        return False
+
+    if not try_lock_fd(fd):
+        os.close(fd)
+        return False
+
+    handles[key] = fd
+    return True
+
+
+def release_lock(path: Path) -> None:
+    """Release a lock acquired by ``try_lock`` for ``path`` in this thread."""
+    key = _path_lock_key(path)
+    handles = _nb_handles()
+    fd = handles.pop(key, None)
+    if fd is None:
+        return
+    unlock_fd(fd)
+    os.close(fd)
+
+
+__all__ = [
+    "TaskStoreLockTimeout",
+    "lock_path_for",
+    "release_lock",
+    "task_store_lock",
+    "try_lock",
+    "try_lock_fd",
+    "unlock_fd",
+]

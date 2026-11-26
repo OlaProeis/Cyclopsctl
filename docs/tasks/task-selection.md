@@ -1,15 +1,15 @@
 # Configurable task selection
 
-Each cyclopsctl cycle needs a **parent task** for model routing, logging, and cycle metadata. Selection is configurable via `--task-source` and optional `--task-id`.
+Each cyclopsctl cycle needs a **parent task** for model routing, logging, and cycle metadata. Selection is configurable via `--task-source` and optional `--task-id`. On **phased tags**, the same eligibility rules as `cyclopsctl tasks next` apply (open phases, uncleared gates); see `docs/tasks/phase-selection.md` and `docs/tasks/phase-gates.md`.
 
 ## Modes
 
 | Mode | CLI / TOML | Behavior |
 |------|------------|----------|
-| `handover` | `--task-source handover` (default) | Read `# Task ID:` from `current-handover-prompt.md` and load that task via `cyclopsctl tasks show`. Falls back to `cyclopsctl tasks next` when the handover file is missing, uses queue-complete **Task ID 0**, points at an unknown id, points at a task that is neither `pending` nor `in-progress`, or points at a runnable task whose dependencies are not done. |
+| `handover` | `--task-source handover` (default) | Read `# Task ID:` from `current-handover-prompt.md` and load that task via `cyclopsctl tasks show`. Falls back to `cyclopsctl tasks next` when the handover file is missing, uses queue-complete **Task ID 0**, points at an unknown id, points at a task that is neither `pending` nor `in-progress`, points at a runnable task whose dependencies are not done, or points at a task that fails phase eligibility (same predicate as `tasks next`; gate id/state in the fallback reason). |
 | `sequential` | `--task-source sequential` | `cyclopsctl tasks next`: lowest `in-progress`, then lowest `pending` parent id whose dependencies are done. Resume excludes are forwarded. |
 
-**Pin one cycle:** `--task-id N` (TOML: `task_id = N`) validates the task exists and is runnable (`pending` or `in-progress`, `task_status_is_runnable`) via `cyclopsctl tasks show`, applies only to the **next** cycle, then normal `task_source` resumes.
+**Pin one cycle:** `--task-id N` (TOML: `task_id = N`) validates the task exists, is runnable (`pending` or `in-progress`), and passes `task_selection_eligibility_reason` (phase gates when phased). `cli.py` runs `validate_pinned_task_for_cycle` before the bridge; the resolver uses the same helper on cycle 1. Applies only to the **next** cycle, then normal `task_source` resumes.
 
 **`in-progress` is a continuation signal.** At cycle start the loop sets the selected task to `in-progress` (`loop._mark_task_in_progress`); the update phase (or cyclopsctl's reconcile step) sets it to `done`. A task still `in-progress` on the next launch means the previous cycle never finished (crash, reboot, budget breach). Both selection modes treat it as runnable so the same handover drives the retry, and `tasks next` prefers it over new pending work.
 
@@ -41,7 +41,8 @@ See `cyclopsctl.toml.example` and `docs/setup/cli-configuration.md`.
 
 | Module | Role |
 |--------|------|
-| `task_selection.py` | `resolve_cycle_task`, `build_cycle_task_resolver`, mismatch message formatting |
+| `task_selection.py` | `resolve_cycle_task`, `build_cycle_task_resolver`, `validate_pinned_task_for_cycle`, mismatch message formatting |
+| `tasks/cli.py` | `task_selection_eligibility_reason` (store + phase context for handover/pin checks) |
 | `tasks/native_backend.py` | `list_pending`, `show`, `get_next` via native store |
 | `loop.py` | Wires resolver; warns on selected vs next mismatch |
 | `config.py` | `CyclopsctlConfig.task_source`, `pinned_task_id` |
@@ -52,5 +53,5 @@ In `sequential` mode the cyclopsctl drives cycles by lowest pending id; the upda
 
 ## Tests
 
-- `tests/test_task_selection.py` — mode resolution, pinning, validation
+- `tests/test_task_selection.py` — mode resolution, pinning, phase handover fallback and pin rejection — `pytest tests/test_task_selection.py -k phase -q`
 - `tests/test_loop.py` — integration: handover/sequential routing, mismatch warnings

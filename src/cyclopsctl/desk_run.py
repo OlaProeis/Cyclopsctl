@@ -1,0 +1,386 @@
+"""Run-side desk integration: eligibility, run id, lock, and registration."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import _thread
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from cyclopsctl.config import CyclopsctlConfig
+from cyclopsctl.state import write_atomic
+from cyclopsctl.tasks.lock import release_lock, task_store_lock, try_lock
+
+logger = logging.getLogger(__name__)
+
+_SW_SHOWMINNOACTIVE = 7
+
+ResultOutcome = Literal[
+    "completed",
+    "needs_operator",
+    "stopped",
+    "failed",
+    "host_pressure",
+]
+
+_OPERATOR_EXIT_CODES = frozenset({3, 4, 5, 6})
+_INTERRUPT_EXIT_CODE = 130
+_DEFAULT_FAILURE_EXIT_CODE = 2
+
+ENV_NO_DESK = "CYCLOPSCTL_NO_DESK"
+ENV_DESK_RUN_ID = "CYCLOPSCTL_DESK_RUN_ID"
+
+_STOP_POLL_SECONDS = 1.0
+_CTRL_CLOSE_EVENT = 2
+_console_handler_refs: list[object] = []
+
+
+def _desk_liveness_anchor(desk_dir: Path) -> Path:
+    """Path for ``try_lock``; the sidecar file is ``desk_dir/desk.lock``."""
+    return desk_dir / "desk"
+
+
+def _desk_spawn_popen_kwargs() -> dict[str, Any]:
+    """Open a new minimized console that does not steal focus (Windows only)."""
+    if sys.platform != "win32":
+        return {}
+    create_new_console = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    create_new_process_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    flags = create_new_console | create_new_process_group
+    startupinfo = subprocess.STARTUPINFO()
+    startf = getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+    startupinfo.dwFlags |= startf
+    startupinfo.wShowWindow = _SW_SHOWMINNOACTIVE
+    kwargs: dict[str, Any] = {"startupinfo": startupinfo}
+    if flags:
+        kwargs["creationflags"] = flags
+    return kwargs
+
+
+def ensure_desk_running(
+    project_root: Path,
+    desk_dir: Path,
+    popen: Callable[..., subprocess.Popen[Any]] | None = None,
+) -> None:
+    """Start the pipeline desk in a minimized console when it is not already running."""
+    if sys.platform != "win32":
+        return
+
+    anchor = _desk_liveness_anchor(desk_dir)
+    if not try_lock(anchor):
+        return
+    release_lock(anchor)
+
+    command = [
+        sys.executable,
+        "-m",
+        "cyclopsctl.desk",
+        "--project-root",
+        str(project_root),
+    ]
+    spawn = popen or subprocess.Popen
+    try:
+        spawn(
+            command,
+            cwd=str(project_root),
+            **_desk_spawn_popen_kwargs(),
+        )
+    except OSError as exc:
+        logger.warning("could not start pipeline desk: %s", exc)
+
+
+def is_desk_integration_on(config: CyclopsctlConfig, dry_run: bool) -> bool:
+    """Return whether this process should register with the pipeline desk."""
+    if sys.platform != "win32":
+        return False
+    if dry_run:
+        return False
+    if os.environ.get(ENV_NO_DESK) == "1":
+        return False
+    if not config.desk.auto_start:
+        return False
+    if ENV_DESK_RUN_ID in os.environ:
+        return True
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def generate_run_id() -> str:
+    """Return a new desk run identifier (32-char hex, no dashes)."""
+    return uuid.uuid4().hex
+
+
+def run_lock_anchor(desk_dir: Path, run_id: str) -> Path:
+    """Path passed to ``task_store_lock``; the lock file is ``<run-id>.lock`` alongside."""
+    return desk_dir / "runs" / run_id
+
+
+def registration_path(desk_dir: Path, run_id: str) -> Path:
+    return desk_dir / "runs" / f"{run_id}.json"
+
+
+def _utc_started_at() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+@contextmanager
+def take_run_lock(desk_dir: Path, run_id: str) -> Iterator[None]:
+    """Hold an exclusive run lock for the desk run's lifetime."""
+    with task_store_lock(run_lock_anchor(desk_dir, run_id)):
+        yield
+
+
+def write_registration(
+    desk_dir: Path,
+    run_id: str,
+    argv: Sequence[str],
+    cwd: str,
+    project_root: str,
+    tag: str,
+    cycles_requested: int,
+    done_at_start: int,
+    state_file: str | None,
+) -> Path:
+    """Write the one-shot registration JSON for ``run_id``."""
+    path = registration_path(desk_dir, run_id)
+    payload = {
+        "run_id": run_id,
+        "pid": os.getpid(),
+        "argv": list(argv),
+        "cwd": cwd,
+        "project_root": project_root,
+        "tag": tag,
+        "cycles_requested": cycles_requested,
+        "done_at_start": done_at_start,
+        "state_file": state_file,
+        "started_at": _utc_started_at(),
+    }
+    write_atomic(path, json.dumps(payload, indent=2) + "\n")
+    return path
+
+
+def result_path(desk_dir: Path, run_id: str) -> Path:
+    return desk_dir / "results" / f"{run_id}.json"
+
+
+def write_result_once(
+    desk_dir: Path,
+    run_id: str,
+    outcome: ResultOutcome,
+    exit_code: int,
+    cycles_finished: int,
+    cycles_requested: int,
+    tag: str,
+    task_id: int | None,
+    error_type: str,
+    reason: str,
+) -> bool:
+    """Write ``desk_dir/results/<run-id>.json`` once; return False if it already exists."""
+    path = result_path(desk_dir, run_id)
+    if path.exists():
+        return False
+    payload = {
+        "run_id": run_id,
+        "outcome": outcome,
+        "exit_code": exit_code,
+        "cycles_finished": cycles_finished,
+        "cycles_requested": cycles_requested,
+        "tag": tag,
+        "task_id": task_id,
+        "error_type": error_type,
+        "reason": reason,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    owned_fd: int | None = fd
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            owned_fd = None
+            handle.write(json.dumps(payload, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return True
+    except Exception:
+        if owned_fd is not None:
+            os.close(owned_fd)
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _exit_code_for_exception(exc: BaseException) -> int:
+    code = getattr(exc, "exit_code", None)
+    if isinstance(code, int):
+        return code
+    return _DEFAULT_FAILURE_EXIT_CODE
+
+
+def map_run_command_result(
+    exit_code: int,
+    exception: BaseException | None,
+) -> tuple[ResultOutcome, str, str]:
+    """Map a ``_run_command`` exit to desk ``outcome``, ``error_type``, and ``reason``."""
+    if exception is not None:
+        if (
+            type(exception).__name__ == "RunInterruptedError"
+            and type(exception).__module__.startswith("cyclopsctl.")
+        ):
+            return "stopped", "", ""
+        if getattr(exception, "is_host_pressure", False):
+            return (
+                "host_pressure",
+                type(exception).__name__,
+                str(exception),
+            )
+    if exit_code == _INTERRUPT_EXIT_CODE:
+        return "stopped", "", ""
+    if exit_code == 0:
+        return "completed", "", ""
+    if exit_code in _OPERATOR_EXIT_CODES:
+        reason = str(exception) if exception is not None else ""
+        error_type = type(exception).__name__ if exception is not None else ""
+        return "needs_operator", error_type, reason
+    error_type = type(exception).__name__ if exception is not None else ""
+    reason = str(exception) if exception is not None else ""
+    return "failed", error_type, reason
+
+
+def run_with_result(
+    desk_dir: Path | None,
+    run_id: str | None,
+    fn: Callable[..., int],
+    **kwargs: object,
+) -> int:
+    """Run ``fn`` and write a one-shot desk result when ``desk_dir`` and ``run_id`` are set."""
+    if desk_dir is None or run_id is None:
+        return fn(**kwargs)
+
+    cycles_finished = int(kwargs.pop("cycles_finished", 0))
+    cycles_requested = int(kwargs.pop("cycles_requested", 0))
+    tag = str(kwargs.pop("tag", ""))
+    task_id_raw = kwargs.pop("task_id", None)
+    task_id = int(task_id_raw) if task_id_raw is not None else None
+
+    exit_code = 0
+    caught: BaseException | None = None
+    try:
+        exit_code = fn(**kwargs)
+    except BaseException as exc:
+        caught = exc
+        exit_code = _exit_code_for_exception(exc)
+
+    outcome, error_type, reason = map_run_command_result(exit_code, caught)
+    write_result_once(
+        desk_dir,
+        run_id,
+        outcome,
+        exit_code,
+        cycles_finished,
+        cycles_requested,
+        tag,
+        task_id,
+        error_type,
+        reason,
+    )
+    return exit_code
+
+
+def stop_request_path(desk_dir: Path, run_id: str) -> Path:
+    """Path the desk writes to ask this run to stop."""
+    return desk_dir / "stop" / run_id
+
+
+def start_stop_watcher(
+    desk_dir: Path,
+    run_id: str,
+    interrupt_fn: Callable[[], None] | None = None,
+) -> threading.Thread:
+    """Poll ``desk_dir/stop/<run-id>`` once a second and deliver one interrupt."""
+    path = stop_request_path(desk_dir, run_id)
+
+    def _watch() -> None:
+        while True:
+            if path.is_file():
+                if interrupt_fn is not None:
+                    interrupt_fn()
+                else:
+                    _thread.interrupt_main(signal.SIGINT)
+                return
+            time.sleep(_STOP_POLL_SECONDS)
+
+    thread = threading.Thread(
+        target=_watch,
+        name=f"cyclopsctl-desk-stop-{run_id}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def install_console_close_handler(desk_dir: Path, run_id: str) -> None:
+    """On Windows, write a one-shot ``stopped`` result when the console is closed."""
+    if sys.platform != "win32":
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    def _on_console_ctrl(ctrl_type: int) -> bool:
+        if int(ctrl_type) == _CTRL_CLOSE_EVENT:
+            write_result_once(
+                desk_dir,
+                run_id,
+                "stopped",
+                _INTERRUPT_EXIT_CODE,
+                0,
+                0,
+                "",
+                None,
+                "",
+                "",
+            )
+            return True
+        return False
+
+    handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+    callback = handler_type(_on_console_ctrl)
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(callback, True)
+    _console_handler_refs.append(callback)
+
+
+__all__ = [
+    "ENV_DESK_RUN_ID",
+    "ENV_NO_DESK",
+    "ResultOutcome",
+    "ensure_desk_running",
+    "generate_run_id",
+    "is_desk_integration_on",
+    "map_run_command_result",
+    "registration_path",
+    "result_path",
+    "run_lock_anchor",
+    "install_console_close_handler",
+    "run_with_result",
+    "start_stop_watcher",
+    "stop_request_path",
+    "take_run_lock",
+    "write_registration",
+    "write_result_once",
+]

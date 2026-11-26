@@ -8,11 +8,77 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from cyclopsctl.session import CycleSession
 
 INTERRUPT_EXIT_CODE = 130
+
+
+@dataclass
+class DeskRunResultContext:
+    """Desk paths and result metadata for early ``stopped`` writes (set by CLI integration)."""
+
+    desk_dir: Path | None = None
+    run_id: str | None = None
+    cycles_finished: int = 0
+    cycles_requested: int = 0
+    tag: str = ""
+    task_id: int | None = None
+
+
+_desk_result_context = DeskRunResultContext()
+
+
+def set_desk_run_result_context(
+    *,
+    desk_dir: Path | None,
+    run_id: str | None,
+    cycles_finished: int = 0,
+    cycles_requested: int = 0,
+    tag: str = "",
+    task_id: int | None = None,
+) -> None:
+    """Register desk integration state so the first stop writes ``stopped`` immediately."""
+    global _desk_result_context
+    _desk_result_context = DeskRunResultContext(
+        desk_dir=desk_dir,
+        run_id=run_id,
+        cycles_finished=cycles_finished,
+        cycles_requested=cycles_requested,
+        tag=tag,
+        task_id=task_id,
+    )
+
+
+def clear_desk_run_result_context() -> None:
+    """Clear desk integration state when a run ends or integration is off."""
+    global _desk_result_context
+    _desk_result_context = DeskRunResultContext()
+
+
+def _write_desk_stopped_before_cleanup() -> None:
+    ctx = _desk_result_context
+    if ctx.desk_dir is None or ctx.run_id is None:
+        return
+    try:
+        from cyclopsctl.desk_run import write_result_once
+
+        write_result_once(
+            ctx.desk_dir,
+            ctx.run_id,
+            "stopped",
+            INTERRUPT_EXIT_CODE,
+            ctx.cycles_finished,
+            ctx.cycles_requested,
+            ctx.tag,
+            ctx.task_id,
+            "",
+            "",
+        )
+    except Exception:
+        pass
 
 
 def _default_hard_exit() -> None:
@@ -86,6 +152,8 @@ class RunInterruptController:
         return self._signal_count
 
     def request_stop(self) -> None:
+        if not self._stop_requested.is_set():
+            _write_desk_stopped_before_cleanup()
         self._stop_requested.set()
         session = self._active_session
         if session is not None:
@@ -145,7 +213,10 @@ class RunInterruptController:
 
 
 __all__ = [
+    "DeskRunResultContext",
     "INTERRUPT_EXIT_CODE",
     "RunInterruptController",
     "RunInterruptedError",
+    "clear_desk_run_result_context",
+    "set_desk_run_result_context",
 ]

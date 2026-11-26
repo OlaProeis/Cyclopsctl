@@ -19,6 +19,7 @@ from cyclopsctl.tasks.cli import (
     get_task_by_id,
     list_pending_task_results,
     pending_task_dependencies_satisfied,
+    task_selection_eligibility_reason,
 )
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult, call_get_next_task
 
@@ -160,6 +161,13 @@ def handover_selection_fallback_reason(
         return (
             f"handover Task ID {snap.task_id} has dependencies that are not done"
         )
+    block = task_selection_eligibility_reason(
+        config.project_root,
+        snap.task_id,
+        tag=tag,
+    )
+    if block is not None:
+        return f"handover Task ID {snap.task_id} is not eligible ({block})"
     return None
 
 
@@ -234,15 +242,14 @@ def _resolve_sequential_task(
     )
 
 
-def _resolve_pinned_task(
+def validate_pinned_task_for_cycle(
     config: CyclopsctlConfig,
+    task_id: int,
     *,
     tag: str | None,
     get_task_by_id_fn: GetTaskByIdFn,
 ) -> NextTaskLookup:
-    task_id = config.pinned_task_id
-    assert task_id is not None
-
+    """Validate ``--task-id`` / TOML ``task_id`` before the run loop selects it."""
     lookup = get_task_by_id_fn(config.project_root, task_id, tag=tag)
     if not lookup.found or lookup.task is None:
         raise TaskSelectionError(f"Pinned task ID {task_id} was not found in the task queue")
@@ -252,7 +259,30 @@ def _resolve_pinned_task(
         raise TaskSelectionError(
             f"Pinned task ID {task_id} is not pending (status: {task.status!r})"
         )
+    block = task_selection_eligibility_reason(
+        config.project_root,
+        task_id,
+        tag=tag,
+    )
+    if block is not None:
+        raise TaskSelectionError(f"Pinned task ID {task_id} is not eligible ({block})")
     return lookup
+
+
+def _resolve_pinned_task(
+    config: CyclopsctlConfig,
+    *,
+    tag: str | None,
+    get_task_by_id_fn: GetTaskByIdFn,
+) -> NextTaskLookup:
+    task_id = config.pinned_task_id
+    assert task_id is not None
+    return validate_pinned_task_for_cycle(
+        config,
+        task_id,
+        tag=tag,
+        get_task_by_id_fn=get_task_by_id_fn,
+    )
 
 
 @dataclass
@@ -359,5 +389,6 @@ __all__ = [
     "format_selection_mismatch_message",
     "handover_selection_fallback_reason",
     "resolve_cycle_task",
+    "validate_pinned_task_for_cycle",
     "task_status_is_runnable",
 ]

@@ -296,7 +296,7 @@ same kind of check.
 
 Say what the report must show. When the check needs the project code, say so: the cloud agent only sees commits you have pushed.
 
-Answering yes, or passing `--mark-cloud`, lets the parser mark those checks with `executor: "cloud"`. That records tasks. It does not spend cloud usage. A run executes them only when `[cloud] enabled = true` in `cyclopsctl.toml`. Billing is normal Cursor usage on `CURSOR_API_KEY`. `--no-mark-cloud` parses with no cloud tasks. After parse, read the `Cloud assessment:` lines before you start a run. `[cloud] mark_tasks = false` also stops a later replan from adding cloud tasks.
+Answering yes, or passing `--mark-cloud`, lets the parser mark those checks with `executor: "cloud"` and sets `[cloud] enabled = true` in `cyclopsctl.toml`. The next run executes them on Grok 4.7 high. Billing is normal Cursor usage on `CURSOR_API_KEY`. The project must be on GitHub. Before the cloud agent starts, the run commits and pushes outstanding project files so the agent sees the current code. Files under `.cyclopsctl` and `.env` stay uncommitted. A private repository must be granted to the Cursor GitHub app. Set `enabled = false` to pause without removing the tasks. `--no-mark-cloud` parses with no cloud tasks and leaves the switch alone. After parse, read the `Cloud assessment:` lines before you start a run. `[cloud] mark_tasks = false` also stops a later replan from adding cloud tasks.
 
 ```bash
 cyclopsctl init --mark-cloud

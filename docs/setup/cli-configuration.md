@@ -18,16 +18,29 @@
 3. Run the cyclopsctl:
 
    ```bash
-   cyclopsctl run --config cyclopsctl.toml
+   cyclopsctl run
    ```
+
+   `run`, `launch`, `doctor` and `status` load `<project-root>/cyclopsctl.toml` automatically when the file exists (`config.discover_config_path`). `--config FILE` selects a different file; without either, built-in defaults apply. The run start logs `Using config file …` or `No cyclopsctl.toml found in …` so a silently ignored config is visible.
 
    Override any file value on the command line when needed, for example:
 
    ```bash
-   cyclopsctl run --config cyclopsctl.toml --cycles 3 --plain
+   cyclopsctl run --cycles 3 --plain
+   cyclopsctl run --config profiles/overnight.toml --cycles 3
    ```
 
 The template at `cyclopsctl.toml.example` documents every supported TOML key with comments. Use it as the source of truth when adding new settings.
+
+## Where the run lives (Windows)
+
+A run started inside an IDE integrated terminal (Cursor, VS Code) shares that terminal's console with everything it spawns. When the IDE crashes, reloads or updates, the console is no longer read and every attached process blocks on its next console write: the dashboard, the verification build, even `taskkill`. Therefore:
+
+- `cyclopsctl launch --console auto` (default) detects an IDE terminal (`TERM_PROGRAM=vscode`, `CURSOR_TRACE_ID`, `VSCODE_PID`, …) and starts `run` via `python -m cyclopsctl` in a **new console window** (`CREATE_NEW_CONSOLE`) with the IDE's bridge variables removed and `CYCLOPSCTL_OWN_CONSOLE=1` set. The IDE terminal prints the pid and waits; Ctrl+C there detaches. The run window pauses for Enter after the summary. `--console new-window` forces this, `--console inherit` disables it.
+- `cyclopsctl run` inside an IDE terminal logs a warning (`console.format_ide_terminal_warning`) but runs in place.
+- Bridge, verification command and `taskkill` always get their own hidden console (`CREATE_NO_WINDOW`), on every path.
+
+Implementation: `src/cyclopsctl/console.py`, `cli._run_in_new_console`, `cli._pause_before_exit`.
 
 ## Required settings
 
@@ -43,7 +56,7 @@ The template at `cyclopsctl.toml.example` documents every supported TOML key wit
 
 | Setting | TOML key | Flag | Default |
 |---------|----------|------|---------|
-| Config file | — | `--config` | — |
+| Config file | — | `--config` | `<project-root>/cyclopsctl.toml` when it exists |
 | Complexity report | `complexity_report` | `--complexity-report` | `.cyclopsctl/reports/complexity-report.json` |
 | Task tag | `tag` | `--tag` | — |
 | Fallback model | `default_model` | `--default-model` | `composer-2.5` |
@@ -54,6 +67,9 @@ The template at `cyclopsctl.toml.example` documents every supported TOML key wit
 | Run budget | `[budget]` table | `--implementation-timeout-minutes`, `--update-timeout-minutes`, `--idle-timeout-minutes`, `--test-timeout-minutes` | see `docs/runtime/run-budget.md` |
 | Resource caps | `[resources]` table | `--max-build-jobs`, `--max-test-threads`, `--max-memory-gb` | see `docs/runtime/resource-caps.md` |
 | Memory automation | `[memory]` table | — | see `docs/workflow/memory-automation.md` |
+| Phase replan limits | `[phases]` table | — | see **Phased tags** below and `docs/tasks/phases-config.md` |
+| Cloud executor | `[cloud]` table | — | see **Cloud executor (`[cloud]`)** below and `docs/runtime/cloud-executor.md` |
+| Pipeline desk | `[desk]` table | — | see `docs/setup/desk-config.md` and `docs/archive/prd-pipeline-desk.md` |
 
 Relative paths in TOML or CLI resolve against `project_root`. Missing or non-absolute `project_root` fails fast with `ConfigError`.
 
@@ -89,3 +105,61 @@ plain = false
 ```
 
 Implementation: `src/cyclopsctl/config.py` (`CyclopsctlConfig`, `load_run_config`). The run loop is in `src/cyclopsctl/loop.py` — see `docs/runtime/cycle-orchestration.md`.
+
+## Cloud executor (`[cloud]`)
+
+Tasks with `executor: "cloud"` run on Cursor-hosted **Ubuntu** machines through the same `CURSOR_API_KEY` and SDK cyclopsctl already uses. Hub doc: `docs/runtime/cloud-executor.md`.
+
+Optional keys in `cyclopsctl.toml.example`:
+
+| Key | Default | Role |
+|-----|---------|------|
+| `enabled` | `false` | Run cloud tasks when `true` (`CloudConfig.is_configured()`) |
+| `mark_tasks` | `true` | Let PRD parse mark cloud tasks |
+| `max_tasks` | `5` | Cap non-`done` cloud tasks per tag |
+| `model` | `""` | Cursor cloud model id (blank = Cursor default) |
+| `timeout_seconds` | `3600` | Wall clock per attempt before cancel |
+| `poll_seconds` | `15` | Remote run poll interval |
+
+**Billing:** Cloud agents are billed by Cursor as **usage**. You can open agents in **Cursor Web**; cyclopsctl does not download artifacts from the VM.
+
+## Pipeline desk (`[desk]`)
+
+Windows-only **pipeline desk** supervision (`docs/runtime/pipeline-desk.md`). Bare `cyclopsctl` (empty argv) opens the desk TUI; interactive `run` / `launch` may register runs and ensure the desk process is running.
+
+Optional keys in `cyclopsctl.toml.example`:
+
+| Key | Default | Role |
+|-----|---------|------|
+| `auto_start` | `true` | When `false`, runs that would otherwise integrate with the desk do not spawn or register under `.cyclopsctl/desk/` |
+
+`parse_desk_config()` exposes `DeskConfig` on `CyclopsctlConfig.desk`. Unknown `[desk]` keys or non-boolean `auto_start` values raise `ConfigError`. Detail: `docs/setup/desk-config.md`.
+
+**Environment:** set `CYCLOPSCTL_NO_DESK=1` to disable desk integration for scripts and CI (pytest sets this in `conftest.py`). Desk-spawned children receive `CYCLOPSCTL_DESK_RUN_ID` and `CYCLOPSCTL_DESK_DIR`; those override the TTY requirement only, not platform, `dry_run`, or `auto_start`.
+
+Integration is on only when **all** hold: `win32`, not `--dry-run`, `CYCLOPSCTL_NO_DESK` unset, `desk.auto_start` true, interactive TTY (unless `CYCLOPSCTL_DESK_RUN_ID` is set). See `desk_run.is_desk_integration_on`.
+
+## Phased tags (`[phases]` and exit codes)
+
+Tags with an entry in `.cyclopsctl/tasks/phases.json` use **phase gates** between named phases. Unphased tags ignore `[phases]` and exit codes 3–5. Cloud-held stops use exit **6** on any tag. Operator overview: `docs/tasks/phase-gates.md`.
+
+Optional `[phases]` keys (see `cyclopsctl.toml.example`):
+
+| Key | Default | Role |
+|-----|---------|------|
+| `replan_on_stuck` | `true` | Run a stuck-replan agent instead of exit 5 |
+| `max_stuck_replans` | `3` | Stuck replans per phase before exit 5 |
+| `max_new_tasks` | `10` | Cap on tasks one replan patch may add |
+| `replan_model` | `auto` | Model for gate and stuck replan agents |
+
+When a run stops on a gate, stuck cap, or held cloud tasks, `cyclopsctl run` / `launch` return dedicated exit codes (phase stops print one stderr line per `docs/tasks/phase-exit-codes.md`; held cloud tasks print one **stdout** line per held task):
+
+| Code | Meaning |
+|------|---------|
+| **2** | Gate command timeout/launch error, phase-step limit, or (unphased) agent/verification/queue-blocked failure |
+| **3** | Gate `waiting` (human, skipped tasks, protected drift) |
+| **4** | Gate `failed` (mechanical verdict); later phases may be `deferred` |
+| **5** | Stuck replan disabled or at cap |
+| **6** | Only **held** cloud tasks block further work (`docs/tasks/cloud-held-exit.md`) |
+
+Remediation is in the stop line (`cyclopsctl phases decide`, `phases reopen`, fix repo/`[cloud]` and re-run, etc.). Queue complete without a phase or cloud hold stop remains **0**.

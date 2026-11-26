@@ -118,6 +118,8 @@ def test_normalize_bootstrap_preset_aliases():
     assert normalize_bootstrap_preset("grok-4.7") == BOOTSTRAP_PRESET_GROK
     assert normalize_bootstrap_preset("grok-4.6") == BOOTSTRAP_PRESET_GROK
     assert normalize_bootstrap_preset("grok-4.5") == BOOTSTRAP_PRESET_GROK
+    assert normalize_bootstrap_preset("fable-5.2") == BOOTSTRAP_PRESET_FABLE
+    assert normalize_bootstrap_preset("fable-5-2") == BOOTSTRAP_PRESET_FABLE
     assert normalize_bootstrap_preset("fable-5.1") == BOOTSTRAP_PRESET_FABLE
     assert normalize_bootstrap_preset("fable-5") == BOOTSTRAP_PRESET_FABLE
     assert normalize_bootstrap_preset("opus") == BOOTSTRAP_PRESET_OPUS
@@ -158,10 +160,48 @@ def test_bootstrap_model_attempt_chain_grok_falls_back_to_sonnet_then_composer()
     )
     assert chain[0].id == "grok-4.7"
     assert ("fast", "false") in {(p.id, p.value) for p in chain[0].params}
+    assert ("effort", "high") in {(p.id, p.value) for p in chain[0].params}
     assert [model.id for model in chain[1:]] == [
         "claude-sonnet-4-6",
         "composer-2.5",
     ]
+
+
+def test_bootstrap_model_attempt_chain_parse_grok_uses_extra_high_not_fast():
+    def list_models(**_kwargs: object) -> list[SDKModel]:
+        models: list[SDKModel] = []
+        for model in _models():
+            if model.id != "grok-4.7":
+                models.append(model)
+                continue
+            models.append(
+                SDKModel(
+                    id=model.id,
+                    display_name=model.display_name,
+                    description=model.description,
+                    variants=(
+                        *model.variants,
+                        ModelVariant(
+                            display_name="Standard extra high",
+                            params=(
+                                ModelParameterValue(id="effort", value="xhigh"),
+                                ModelParameterValue(id="fast", value="false"),
+                            ),
+                        ),
+                    ),
+                )
+            )
+        return models
+
+    chain = bootstrap_model_attempt_chain(
+        "grok",
+        api_key="key",
+        list_models=list_models,
+        grok_effort="xhigh",
+    )
+    assert chain[0].id == "grok-4.7"
+    assert ("effort", "xhigh") in {(p.id, p.value) for p in chain[0].params}
+    assert ("fast", "false") in {(p.id, p.value) for p in chain[0].params}
 
 
 def test_bootstrap_model_attempt_chain_fable_falls_back_to_sonnet_then_composer():

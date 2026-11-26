@@ -51,11 +51,25 @@ class NativeTaskBackend:
         append: bool = False,
         parse_model: str | None = None,
         max_tasks: int | None = None,
-    ) -> None:
+        allow_phases: bool = False,
+        mark_tasks: bool = False,
+    ) -> object | None:
+        from cyclopsctl.config import (
+            discover_config_path,
+            load_config_file,
+            parse_cloud_config,
+        )
         from cyclopsctl.tasks.models import DEFAULT_PARSE_MODEL
-        from cyclopsctl.tasks.parse_prd import ParsePrdConfig, parse_prd_with_cursor
+        from cyclopsctl.tasks.parse_prd import (
+            ParsePrdConfig,
+            ParsePrdResult,
+            parse_prd_with_cursor,
+        )
 
-        parse_prd_with_cursor(
+        config_path = discover_config_path(None, project_root)
+        file_cfg: dict = load_config_file(config_path) if config_path is not None else {}
+        cloud = parse_cloud_config({}, file_cfg)
+        return parse_prd_with_cursor(
             project_root,
             prd,
             tag=tag,
@@ -63,6 +77,9 @@ class NativeTaskBackend:
             config=ParsePrdConfig(
                 parse_model=parse_model or DEFAULT_PARSE_MODEL,
                 max_tasks=max_tasks,
+                mark_tasks=mark_tasks,
+                allow_phases=allow_phases,
+                cloud_max_tasks=cloud.max_tasks,
             ),
         )
 

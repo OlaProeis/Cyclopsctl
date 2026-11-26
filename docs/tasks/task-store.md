@@ -34,7 +34,7 @@ Atomic writes reuse `write_atomic` from `state.py` (temp file + rename) for task
 
 ## Advisory lock
 
-`tasks/lock.py` provides `task_store_lock(tasks_json_path, timeout=10)`: a re-entrant, cross-process advisory lock (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows) on the `tasks.json.lock` sidecar. Every read-modify-write path holds it — `save_tag_tasks`, `set_task_status`, and the analyze complexity backfill — so a `cyclopsctl tasks set-status` run by the agent cannot interleave with the orchestrator writing the same file. Contention past the timeout raises `TaskStoreLockTimeout`.
+`tasks/lock.py` provides `task_store_lock(tasks_json_path, timeout=10)`: a re-entrant, cross-process advisory lock (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows) on the `tasks.json.lock` sidecar. Every read-modify-write path holds it — `save_tag_tasks`, `set_task_status`, and the analyze complexity backfill — so a `cyclopsctl tasks set-status` run by the agent cannot interleave with the orchestrator writing the same file. Contention past the timeout raises `TaskStoreLockTimeout`. Non-blocking `try_lock` / `release_lock` and import-safe exports for desk modules: `docs/tasks/task-lock.md`.
 
 ## Errors
 
@@ -49,7 +49,7 @@ Controlled exceptions (not silent fallbacks on required reads):
 
 ## Schema
 
-`tasks.json` top level is tag-keyed. Each tag entry has a `tasks` array. Task objects use these fields: `id`, `title`, `description`, `details`, `testStrategy`, `priority`, `dependencies`, `status`, `complexity`, and optional extras such as `updatedAt`. Tasks are flat — there is no `subtasks` field or nesting.
+`tasks.json` top level is tag-keyed. Each tag entry has a `tasks` array. Task objects use these fields: `id`, `title`, `description`, `details`, `testStrategy`, `priority`, `dependencies`, `status`, `complexity`, and optional extras such as `updatedAt` and `phase` (non-empty string when present; validated by `validate_stored_task_optional_fields` — see `docs/tasks/task-phase-field.md`). Tasks are flat — there is no `subtasks` field or nesting.
 
 **Older flat shape migration:** `load_tasks_document` accepts an older flat
 `{"tasks": [...]}` document (written by pre-tag versions or by an agent that saved

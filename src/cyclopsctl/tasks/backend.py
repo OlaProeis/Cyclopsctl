@@ -128,7 +128,9 @@ class TaskBackend(Protocol):
         append: bool = False,
         parse_model: str | None = None,
         max_tasks: int | None = None,
-    ) -> None: ...
+        allow_phases: bool = False,
+        mark_tasks: bool = False,
+    ) -> "ParsePrdResult | None": ...
 
     def analyze_complexity(
         self,

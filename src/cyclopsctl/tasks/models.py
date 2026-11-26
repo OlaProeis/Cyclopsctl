@@ -12,9 +12,11 @@ from cyclopsctl.models import (
     _list_cursor_models,
     detect_composer,
 )
+from cyclopsctl.tasks.cloud_fields import default_result_path, normalize_cloud_fields
 
 DEFAULT_PARSE_MODEL = "auto"
 DEFAULT_ANALYZE_MODEL = "auto"
+DEFAULT_REPLAN_MODEL = "auto"
 DEFAULT_MAX_TASKS: int | None = None
 FALLBACK_PARSE_MODEL_ID = "composer-2.5"
 FALLBACK_ANALYZE_MODEL_ID = "composer-2.5"
@@ -136,3 +138,32 @@ def resolve_analyze_model(
         return ModelSelection(id=FALLBACK_ANALYZE_MODEL_ID)
 
     return detect_composer(models, composer_tier="standard")
+
+
+def resolve_replan_model(
+    replan_model: str,
+    *,
+    api_key: str | None = None,
+    list_models: Callable[..., list[SDKModel]] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> ModelSelection:
+    """Resolve the Cursor model used for gate and stuck replan agents."""
+    return resolve_parse_model(
+        replan_model,
+        api_key=api_key,
+        list_models=list_models,
+        log_fn=log_fn,
+    )
+
+
+__all__ = [
+    "DEFAULT_ANALYZE_MODEL",
+    "DEFAULT_MAX_TASKS",
+    "DEFAULT_PARSE_MODEL",
+    "DEFAULT_REPLAN_MODEL",
+    "default_result_path",
+    "normalize_cloud_fields",
+    "resolve_analyze_model",
+    "resolve_parse_model",
+    "resolve_replan_model",
+]

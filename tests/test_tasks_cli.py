@@ -8,8 +8,17 @@ from pathlib import Path
 import pytest
 
 from cyclopsctl.cli import main
+from cyclopsctl.phases.definitions import resolve_phases_json_path
+from cyclopsctl.phases.state import (
+    GateRuntimeState,
+    PhaseTagState,
+    resolve_phase_state_path,
+    save_phase_state,
+)
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
+from cyclopsctl.tasks.cloud_fields import default_result_path
 from cyclopsctl.tasks.cli import (
+    format_list_plain,
     get_next_task,
     list_pending_tasks,
     list_tasks,
@@ -51,6 +60,43 @@ def _seed_tasks(project_root: Path, tasks: list[dict], *, tag: str = "master") -
     path = project_root / ".cyclopsctl/tasks/tasks.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     save_tag_tasks(path, tasks, tag=tag, merge=False)
+
+
+def _write_two_phase_defs(project_root: Path, *, tag: str = "master") -> None:
+    path = resolve_phases_json_path(project_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        tag: {
+            "phases": [
+                {"name": "phase-0", "gate": {"id": "G0", "replan": True}},
+                {"name": "phase-1", "gate": {"id": "G1"}},
+            ]
+        }
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_phase_gates(
+    project_root: Path,
+    gates: dict[str, GateRuntimeState],
+    *,
+    tag: str = "master",
+) -> None:
+    state_path = resolve_phase_state_path(project_root)
+    save_phase_state(state_path, PhaseTagState(tag=tag, gates=gates), merge=True)
+
+
+def _sample_phased_task(
+    task_id: int,
+    *,
+    phase: str,
+    status: str = "pending",
+    dependencies: list[int | str] | None = None,
+    title: str = "Sample",
+) -> dict:
+    task = _sample_task(task_id, title=title, dependencies=dependencies, status=status)
+    task["phase"] = phase
+    return task
 
 
 def test_list_tasks_all_includes_done_and_sorts(project_root: Path):
@@ -98,6 +144,93 @@ def test_list_pending_filters_non_done_and_sorts(project_root: Path):
     tag, tasks = list_pending_tasks(project_root)
     assert tag == "master"
     assert [task["id"] for task in tasks] == [1, 3, 4]
+
+
+def test_get_next_prefers_phase_0_while_g0_pending(project_root: Path):
+    _write_two_phase_defs(project_root)
+    _write_phase_gates(project_root, {"G0": GateRuntimeState(state="pending")})
+    _seed_tasks(
+        project_root,
+        [
+            _sample_phased_task(10, phase="phase-0", title="P0"),
+            _sample_phased_task(20, phase="phase-1", title="P1"),
+        ],
+    )
+
+    lookup = get_next_task(project_root)
+    assert lookup.found is True
+    assert lookup.task is not None
+    assert lookup.task.numeric_id == 10
+
+
+def test_get_next_phase_1_blocked_when_g0_waiting(project_root: Path, capsys):
+    _write_two_phase_defs(project_root)
+    _write_phase_gates(project_root, {"G0": GateRuntimeState(state="waiting")})
+    _seed_tasks(
+        project_root,
+        [
+            _sample_phased_task(10, phase="phase-0", title="P0", status="done"),
+            _sample_phased_task(20, phase="phase-1", title="P1", dependencies=[10]),
+        ],
+    )
+
+    lookup = get_next_task(project_root)
+    assert not lookup.found
+    assert lookup.reason is not None
+    assert "G0" in lookup.reason
+    assert "waiting" in lookup.reason
+
+    code = main(
+        [
+            "tasks",
+            "next",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "G0" in captured.out
+    assert "waiting" in captured.out
+
+
+@pytest.mark.parametrize("g0_state", ["waiting", "failed"])
+def test_get_next_phase_1_blocked_reason_names_g0(project_root: Path, g0_state: str):
+    _write_two_phase_defs(project_root)
+    _write_phase_gates(project_root, {"G0": GateRuntimeState(state=g0_state)})
+    _seed_tasks(
+        project_root,
+        [
+            _sample_phased_task(10, phase="phase-0", title="P0", status="done"),
+            _sample_phased_task(20, phase="phase-1", title="P1", dependencies=[10]),
+        ],
+    )
+
+    lookup = get_next_task(project_root)
+    assert not lookup.found
+    assert lookup.reason is not None
+    assert "G0" in lookup.reason
+    assert g0_state in lookup.reason
+
+
+def test_get_next_returns_phase_1_after_g0_passed_replan_settled(project_root: Path):
+    _write_two_phase_defs(project_root)
+    _write_phase_gates(
+        project_root,
+        {"G0": GateRuntimeState(state="passed", replan="applied")},
+    )
+    _seed_tasks(
+        project_root,
+        [
+            _sample_phased_task(10, phase="phase-0", title="P0", status="done"),
+            _sample_phased_task(20, phase="phase-1", title="P1", dependencies=[10]),
+        ],
+    )
+
+    lookup = get_next_task(project_root)
+    assert lookup.found is True
+    assert lookup.task is not None
+    assert lookup.task.numeric_id == 20
 
 
 def test_get_next_respects_dependencies(project_root: Path):
@@ -194,6 +327,82 @@ def test_cli_list_pending_json_parser_compatible(project_root: Path, capsys):
     tasks = payload["tasks"]
     assert [task["id"] for task in tasks] == ["2", "7"]
     assert tasks[0]["title"] == "Two"
+
+
+def test_cli_list_shows_phase_in_table_and_json(project_root: Path, capsys):
+    _seed_tasks(
+        project_root,
+        [
+            _sample_phased_task(7, phase="phase-0", title="Phased list"),
+            _sample_task(8, title="Unphased"),
+        ],
+    )
+
+    code = main(
+        [
+            "tasks",
+            "list",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Phase" in captured.out
+    assert "phase-0" in captured.out
+
+    code = main(
+        [
+            "tasks",
+            "list",
+            "--format",
+            "json",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    by_id = {task["id"]: task for task in payload["tasks"]}
+    assert by_id["7"]["phase"] == "phase-0"
+    assert "phase" not in by_id["8"]
+
+
+def test_cli_show_includes_phase_when_set(project_root: Path, capsys):
+    _seed_tasks(
+        project_root,
+        [_sample_phased_task(11, phase="phase-1", title="Phased show")],
+    )
+
+    code = main(
+        [
+            "tasks",
+            "show",
+            "11",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Phase: phase-1" in captured.out
+
+    code = main(
+        [
+            "tasks",
+            "show",
+            "11",
+            "--format",
+            "json",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert payload["task"]["phase"] == "phase-1"
 
 
 def test_cli_show_json_parser_compatible(project_root: Path, capsys):
@@ -377,6 +586,118 @@ def test_cli_list_done_filter(project_root: Path, capsys):
     payload = json.loads(captured.out)
     assert payload["filter"] == "done"
     assert [task["id"] for task in payload["tasks"]] == ["1"]
+
+
+def _sample_cloud_task(
+    task_id: int,
+    *,
+    executor_reason: str = "Needs cloud runtime",
+    needs_repo: bool = False,
+    result_path: str | None = None,
+    **kwargs,
+) -> dict:
+    task = _sample_task(task_id, **kwargs)
+    task["executor"] = "cloud"
+    task["executorReason"] = executor_reason
+    if needs_repo:
+        task["needsRepo"] = True
+    if result_path is not None:
+        task["resultPath"] = result_path
+    return task
+
+
+def test_cli_list_cloud_executor_on_cloud_row_only(project_root: Path, capsys):
+    _seed_tasks(
+        project_root,
+        [
+            _sample_task(1, title="Local only", status="pending"),
+            _sample_cloud_task(2, title="Remote job", executor_reason="VM soak"),
+        ],
+    )
+
+    code = main(
+        [
+            "tasks",
+            "list",
+            "--plain-table",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Executor" in captured.out
+    local_line = next(line for line in captured.out.splitlines() if "Local only" in line)
+    cloud_line = next(line for line in captured.out.splitlines() if "Remote job" in line)
+    assert local_line.rstrip().endswith("—")
+    assert cloud_line.rstrip().endswith("cloud")
+
+
+def test_cli_list_plain_unchanged_without_cloud_tasks(project_root: Path, capsys):
+    _seed_tasks(
+        project_root,
+        [
+            _sample_task(1, title="Alpha", status="pending"),
+            _sample_task(2, title="Beta", status="done"),
+        ],
+    )
+    tag, tasks = list_tasks(project_root)
+    expected = format_list_plain(tasks, tag=tag, status_filter=None)
+
+    code = main(
+        [
+            "tasks",
+            "list",
+            "--plain-table",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.out.rstrip("\n") == expected
+
+
+def test_cli_show_cloud_task_executor_fields(project_root: Path, capsys):
+    _seed_tasks(
+        project_root,
+        [_sample_cloud_task(7, title="Cloud show", executor_reason="E2E in cloud", needs_repo=True)],
+    )
+
+    code = main(
+        [
+            "tasks",
+            "show",
+            "7",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    out = captured.out
+    assert "Executor: cloud" in out
+    assert "Executor reason: E2E in cloud" in out
+    assert "Needs repo: yes" in out
+    assert f"Result path: {default_result_path('master', 7)}" in out
+
+
+def test_cli_show_local_task_omits_executor(project_root: Path, capsys):
+    _seed_tasks(project_root, [_sample_task(1, title="Local show")])
+
+    code = main(
+        [
+            "tasks",
+            "show",
+            "1",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Executor:" not in captured.out
+    assert "Executor reason:" not in captured.out
 
 
 def test_cli_list_pending_plain_table_output(project_root: Path, capsys):

@@ -7,7 +7,7 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 from rich.table import Table
@@ -15,6 +15,11 @@ from rich.table import Table
 from dataclasses import dataclass
 
 from cyclopsctl.config import resolve_project_root
+from cyclopsctl.phases.definitions import load_phases_definitions, resolve_phases_json_path
+from cyclopsctl.phases.state import load_phase_state, resolve_phase_state_path
+
+if TYPE_CHECKING:
+    from cyclopsctl.phases.selection import PhasesContext
 from cyclopsctl.tasks.lock import TaskStoreLockTimeout, task_store_lock
 from cyclopsctl.tasks.store import (
     TaskStore,
@@ -24,6 +29,7 @@ from cyclopsctl.tasks.store import (
     TaskStoreValidationError,
     load_tasks_document,
 )
+from cyclopsctl.tasks.cloud_fields import default_result_path
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult, TaskShowDetail
 
 DONE_STATUS = "done"
@@ -174,6 +180,11 @@ def _summary_task_dict(task: dict[str, Any]) -> dict[str, Any]:
     description = task.get("description")
     if description is not None:
         payload["description"] = str(description)
+    phase = task.get("phase")
+    if phase is not None:
+        phase_text = str(phase).strip()
+        if phase_text:
+            payload["phase"] = phase_text
     return payload
 
 
@@ -243,7 +254,7 @@ def task_to_next_result(task: dict[str, Any], *, tag: str) -> NextTaskResult:
     )
 
 
-def _task_show_detail(task: dict[str, Any]) -> TaskShowDetail:
+def _task_show_detail(task: dict[str, Any], *, tag: str | None = None) -> TaskShowDetail:
     summary = _summary_task_dict(task)
     complexity_raw = task.get("complexity")
     complexity: int | None
@@ -263,6 +274,29 @@ def _task_show_detail(task: dict[str, Any]) -> TaskShowDetail:
     manual_verification = task.get("manualVerification")
     status = task.get("status")
     priority = task.get("priority")
+    phase_raw = task.get("phase")
+    phase: str | None
+    if phase_raw is None:
+        phase = None
+    else:
+        phase_text = str(phase_raw).strip()
+        phase = phase_text if phase_text else None
+
+    executor = _task_executor(task)
+    executor_reason: str | None = None
+    needs_repo = False
+    result_path: str | None = None
+    if executor is not None:
+        reason_raw = task.get("executorReason")
+        if reason_raw is not None:
+            executor_reason = str(reason_raw)
+        needs_repo = bool(task.get("needsRepo", False))
+        path_raw = task.get("resultPath")
+        if path_raw is not None and str(path_raw).strip():
+            result_path = str(path_raw).strip()
+        else:
+            resolved_tag = tag if tag is not None else "master"
+            result_path = default_result_path(resolved_tag, summary["id"])
 
     return TaskShowDetail(
         task_id=str(summary["id"]),
@@ -279,6 +313,11 @@ def _task_show_detail(task: dict[str, Any]) -> TaskShowDetail:
             if manual_verification is not None and str(manual_verification).strip()
             else None
         ),
+        phase=phase,
+        executor=executor,
+        executor_reason=executor_reason,
+        needs_repo=needs_repo,
+        result_path=result_path,
     )
 
 
@@ -346,6 +385,54 @@ def pending_task_dependencies_satisfied(
     return _dependencies_satisfied(task, tasks_by_id=_tasks_by_id(tasks))
 
 
+def _load_phases_context_for_selection(project_root: Path, tag: str) -> PhasesContext:
+    """Load phase definitions and runtime state, or legacy mode when unphased."""
+    from cyclopsctl.phases.selection import PhasesContext
+
+    phases_path = resolve_phases_json_path(project_root)
+    if not phases_path.is_file():
+        return PhasesContext(config=None)
+    config = load_phases_definitions(project_root, tag)
+    if config is None:
+        return PhasesContext(config=None)
+    state_path = resolve_phase_state_path(project_root)
+    tag_state = load_phase_state(state_path, tag)
+    return PhasesContext(config=config, tag_state=tag_state)
+
+
+def task_selection_eligibility_reason(
+    project_root: Path,
+    task_id: int | str,
+    *,
+    tag: str | None = None,
+) -> str | None:
+    """Return a block reason when the task fails ``task_eligible``; else ``None``."""
+    from cyclopsctl.phases.selection import (
+        EligibilityCandidate,
+        eligibility_block_reason,
+        task_eligible,
+    )
+
+    resolved = project_root.resolve()
+    try:
+        store = TaskStore(resolved)
+        active_tag, tasks = _load_tag_tasks(store, tag)
+    except (TaskStoreNotFoundError, TasksCliError):
+        return None
+
+    task = _find_task(tasks, str(task_id))
+    if task is None:
+        return None
+
+    indexed = _tasks_by_id(tasks)
+    phases_ctx = _load_phases_context_for_selection(resolved, active_tag)
+    if task_eligible(task, indexed, phases_ctx):
+        return None
+    return eligibility_block_reason(
+        EligibilityCandidate(task=task, tasks_by_id=indexed, phases_ctx=phases_ctx)
+    ) or "not eligible"
+
+
 def get_next_task(
     project_root: Path,
     *,
@@ -359,11 +446,14 @@ def get_next_task(
     satisfied when ``done`` or ``cancelled``. When nothing is eligible the
     returned lookup carries a ``reason`` describing why.
     """
-    store = TaskStore(project_root.resolve())
+    resolved = project_root.resolve()
+    store = TaskStore(resolved)
     active_tag, tasks = _load_tag_tasks(store, tag)
     indexed = _tasks_by_id(tasks)
     exclude = exclude_task_ids or set()
     records = [task for task in tasks if isinstance(task, dict)]
+    phases_ctx = _load_phases_context_for_selection(resolved, active_tag)
+    from cyclopsctl.phases.selection import task_eligible
 
     for status in NEXT_SELECTABLE_STATUSES:
         eligible = [
@@ -371,7 +461,7 @@ def get_next_task(
             for task in records
             if _task_status(task) == status
             and _numeric_id(task) not in exclude
-            and _dependencies_satisfied(task, tasks_by_id=indexed)
+            and task_eligible(task, indexed, phases_ctx)
         ]
         if eligible:
             selected = min(eligible, key=_numeric_id)
@@ -380,7 +470,13 @@ def get_next_task(
                 tag=active_tag,
             )
 
-    return _explain_empty_next(records, tasks_by_id=indexed, exclude=exclude, tag=active_tag)
+    return _explain_empty_next(
+        records,
+        tasks_by_id=indexed,
+        exclude=exclude,
+        tag=active_tag,
+        phases_ctx=phases_ctx,
+    )
 
 
 def _explain_empty_next(
@@ -389,8 +485,16 @@ def _explain_empty_next(
     tasks_by_id: dict[str, dict[str, Any]],
     exclude: set[int],
     tag: str,
+    phases_ctx: PhasesContext,
 ) -> NextTaskLookup:
     """Build an empty lookup whose ``reason`` says why nothing is runnable."""
+    from cyclopsctl.phases.selection import (
+        EligibilityCandidate,
+        dependencies_satisfied,
+        eligibility_block_reason,
+        task_eligible,
+    )
+
     if not records:
         return NextTaskLookup.empty(tag=tag, reason=f"no tasks in tag {tag!r}")
 
@@ -405,20 +509,45 @@ def _explain_empty_next(
         )
 
     excluded = [t for t in selectable if _numeric_id(t) in exclude]
-    blocked = [
+    not_excluded = [t for t in selectable if _numeric_id(t) not in exclude]
+    dep_blocked = [
         t
-        for t in selectable
-        if _numeric_id(t) not in exclude
-        and not _dependencies_satisfied(t, tasks_by_id=tasks_by_id)
+        for t in not_excluded
+        if not dependencies_satisfied(t, tasks_by_id=tasks_by_id)
     ]
+    phase_blocked = [
+        t
+        for t in not_excluded
+        if dependencies_satisfied(t, tasks_by_id=tasks_by_id)
+        and not task_eligible(t, tasks_by_id, phases_ctx)
+    ]
+    blocked = dep_blocked + phase_blocked
     parts: list[str] = []
-    if blocked:
+    if dep_blocked:
         described = "; ".join(
             f"task {_numeric_id(t)} waits on "
             + ", ".join(_unsatisfied_dependencies(t, tasks_by_id=tasks_by_id))
-            for t in sorted(blocked, key=_numeric_id)[:5]
+            for t in sorted(dep_blocked, key=_numeric_id)[:5]
         )
-        parts.append(f"{len(blocked)} blocked by unsatisfied dependencies ({described})")
+        parts.append(
+            f"{len(dep_blocked)} blocked by unsatisfied dependencies ({described})"
+        )
+    if phase_blocked:
+        sample = sorted(phase_blocked, key=_numeric_id)[0]
+        gate_reason = eligibility_block_reason(
+            EligibilityCandidate(
+                task=sample,
+                tasks_by_id=tasks_by_id,
+                phases_ctx=phases_ctx,
+            )
+        )
+        suffix = gate_reason or "phase closed"
+        if len(phase_blocked) == 1:
+            parts.append(f"1 blocked by phase eligibility ({suffix})")
+        else:
+            parts.append(
+                f"{len(phase_blocked)} blocked by phase eligibility ({suffix})"
+            )
     if excluded:
         ids = ", ".join(str(_numeric_id(t)) for t in sorted(excluded, key=_numeric_id))
         parts.append(f"{len(excluded)} excluded by the caller (ids: {ids})")
@@ -442,7 +571,7 @@ def get_task_show_detail(
     task = _find_task(tasks, task_id)
     if task is None:
         raise TasksCliError(f"task not found: {task_id}")
-    return _task_show_detail(task)
+    return _task_show_detail(task, tag=active_tag)
 
 
 def get_task_by_id(
@@ -555,6 +684,31 @@ def _list_filter_label(status_filter: str | None) -> str:
     return status_filter
 
 
+def _phase_display(task: dict[str, Any]) -> str:
+    raw = task.get("phase")
+    if raw is None:
+        return "—"
+    text = str(raw).strip()
+    return text if text else "—"
+
+
+def _task_executor(task: dict[str, Any]) -> str | None:
+    raw = task.get("executor")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text if text else None
+
+
+def _list_shows_executor_column(tasks: list[dict[str, Any]]) -> bool:
+    return any(_task_executor(task) is not None for task in tasks)
+
+
+def _executor_list_display(task: dict[str, Any]) -> str:
+    executor = _task_executor(task)
+    return executor if executor is not None else "—"
+
+
 def format_list_table(
     tasks: list[dict[str, Any]],
     *,
@@ -571,22 +725,33 @@ def format_list_table(
     table.add_column("ID", style="bold", no_wrap=True)
     table.add_column("Title", overflow="fold")
     table.add_column("Status", no_wrap=True)
+    table.add_column("Phase", no_wrap=True)
     table.add_column("Complexity", justify="right", no_wrap=True)
     table.add_column("Dependencies", no_wrap=True)
+    show_executor = _list_shows_executor_column(tasks)
+    if show_executor:
+        table.add_column("Executor", no_wrap=True)
 
     if not tasks:
-        table.add_row("—", "(none)", "—", "—", "—")
+        empty_row = ["—", "(none)", "—", "—", "—", "—"]
+        if show_executor:
+            empty_row.append("—")
+        table.add_row(*empty_row)
         return table
 
     for task in tasks:
         task_id = str(_numeric_id(task))
         title = str(task.get("title", ""))
         status = _task_status(task)
+        phase_display = _phase_display(task)
         complexity_raw = task.get("complexity")
         complexity = str(complexity_raw) if complexity_raw is not None else "—"
         deps = _dependencies(task)
         deps_display = ", ".join(deps) if deps else "—"
-        table.add_row(task_id, title, status, complexity, deps_display)
+        row = [task_id, title, status, phase_display, complexity, deps_display]
+        if show_executor:
+            row.append(_executor_list_display(task))
+        table.add_row(*row)
     return table
 
 
@@ -607,23 +772,42 @@ def format_list_plain(
         len("Status"),
         max(len(_task_status(task)) for task in tasks),
     )
-    lines = [
-        header,
-        f"{'ID':>{id_w}}  {'Title':<24}  {'Status':<{status_w}}  {'Cx':>2}  Dependencies",
-        f"{'-' * id_w}  {'-' * 24}  {'-' * status_w}  {'--':>2}  {'-' * 12}",
-    ]
+    phase_w = max(len("Phase"), max(len(_phase_display(task)) for task in tasks))
+    show_executor = _list_shows_executor_column(tasks)
+    executor_w = 0
+    if show_executor:
+        executor_w = max(
+            len("Executor"),
+            max(len(_executor_list_display(task)) for task in tasks),
+        )
+    header_cols = (
+        f"{'ID':>{id_w}}  {'Title':<24}  {'Status':<{status_w}}  "
+        f"{'Phase':<{phase_w}}  {'Cx':>2}  Dependencies"
+    )
+    rule_cols = (
+        f"{'-' * id_w}  {'-' * 24}  {'-' * status_w}  "
+        f"{'-' * phase_w}  {'--':>2}  {'-' * 12}"
+    )
+    if show_executor:
+        header_cols += f"  {'Executor':<{executor_w}}"
+        rule_cols += f"  {'-' * executor_w}"
+    lines = [header, header_cols, rule_cols]
     for task in tasks:
         task_id = str(_numeric_id(task))
         title = str(task.get("title", ""))[:24]
         status = _task_status(task)
+        phase_display = _phase_display(task)
         complexity_raw = task.get("complexity")
         complexity = str(complexity_raw) if complexity_raw is not None else "—"
         deps = _dependencies(task)
         deps_display = ", ".join(deps) if deps else "—"
-        lines.append(
+        line = (
             f"{task_id:>{id_w}}  {title:<24}  {status:<{status_w}}  "
-            f"{complexity:>2}  {deps_display}"
+            f"{phase_display:<{phase_w}}  {complexity:>2}  {deps_display}"
         )
+        if show_executor:
+            line += f"  {_executor_list_display(task):<{executor_w}}"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -646,12 +830,21 @@ def format_show_plain(detail: TaskShowDetail) -> str:
         f"Complexity: {detail.complexity}",
         f"Dependencies: {', '.join(detail.dependencies) if detail.dependencies else '(none)'}",
     ]
+    if detail.phase:
+        lines.insert(2, f"Phase: {detail.phase}")
     if detail.description:
         lines.append(f"Description: {detail.description}")
     if detail.details:
         lines.append(f"Details: {detail.details}")
     if detail.test_strategy:
         lines.append(f"Test strategy: {detail.test_strategy}")
+    if detail.executor is not None:
+        lines.append(f"Executor: {detail.executor}")
+        if detail.executor_reason is not None:
+            lines.append(f"Executor reason: {detail.executor_reason}")
+        lines.append(f"Needs repo: {'yes' if detail.needs_repo else 'no'}")
+        if detail.result_path is not None:
+            lines.append(f"Result path: {detail.result_path}")
     return "\n".join(lines)
 
 
@@ -820,7 +1013,7 @@ def run_show(args: argparse.Namespace) -> int:
         task = _find_task(tasks, args.task_id)
         if task is None:
             raise TasksCliError(f"task not found: {args.task_id}")
-        detail = _task_show_detail(task)
+        detail = _task_show_detail(task, tag=active_tag)
     except TasksCliError as exc:
         _emit_error(str(exc))
         return exc.exit_code

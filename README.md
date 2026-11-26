@@ -43,7 +43,7 @@ You start with a `prd.md`. `cyclopsctl init` parses it into a task queue, scores
 
 The **handover file** (`current-handover-prompt.md`) is the contract between cycles; it carries the task context forward. The orchestrator snapshots it before the update phase and checks that the Task ID and content actually changed. If they didn't, the run fails rather than silently looping.
 
-A PRD can also name ordered phases, or a check the local agent cannot do from the checkout (a browser walk-through, a clean Ubuntu machine). Cyclopsctl asks before parse. Yes on phases writes gates between those phases. Yes on a cloud check marks that task for a Cursor cloud agent, which skips the local implement/update cycle. Running it still requires `[cloud] enabled = true`. Default gates have no command: when the phase's tasks are done, the gate passes and a replan agent may adjust the next phase. Add a `mechanical` command or `"human": true` in `.cyclopsctl/tasks/phases.json` when the gate should check or wait.
+A PRD can also name ordered phases, or a check the local agent cannot do from the checkout (a browser walk-through, a clean Ubuntu machine). Cyclopsctl asks before parse. Yes on phases writes gates between those phases. Yes on a cloud check marks that task for a Cursor cloud agent, which skips the local implement/update cycle, and sets `[cloud] enabled = true` so the run executes it. Set `enabled = false` to pause. Default gates have no command: when the phase's tasks are done, the gate passes and a replan agent may adjust the next phase. Add a `mechanical` command or `"human": true` in `.cyclopsctl/tasks/phases.json` when the gate should check or wait.
 
 ---
 
@@ -56,10 +56,10 @@ Requires **Python 3.10+** and a `CURSOR_API_KEY`.
 **From GitHub (no clone needed):**
 
 ```bash
-pip install "cyclopsctl @ git+https://github.com/OlaProeis/Cyclopsctl.git@v0.1.11"
+pip install "cyclopsctl @ git+https://github.com/OlaProeis/Cyclopsctl.git@v0.1.12"
 ```
 
-To track `master` instead of a release tag, omit `@v0.1.11`.
+To track `master` instead of a release tag, omit `@v0.1.12`.
 
 **Or use the install scripts (after cloning):**
 
@@ -178,7 +178,7 @@ Interactive `run` / `launch` on Windows can register with the desk and auto-star
 | `--resume` / `--fresh` / `--tag` / `--profile` / routing flags | Same meaning as on `run`; the menu lets you confirm them |
 | `--from-prd PATH` / `--prd PATH` / `--skip-analyze` | Bootstrap options when no queue exists yet |
 | `--phases` / `--no-phases` | Create phase gates for this parse, or parse without them. Omitted: ask when the PRD names a phase list; default no |
-| `--mark-cloud` / `--no-mark-cloud` | Allow cloud check tasks in the parse, or forbid them. Does not set `[cloud] enabled`. Omitted: ask when the PRD describes a cloud-shaped check; default no |
+| `--mark-cloud` / `--no-mark-cloud` | Allow cloud check tasks in the parse and turn `[cloud] enabled` on, or forbid them. Omitted: ask when the PRD describes a cloud-shaped check; default no |
 | `--fix` | Let `doctor` apply safe fixes before the menu |
 | `--yes` | Skip interactive confirms. Does not answer the phase or cloud questions |
 
@@ -193,7 +193,7 @@ Interactive `run` / `launch` on Windows can register with the desk and auto-star
 | `--force PATH` / `--force-all` | Overwrite existing scaffold files |
 | `--attach` | Attach to existing queue without PRD (brownfield) |
 | `--phases` / `--no-phases` | Create phase gates for this parse, or parse without them |
-| `--mark-cloud` / `--no-mark-cloud` | Allow or forbid cloud check tasks in the parse (does not set `[cloud] enabled`) |
+| `--mark-cloud` / `--no-mark-cloud` | Allow cloud check tasks and turn `[cloud] enabled` on, or forbid cloud tasks |
 | `--yes` | Skip interactive confirms. Does not answer the phase or cloud questions |
 
 ### `bootstrap`
@@ -206,7 +206,7 @@ Interactive `run` / `launch` on Windows can register with the desk and auto-star
 | `--skip-analyze` | Skip complexity analysis after parse-prd |
 | `--append` | Append tasks when re-parsing PRD |
 | `--phases` / `--no-phases` | Create phase gates for this parse, or parse without them |
-| `--mark-cloud` / `--no-mark-cloud` | Allow or forbid cloud check tasks in the parse (does not set `[cloud] enabled`) |
+| `--mark-cloud` / `--no-mark-cloud` | Allow cloud check tasks and turn `[cloud] enabled` on, or forbid cloud tasks |
 
 ### `analyze-complexity`
 
@@ -314,20 +314,20 @@ Each question defaults to no. Yes is stored in `.cyclopsctl/tasks/capability-cho
 |------|--------|
 | `--phases` | Create phase gates for this parse |
 | `--no-phases` | Parse without phase gates |
-| `--mark-cloud` | Allow the parser to mark cloud check tasks. Does not set `[cloud] enabled` |
+| `--mark-cloud` | Mark cloud check tasks and set `[cloud] enabled = true` |
 | `--no-mark-cloud` | Parse without cloud tasks |
 
 The flags are on `init`, `bootstrap`, and `launch`. Copy-ready wording is in [`prd.example.md`](prd.example.md) (the file `init` copies into a project). After a parse that opted in, init and bootstrap print `PRD capabilities: …`. When the queue needs a cloud agent or has gates with no command, they also print a `Queue needs:` line. `cyclopsctl doctor` reports the same cloud gap as a note. Technical detail: [`docs/tasks/parse-prd.md`](docs/tasks/parse-prd.md).
 
 ### Cloud tasks
 
-Cloud tasks have **`executor: "cloud"`**. They are checks, such as a browser walk-through or a clean Ubuntu install. They do not implement code. Cyclopsctl runs one on a Cursor cloud agent when **`[cloud] enabled = true`** in `cyclopsctl.toml`, instead of the local implement → update cycle. Cloud agents are billed as normal Cursor **usage** on your existing `CURSOR_API_KEY` (no second credential). Marking a task at parse time does not enable that switch.
+Cloud tasks have **`executor: "cloud"`**. They are checks, such as a browser walk-through or a clean Ubuntu install. They do not implement code. Cyclopsctl runs one on a Cursor cloud agent when **`[cloud] enabled = true`** in `cyclopsctl.toml`, instead of the local implement → update cycle. Cloud agents are billed as normal Cursor **usage** on your existing `CURSOR_API_KEY` (no second credential). Answering yes, or passing `--mark-cloud`, writes that switch on. `enabled = false` is a pause: cloud tasks stay in the queue and the run holds them until you turn the switch back on. A project that already agreed, and whose file never set `enabled`, turns the switch on at the start of the next run. A blank `[cloud] model` runs the cloud agent on **Grok 4.7 high**. The project must be on GitHub. Before a cloud agent starts, the run commits and pushes outstanding project files so the agent sees the current code. Files under `.cyclopsctl` and `.env` stay uncommitted. A private repository must be granted to the Cursor GitHub app.
 
 `[cloud] max_tasks` (default 5) caps how many open cloud tasks a tag may hold. `[cloud] mark_tasks = false` stops a later replan from adding cloud tasks. To keep a re-parse from marking any, pass `--no-mark-cloud` or answer no. Inspect marked work with `cyclopsctl tasks list` (the **Executor** column appears when any listed task is cloud) and `cyclopsctl tasks show <id>` (executor reason, needs-repo, result path). After parse, init and bootstrap print a **`Cloud assessment:`** summary and one reason line per cloud task.
 
 A cloud cycle writes the result under `.cyclopsctl/cloud/results/` (or the task's `resultPath`), marks the task done, and refreshes the handover. It skips the update agent and `[verification]`. Ctrl+C during polling leaves the remote run going and the task `in-progress`; the next run reattaches. A `needsRepo` task runs only from a clean tree whose commit is already on `origin`.
 
-When cloud tasks block the queue — only cloud work remains, `[cloud]` is disabled, or a `needsRepo` task needs a clean pushed tree — the run stops with exit **`6`** and lists each held task on stderr. The queue stays unfinished. Commit and push, set `[cloud] enabled = true`, or cancel a task you do not want with `cyclopsctl tasks set-status --id=<id> --status=cancelled`. Guides: [`docs/tasks/cloud-cycle.md`](docs/tasks/cloud-cycle.md), [`docs/tasks/cloud-held-exit.md`](docs/tasks/cloud-held-exit.md), [`docs/runtime/cloud-executor.md`](docs/runtime/cloud-executor.md).
+When cloud tasks block the queue — only cloud work remains, `[cloud]` is disabled, or a `needsRepo` task needs a clean pushed tree — the run stops with exit **`6`**. The run window lists each cloud check (the `[cloud]` switch, and for a repository task the origin, a clean tree, and whether `HEAD` is on `origin`) and prints the hold line again under the run summary. The queue stays unfinished. Commit and push, set `[cloud] enabled = true`, or cancel a task you do not want with `cyclopsctl tasks set-status --id=<id> --status=cancelled`. Guides: [`docs/tasks/cloud-cycle.md`](docs/tasks/cloud-cycle.md), [`docs/tasks/cloud-held-exit.md`](docs/tasks/cloud-held-exit.md), [`docs/runtime/cloud-executor.md`](docs/runtime/cloud-executor.md).
 
 ### Model routing
 

@@ -17,7 +17,7 @@ When `cyclopsctl.toml` has no `[routing]` section, or the section has no `rules`
 |-------|--------|
 | 1–5 | Composer (`composer_tier`: standard or fast) |
 | 6–8 | Grok 4.7 (`grok_tier`: standard or fast; default **standard** / `fast=false`) |
-| 9–10 | Fable 5.1 high-thinking (not Max Mode) |
+| 9–10 | Fable 5.2 high-thinking (not Max Mode) |
 | 9–10 when Fable disabled (`--no-fable` / launch prompt) or unavailable | Grok (same `grok_tier`), then `default_model` |
 | Missing score / missing report entry | Composer + `fallback=True` |
 | Grok unavailable on account | Composer + warning |
@@ -47,7 +47,7 @@ Copy from `cyclopsctl.toml.example`. Loaded into `CyclopsctlConfig.routing` via 
 | `composer-fast`, `composer-2.5-fast` | Fast Composer |
 | `grok`, `grok-standard`, `grok-4.7`, `grok-4.6`, `grok-4.5` | Grok 4.7 (respects `grok_tier` when using `grok` / `grok-standard`; older ids stay aliases) |
 | `grok-fast` | Fast Grok |
-| `fable`, `fable-high-thinking`, `fable-5.1`, `fable-5-1`, `fable-5` | Fable 5.1 high-thinking (`fable-5` remains an alias) |
+| `fable`, `fable-high-thinking`, `fable-5.2`, `fable-5-2`, `fable-5.1`, `fable-5-1`, `fable-5` | Fable 5.2 high-thinking (older `fable-5.1` / `fable-5` names stay aliases) |
 | `opus`, `opus-high-thinking` | Opus high-thinking |
 
 Other values matching `^[a-zA-Z][a-zA-Z0-9._-]*$` are treated as explicit model ids. Unknown `composer-*` / `opus-*` / `grok-*` / `fable-*` strings fail validation at config load.
@@ -65,7 +65,9 @@ Other values matching `^[a-zA-Z][a-zA-Z0-9._-]*$` are treated as explicit model 
 | `--no-fable` | Disable Fable for complexity 9–10 |
 | `--no-opus` | Disable Opus when custom rules select it |
 
-Interactive `cyclopsctl` / `cyclopsctl launch` prompts for:
+Routing prompts apply to **`cyclopsctl launch`** (and to `run` when you pass tier flags). On **Windows**, bare `cyclopsctl` with no arguments opens the **pipeline desk**, not the launch menu — set per-row composer/grok/fable tiers when adding a desk row (`a`), or use `launch` / `run` with `--composer-tier`, `--grok-tier`, and `--no-fable`. See `docs/runtime/pipeline-desk.md`.
+
+Interactive `cyclopsctl launch` (and normalized `cyclopsctl --flags…`) prompts for:
 
 1. Composer tier (standard / fast)
 2. Grok tier (standard / fast) — default **standard** (not-fast)

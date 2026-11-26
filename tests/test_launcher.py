@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
@@ -205,6 +207,30 @@ def test_normalize_argv_defaults_to_launch():
     assert _normalize_argv([]) == ["launch"]
     assert _normalize_argv(["--cycles", "2"]) == ["launch", "--cycles", "2"]
     assert _normalize_argv(["run", "--cycles", "1"]) == ["run", "--cycles", "1"]
+
+
+def test_module_entry_memory_help():
+    """Shell ``python -m cyclopsctl memory --help`` must not normalize memory to launch."""
+    result = subprocess.run(
+        [sys.executable, "-m", "cyclopsctl", "memory", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "memory" in result.stdout
+
+
+def test_module_entry_cycles_not_mistaken_for_command():
+    """Bare ``--cycles`` after the module name must default to ``launch``, not argparse '3'."""
+    result = subprocess.run(
+        [sys.executable, "-m", "cyclopsctl", "--cycles", "3"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=60,
+    )
+    assert result.returncode != 2
 
 
 def test_suggest_cycles():

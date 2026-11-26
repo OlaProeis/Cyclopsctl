@@ -599,6 +599,64 @@ def test_update_budget_breach_finishes_bookkeeping(repo: Path, caplog):
     assert "update phase was cancelled" in facts
 
 
+def test_update_infrastructure_run_error_finishes_bookkeeping(repo: Path, caplog):
+    """The Sep 30 failure: the backend refused the update run ("Authentication error")
+    after a finished implementation. Bookkeeping is done by cyclopsctl, the run continues."""
+    cfg = _config(repo)
+    refused = AgentRunError(
+        "update run failed: agent=agent-1 run=run-2 (bridge: Authentication error ...)",
+        kind=RunFailureKind.RUN,
+        exit_code=2,
+        agent_id="agent-1",
+        run_id="run-2",
+        phase="update",
+        same_agent_continued=True,
+        bridge_error_code="Authentication error If you are logged in, try logging out and back in.",
+        run_duration_seconds=0.5,
+        activity_seen=False,
+    )
+    refused.instant_retries = 3
+
+    with caplog.at_level("WARNING"):
+        result = run_cycles(
+            cfg,
+            get_next_task_fn=_next_from_ids([8, 9]),
+            list_pending_tasks_fn=lambda _root, tag=None: [],
+            router=_router(),
+            session_factory=_session_factory(repo, update_error=refused),
+        )
+
+    assert result.completed_cycles == 1
+    assert _status(repo, 8) == "done"
+    assert "# Task ID: 9" in (repo / "current-handover-prompt.md").read_text(encoding="utf-8")
+    assert "Update phase run failed before finishing" in caplog.text
+    assert "Authentication error" in caplog.text
+    facts = (repo / ".cyclopsctl" / "memory" / "facts.jsonl").read_text(encoding="utf-8")
+    assert "update-phase agent run failed" in facts
+    assert "Authentication error" in facts
+
+
+def test_update_run_error_with_sdk_detail_is_not_degraded(repo: Path):
+    """A failure the SDK explains is a real agent failure, not bookkeeping to absorb."""
+    cfg = _config(repo, retry_on="off")
+    explained = AgentRunError(
+        "update run failed: billing",
+        kind=RunFailureKind.RUN,
+        exit_code=2,
+        result_detail="Your credits are exhausted",
+        phase="update",
+    )
+    with pytest.raises(AgentRunError):
+        run_cycles(
+            cfg,
+            get_next_task_fn=_next_from_ids([8, 9]),
+            list_pending_tasks_fn=lambda _root, tag=None: [],
+            router=_router(),
+            session_factory=_session_factory(repo, update_error=explained),
+        )
+    assert _status(repo, 8) == "in-progress"
+
+
 def test_update_interrupt_is_not_degraded(repo: Path):
     cfg = _config(repo, retry_on="off")
     interrupted = AgentRunError(

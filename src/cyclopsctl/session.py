@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ from cursor_sdk import Agent, CursorAgentError, ModelSelection
 
 from cyclopsctl.budget import BudgetConfig
 from cyclopsctl.runner import (
+    INSTANT_FAILURE_BACKOFF_SECONDS,
     ActivityCallback,
     AgentRunError,
     CreateAgentFn,
@@ -21,6 +24,7 @@ from cyclopsctl.runner import (
     WaitFn,
     cancel_run,
     create_local_agent,
+    is_instant_infrastructure_failure,
     send_and_wait,
     should_continue_same_agent,
 )
@@ -57,13 +61,33 @@ Continue the update phase from where you left off:
 """
 
 
+VERIFY_FIX_RUN_ERROR_CONTINUE_PROMPT = """\
+The previous verification-fix run ended with status=error and no SDK result \
+detail (an infrastructure drop, not a reported task failure). The workspace and \
+any in-progress edits are still on disk.
+
+Continue fixing the verification failures from where you left off:
+- Inspect the workspace, terminals, and last commands before doing more work.
+- Do not redo completed edits.
+- Run only the targeted tests for the files you touch; cyclopsctl re-runs the \
+full suite after you finish.
+- Do not start the next task or edit handover files.
+"""
+
+
 def continue_prompt_for_phase(phase: str) -> str:
-    """Return the same-agent continue prompt for an implementation or update drop."""
+    """Return the same-agent continue prompt for a dropped run of ``phase``."""
     if phase == "update":
         return UPDATE_RUN_ERROR_CONTINUE_PROMPT
+    if phase.startswith("verify-fix"):
+        return VERIFY_FIX_RUN_ERROR_CONTINUE_PROMPT
     return EMPTY_RUN_ERROR_CONTINUE_PROMPT
 
 logger = logging.getLogger(__name__)
+
+
+def _default_sleep(seconds: float) -> None:
+    time.sleep(seconds)
 
 
 class SessionError(RuntimeError):
@@ -89,6 +113,10 @@ class CycleSession:
     on_plan_update: PlanUpdateCallback | None = None
     budget: BudgetConfig | None = None
     stop_requested: StopRequestedFn | None = None
+    # Pauses before resending a prompt the backend rejected instantly; an
+    # empty tuple disables the in-place retry.
+    instant_failure_backoff_seconds: Sequence[int] = INSTANT_FAILURE_BACKOFF_SECONDS
+    sleep_fn: Callable[[float], None] | None = field(default=None, repr=False)
     _agent: Agent | None = field(default=None, init=False, repr=False)
     _active_run: Any = field(default=None, init=False, repr=False)
     implementation: SendRunResult | None = field(default=None, init=False, repr=False)
@@ -131,6 +159,18 @@ class CycleSession:
         self.update = self._send_and_wait_phase(prompt, phase="update")
         return self.update
 
+    def run_verify_fix(self, prompt: str) -> SendRunResult:
+        """Send a verification-fix prompt on the same agent handle.
+
+        A fix round is real work that can run for the whole implementation
+        budget (a 40-minute ``cargo test`` fix loop is normal), so it gets the
+        same recovery as the implementation phase: instant-rejection resend
+        and one same-agent continue after an empty-detail drop.
+        """
+        if self._agent is None:
+            raise SessionError("Cannot run a verification fix before implementation has started")
+        return self._send_and_wait_phase(prompt, phase="verify-fix")
+
     def run_followup(self, prompt: str, *, phase: str = "followup") -> SendRunResult:
         """Send a short follow-up on the same agent after the update phase.
 
@@ -143,13 +183,19 @@ class CycleSession:
         return self._send_and_wait(prompt, phase=phase)
 
     def _send_and_wait_phase(self, prompt: str, *, phase: str) -> SendRunResult:
-        """Send ``prompt``; on empty-detail run error, nudge the same agent once."""
+        """Send ``prompt``; on empty-detail run error, nudge the same agent once.
+
+        An *instant* failure (the backend refused the run before the agent did
+        anything - auth, quota, closed stream) is first resent unchanged after
+        a growing pause, because a "continue" nudge 0.2 s later cannot outlast
+        the blip and a fresh agent would redo the whole task.
+        """
         if self._agent is None:
             raise SessionError(f"Cannot send {phase} prompt without an agent")
         try:
-            return self._send_and_wait(prompt, phase=phase)
+            return self._send_with_instant_failure_backoff(prompt, phase=phase)
         except AgentRunError as exc:
-            if self._agent is None or not should_continue_same_agent(exc):
+            if self._agent is None or self._stopping() or not should_continue_same_agent(exc):
                 raise
             logger.warning(
                 "Empty-detail %s run error; sending same-agent continue "
@@ -166,6 +212,56 @@ class CycleSession:
             except AgentRunError as continue_exc:
                 _annotate_continue_failure(continue_exc, original=exc)
                 raise continue_exc
+
+    def _send_with_instant_failure_backoff(
+        self, prompt: str, *, phase: str
+    ) -> SendRunResult:
+        """Resend the identical prompt after each instant rejection, with backoff."""
+        backoff = tuple(self.instant_failure_backoff_seconds)
+        attempt = 0
+        while True:
+            try:
+                return self._send_and_wait(prompt, phase=phase)
+            except AgentRunError as exc:
+                if (
+                    self._agent is None
+                    or attempt >= len(backoff)
+                    or not is_instant_infrastructure_failure(exc)
+                ):
+                    if attempt:
+                        exc.instant_retries = attempt
+                    raise
+                delay = backoff[attempt]
+                attempt += 1
+                logger.warning(
+                    "%s run %s was rejected before the agent started (%s after %.1fs); "
+                    "resending the same prompt in %ds (retry %d/%d)",
+                    phase,
+                    exc.run_id,
+                    exc.bridge_error_code or "no SDK detail",
+                    exc.run_duration_seconds or 0.0,
+                    delay,
+                    attempt,
+                    len(backoff),
+                )
+                self._pause(delay)
+                if self._stopping():
+                    raise
+
+    def _stopping(self) -> bool:
+        return self.stop_requested is not None and self.stop_requested()
+
+    def _pause(self, seconds: float) -> None:
+        """Sleep in short slices so an operator stop is honoured promptly."""
+        deadline = seconds
+        step = 1.0
+        elapsed = 0.0
+        while elapsed < deadline:
+            if self._stopping():
+                return
+            chunk = min(step, deadline - elapsed)
+            (self.sleep_fn or _default_sleep)(chunk)
+            elapsed += chunk
 
     def _send_and_wait(self, prompt: str, *, phase: str) -> SendRunResult:
         if self._agent is None:
@@ -226,6 +322,9 @@ def _annotate_continue_failure(
 ) -> None:
     """Mark a failed continue and keep the original mid-work diagnostic."""
     continue_exc.same_agent_continued = True
+    continue_exc.instant_retries = max(continue_exc.instant_retries, original.instant_retries)
+    if not continue_exc.bridge_error_code:
+        continue_exc.bridge_error_code = original.bridge_error_code
     original_detail = (original.diagnostic_detail or "").strip()
     continue_detail = (continue_exc.diagnostic_detail or "").strip()
     if original_detail and continue_detail:

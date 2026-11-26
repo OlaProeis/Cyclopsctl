@@ -47,6 +47,10 @@ class RunState:
     pid: int | None = None
     # Phase tag the recorded task belongs to.
     tag: str | None = None
+    # Set when ``phase`` is ``gate`` or ``replan`` (phase gate / replan stops).
+    gate_id: str | None = None
+    # ``gate`` or ``stuck`` when ``phase`` is ``replan``.
+    replan_kind: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -75,6 +79,8 @@ class RunState:
             version=int(data.get("version", STATE_VERSION)),
             pid=_optional_int(data.get("pid")),
             tag=_optional_str(data.get("tag")),
+            gate_id=_optional_str(data.get("gate_id")),
+            replan_kind=_optional_str(data.get("replan_kind")),
         )
 
 
@@ -223,6 +229,10 @@ def format_state_summary(result: StateReadResult) -> str:
         lines.append(f"PID: {state.pid}")
     if state.tag:
         lines.append(f"Tag: {state.tag}")
+    if state.gate_id:
+        lines.append(f"Gate: {state.gate_id}")
+    if state.replan_kind:
+        lines.append(f"Replan kind: {state.replan_kind}")
     if state.status is RunStateStatus.RUNNING:
         if state.pid is not None and not process_is_alive(state.pid):
             lines.append(
@@ -344,6 +354,8 @@ def recover_stale_running_state(
         version=state.version,
         pid=state.pid,
         tag=state.tag,
+        gate_id=state.gate_id,
+        replan_kind=state.replan_kind,
     )
     write_state(path, recovered)
     return StaleRunRecovery(previous=state, recovered=recovered)
@@ -380,6 +392,8 @@ class RunStateTracker:
         agent_id: str | None = None,
         run_id: str | None = None,
         status: RunStateStatus = RunStateStatus.RUNNING,
+        gate_id: str | None = None,
+        replan_kind: str | None = None,
     ) -> None:
         if not self.enabled or self.path is None:
             return
@@ -397,6 +411,8 @@ class RunStateTracker:
             project_root=str(self.project_root),
             pid=os.getpid(),
             tag=self.tag,
+            gate_id=_optional_str(gate_id),
+            replan_kind=_optional_str(replan_kind),
         )
         write_state(self.path, state)
         self._current = state

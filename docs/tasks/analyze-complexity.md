@@ -20,9 +20,9 @@ Score pending native parent tasks for model routing and handover display using o
 3. Batch tasks: one agent call when count ≤ 15; larger queues split into 15-task chunks.
 4. Render template with `{{TASKS_JSON}}` (id, title, description, details per task).
 5. Resolve model: `analyze_model` config or `auto` → Composer standard from `Cursor.models.list()`, fallback `composer-2.5`.
-6. Create local Cursor agent and `send_and_wait` with stderr progress.
-7. Extract and validate `complexityAnalysis` items (scores 1–10, required metadata fields).
-8. On parse failure: one repair prompt retry, then `AnalyzeComplexityError`.
+6. Create local Cursor agent and `send_and_wait` with stderr progress. Reply text is `joined_assistant_text` on the captured run handle (see [agent-reply.md](agent-reply.md)), so split answers are one payload; injected `send_fn` mocks that only set `RunResult.result` keep working via fallback.
+7. Extract JSON with shared `extract_json_text` and validate `complexityAnalysis` items (scores 1–10, required metadata fields).
+8. On parse failure: one repair retry with the full joined invalid response in the prompt, then `AnalyzeComplexityError`.
 9. Merge chunk results, build report with `meta.generatedAt`, `tasksAnalyzed`, `usedResearch`.
 10. Persist report via `TaskStore.save_complexity_report(report, tag=...)` — writes the per-tag file and the global mirror.
 11. Optionally backfill `complexity` onto task records in `tasks.json` (`backfill_complexity=True` by default) under the `tasks.json` advisory lock.
@@ -53,4 +53,4 @@ Compatible with `routing.parse_complexity_payload()` — standard `complexityAna
 
 ## Testing
 
-All SDK calls are mocked in CI. Inject `create_agent`, `send_fn`, and `wait_fn` into `analyze_complexity_with_cursor` for unit tests.
+All SDK calls are mocked in CI. Inject `create_agent`, `send_fn`, and `wait_fn` into `analyze_complexity_with_cursor` for unit tests. `test_split_reply_persists_analysis_and_repair_contains_first_fragment` mirrors the parse-prd split-reply regression.

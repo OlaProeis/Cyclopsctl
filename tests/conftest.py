@@ -2,15 +2,59 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(scope="session", autouse=True)
+def _cyclopsctl_no_desk() -> None:
+    """Disable desk integration for the whole test session (existing suite isolation)."""
+    os.environ["CYCLOPSCTL_NO_DESK"] = "1"
+
 from cyclopsctl.tasks.store import save_tag_tasks
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
 
 DEFAULT_LOOP_TASK_IDS: tuple[int, ...] = (3, 5, 8, 9, 10, 16, 17, 21, 22)
+
+
+@pytest.fixture(autouse=True)
+def _neutral_console_environment(monkeypatch):
+    """Make the suite behave the same inside an IDE terminal and in CI.
+
+    ``launch`` opens ``run`` in a new console window when it detects Cursor /
+    VS Code; a test suite running from that terminal must never do so (it
+    would start real orchestrator windows). Tests that exercise the detection
+    pass an explicit ``env`` mapping instead.
+    """
+    from cyclopsctl.console import IDE_ENV_VARIABLES
+
+    for name in IDE_ENV_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_bridge_store_lookup(monkeypatch):
+    """Keep fake errored runs from probing the developer's real agent stores."""
+    from cyclopsctl import runner
+
+    monkeypatch.setattr(runner, "lookup_run_error_code", lambda _run_id: None)
+
+
+@pytest.fixture(autouse=True)
+def session_sleeps(monkeypatch) -> list[float]:
+    """Record instead of performing the session's instant-failure backoff sleeps.
+
+    Fake agents answer instantly, so an errored fake run looks like a backend
+    rejection and triggers the 30 s / 120 s / 300 s resend pauses.
+    """
+    from cyclopsctl import session
+
+    recorded: list[float] = []
+    monkeypatch.setattr(session, "_default_sleep", lambda s: recorded.append(s))
+    return recorded
 
 
 @pytest.fixture(autouse=True)
@@ -132,3 +176,29 @@ def scripted_next_task(*task_ids: int):
         )
 
     return _next
+
+
+@pytest.fixture
+def phased_math_queue(tmp_path: Path):
+    """Math-shaped queue (orient/calibrate/discover/close, G0–G2) under a temp project root."""
+    from tests.fixtures.phased_math_queue import install_phased_math_queue
+
+    root = tmp_path / "phased-math"
+    return install_phased_math_queue(root)
+
+
+@pytest.fixture
+def phased_math_queue_factory():
+    """Callable ``(tmp_path_subdir, **install_kwargs) -> PhasedMathQueueFixture``."""
+    from tests.fixtures.phased_math_queue import install_phased_math_queue
+
+    def _factory(
+        parent: Path,
+        *,
+        subdir: str = "phased-math",
+        **kwargs: object,
+    ):
+        root = parent / subdir
+        return install_phased_math_queue(root, **kwargs)
+
+    return _factory

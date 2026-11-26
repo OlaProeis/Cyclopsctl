@@ -36,7 +36,14 @@ from cyclopsctl.project_setup import (
 from cyclopsctl.tasks.backend import TaskBackend, TaskBackendConfig, get_task_backend
 from cyclopsctl.tasks.cli import TasksCliError
 from cyclopsctl.tasks.store import native_tasks_storage_exists
-from cyclopsctl.tasks.store import NATIVE_TASKS_JSON_REL, TaskStoreCorruptError, load_tasks_document
+from cyclopsctl.capabilities import check_queue_capabilities
+from cyclopsctl.config import CloudConfig
+from cyclopsctl.tasks.store import (
+    NATIVE_TASKS_JSON_REL,
+    TaskStore,
+    TaskStoreCorruptError,
+    load_tasks_document,
+)
 
 _BROWNFIELD_BACKEND_ERRORS = (TasksCliError, ValueError, RuntimeError)
 
@@ -191,6 +198,18 @@ def remediation_for_check(check: DiagnosticCheck, project_root: Path) -> str | N
             f"Run `cyclopsctl bootstrap --project-root {root}` "
             "to analyze complexity after parse-prd."
         )
+
+    if check.name == "Cloud" and check.informational:
+        if "[cloud] is not enabled" in check.detail:
+            return (
+                f"Enable `[cloud]` in cyclopsctl.toml at {root} "
+                "(set `enabled = true`) before running cloud tasks."
+            )
+        if "no origin remote" in check.detail.lower():
+            return (
+                "Add a Git `origin` remote for this repository "
+                "(cloud tasks with needsRepo require a pushed remote)."
+            )
 
     return None
 
@@ -612,6 +631,71 @@ def check_active_tag_mismatch(
     )
 
 
+def check_cloud_queue(
+    project_root: Path,
+    *,
+    tag: str,
+    cloud: CloudConfig,
+    run_git: Callable[..., object] | None = None,
+) -> DiagnosticCheck:
+    """Warn when remaining cloud tasks need executor config or a Git origin."""
+
+    @dataclass(frozen=True)
+    class _CapsConfig:
+        cloud: CloudConfig
+
+    store = TaskStore(project_root=project_root)
+    git_runner = run_git or subprocess.run
+    caps = check_queue_capabilities(
+        store,
+        tag,
+        _CapsConfig(cloud=cloud),
+        project_root,
+        run_git=git_runner,
+    )
+
+    if caps.cloud_tasks == 0:
+        return DiagnosticCheck(
+            name="Cloud",
+            passed=True,
+            detail="No remaining cloud tasks",
+        )
+
+    warnings: list[str] = []
+    if not caps.cloud_configured:
+        n = caps.cloud_tasks
+        if n == 1:
+            warnings.append("1 cloud task remains and [cloud] is not enabled")
+        else:
+            warnings.append(f"{n} cloud tasks remain and [cloud] is not enabled")
+
+    if caps.cloud_tasks_needing_repo > 0 and caps.has_origin_remote is False:
+        n = caps.cloud_tasks_needing_repo
+        if n == 1:
+            warnings.append(
+                "1 cloud task needs the repository and there is no origin remote"
+            )
+        else:
+            warnings.append(
+                f"{n} cloud tasks need the repository and there is no origin remote"
+            )
+
+    if warnings:
+        return DiagnosticCheck(
+            name="Cloud",
+            passed=True,
+            detail="; ".join(warnings),
+            informational=True,
+        )
+
+    task_word = "task" if caps.cloud_tasks == 1 else "tasks"
+    return DiagnosticCheck(
+        name="Cloud",
+        passed=True,
+        detail=f"{caps.cloud_tasks} cloud {task_word} remain; [cloud] is enabled",
+    )
+
+
 def check_resource_caps(
     project_root: Path,
     *,
@@ -985,10 +1069,18 @@ def run_diagnostics(
         checks.append(resource_check)
     if native_tasks_storage_exists(config.project_root):
         backend = _resolve_brownfield_backend(config, runner=runner)
+        active_tag = config.tag or backend.current_tag(config.project_root)
         checks.append(
             check_complexity_report_readable(
                 config.complexity_report,
                 warn_missing=True,
+            )
+        )
+        checks.append(
+            check_cloud_queue(
+                config.project_root,
+                tag=active_tag,
+                cloud=config.cloud,
             )
         )
         checks.extend(

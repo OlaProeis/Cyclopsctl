@@ -108,7 +108,7 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | `job_object` | Windows Job Object: job-wide + per-process memory limits, kill-on-close |
 | `verification` | `[verification]` config; orchestrator-run full verification command per cycle (low priority, inside the memory cap, `.cyclopsctl/logs/verify-cycle-N.log`), `build_verification_fix_prompt`, `VerificationFailedError` |
 | `failure_report` | Actionable `AgentRunError` report: project-slug → local transcript path resolution, stderr report formatting |
-| `session` | New agent per implementation; same agent for update |
+| `session` | New agent per implementation; same agent for update and `run_verify_fix` (both with instant-rejection resend + same-agent continue); `run_followup` is the cheap no-retry nudge |
 | `loop` | Main cycle orchestration; marks the task `in-progress` at cycle start; optional transient retry (bridge death → orphan sweep, memory-headroom wait, resume note, hard stop after 2 deaths per cycle); runs orchestrator verification after implementation (`_run_orchestrator_verification`, bounded `verify-fix` follow-ups); calls verify after each update; update-phase budget breach degrades to orchestrator bookkeeping; refuses "queue empty" while runnable tasks remain |
 | `interrupt` | SIGINT controller, `RunInterruptedError`, exit code 130 |
 | `state` | Crash-recovery run state file (`pid`, `tag`), `RunStateTracker`, stale `running` → `interrupted` recovery at startup, `cyclopsctl status` |
@@ -121,7 +121,7 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 
 **Handover convention:** `current-handover-prompt.md` must include `# Task ID: <n>` (integer id only). One cyclopsctl cycle = one task; tasks are flat (no subtask hierarchy).
 
-**Model routing (cyclopsctl):** Reads `.cyclopsctl/reports/complexity-report.json`. Default (no `[routing]` rules): scores 1–5 → Composer; 6–8 → Grok 4.7; 9–10 → Fable 5.1 high-thinking. Optional `[routing]` in `cyclopsctl.toml` sets score bands, `composer_tier` / `grok_tier` (standard/fast), `fable_enabled`, `opus_enabled`, and fallbacks. Launch prompts for Composer/Grok tiers and Fable enablement. The **Model Selection** section in the handover is informational for agents.
+**Model routing (cyclopsctl):** Reads `.cyclopsctl/reports/complexity-report.json`. Default (no `[routing]` rules): scores 1–5 → Composer; 6–8 → Grok 4.7 high, not fast; 9–10 → Fable 5.2 high-thinking. Optional `[routing]` in `cyclopsctl.toml` sets score bands, `composer_tier` / `grok_tier` (standard/fast), `fable_enabled`, `opus_enabled`, and fallbacks. Launch prompts for Composer/Grok tiers and Fable enablement. The **Model Selection** section in the handover is informational for agents. PRD parse with the Grok preset uses Grok 4.7 extra-high, not fast; complexity analysis with that preset stays on high.
 
 ## Conventions
 - **Modularity:** One feature per file; thin CLI, logic in modules.
@@ -132,7 +132,7 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 ## Where Things Live
 | Want to... | Look in... |
 |------------|------------|
-| Product requirements (bootstrap / planning only — not per-cycle) | `prd.md` |
+| Completed product and phase PRDs (planning only — not per-cycle) | `docs/archive/` (`prd.md`, `prd-math.md`, `prd-cloud-executor.md`, `prd-pipeline-desk.md`) |
 | Cyclopsctl package | `src/cyclopsctl/` (`pyproject.toml`, `pip install -e .` or global `install.ps1` / `install.sh`) |
 | Global install (git/local pip) | `install.ps1`, `install.sh`, `src/cyclopsctl/installer.py`, `docs/setup/package-distribution.md` |
 | Package version | `src/cyclopsctl/version.py`, `cyclopsctl --version` |
@@ -179,11 +179,15 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | Crash recovery state / status | `src/cyclopsctl/state.py`, `cyclopsctl status`, `docs/runtime/crash-recovery-state.md` |
 | Run history / resume startup | `src/cyclopsctl/history.py`, `docs/runtime/run-history.md` (`--resume` skips completed parent tasks) |
 | Run observability (dry-run, git summary, transcript export) | `src/cyclopsctl/loop.py`, `git_summary.py`, `transcript_export.py`, `docs/runtime/run-observability.md` |
-| Transient SDK retry | `src/cyclopsctl/runner.py`, `src/cyclopsctl/loop.py`, `docs/runtime/transient-retry.md` |
+| Transient SDK retry (instant-rejection resend, same-agent continue, update-phase bookkeeping fallback) | `src/cyclopsctl/runner.py`, `src/cyclopsctl/session.py`, `src/cyclopsctl/loop.py`, `docs/runtime/transient-retry.md` |
+| Bridge error-code lookup (`runs.error_code` in the bridge SQLite store) | `src/cyclopsctl/bridge_store.py`, `docs/runtime/transient-retry.md` |
 | Run budgets / phase timeouts | `src/cyclopsctl/budget.py`, `docs/runtime/run-budget.md` |
 | Host-aware resource caps, memory cap, orphan sweep | `src/cyclopsctl/resources.py`, `host.py`, `process_tree.py`, `job_object.py`, `docs/runtime/resource-caps.md` |
 | Orchestrator-run verification (`[verification]`, verify-fix follow-ups, durable logs) | `src/cyclopsctl/verification.py`, `loop.py` (`_run_orchestrator_verification`), `docs/runtime/orchestrator-verification.md` |
 | Stale template auto-refresh at launch / rules-only ai-context merge | `src/cyclopsctl/launcher.py` (`refresh_stale_workflow_at_launch`), `workflow_gen.py` (`merge_ai_context_rules`) |
+| Console isolation: IDE-terminal detection, `launch --console` new-window dispatch, hidden consoles for bridge / verification / taskkill | `src/cyclopsctl/console.py`, `cli.py` (`_run_in_new_console`, `_pause_before_exit`), `__main__.py`, `docs/setup/cli-configuration.md` |
+| Auto-discovery of `<project-root>/cyclopsctl.toml` (`CyclopsctlConfig.config_path`) | `src/cyclopsctl/config.py` (`discover_config_path`) |
+| Dashboard "Full verification (cyclopsctl)" step, `suite_start` / `suite_result` events | `src/cyclopsctl/tui.py` (`format_suite_step_label`, `OPTIONAL_STEPS`), `logging.py` (`log_suite_start`, `log_suite_result`) |
 | Post-task workspace update rules | `update-handover-prompt.md` |
 | Doc map | `docs/index.md` |
 | Tasks & complexity | `.cyclopsctl/tasks/tasks.json`, `.cyclopsctl/reports/complexity-report.json` |

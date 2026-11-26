@@ -21,6 +21,7 @@ Shared flags: `--config`, `--project-root`, `--current-handover`, `--complexity-
 | Cursor SDK bridge | Always | Env configured, Windows bootstrap succeeds, or not required |
 | `Native tasks` | Always | Readable `tasks.json`, or greenfield NOTE when no queue yet |
 | Complexity report | When `tasks.json` exists | File exists; valid JSON object |
+| Cloud | When `tasks.json` exists | `check_cloud_queue` → `check_queue_capabilities`: PASS when no cloud tasks remain or cloud is ready; NOTE (still exit 0) when tasks with `executor: "cloud"` remain but `[cloud] enabled` is false and/or `needsRepo` tasks have no `origin` remote — same line as run-start `Queue needs:` (see `doctor-cloud-check.md`, `docs/runtime/cloud-executor.md`) |
 | Handover Task ID | Launch only (`run_launch_diagnostics`) | File exists; `# Task ID: <n>` parses |
 | Native queue next | Launch only | `TaskBackend.get_next()` succeeds; task found or queue empty (reported as NOTE) |
 | Native pending list | Launch only | Pending queue summary via `TaskBackend` |
@@ -70,6 +71,7 @@ Remediation hints are **context-aware**: mature projects with an existing queue 
 | `enrich_checks_with_remediation` | `doctor.py` | Attaches remediation to diagnostic results |
 | `apply_safe_fixes` | `doctor.py` | `--fix` filesystem actions (stub `.env` only) |
 | `check_native_tasks_directory` | `doctor.py` | Native tasks readability / greenfield NOTE |
+| `check_cloud_queue` | `doctor.py` | Cloud queue capability NOTE via `check_queue_capabilities` |
 | `run_diagnostics` | `doctor.py` | Runs doctor checks; returns enriched `DiagnosticCheck` list |
 | `run_launch_diagnostics` | `doctor.py` | Doctor checks plus launch-only file and queue summary |
 | `run_doctor` | `doctor.py` | Optional fix pass, prints results, returns exit code |
@@ -78,4 +80,4 @@ Remediation hints are **context-aware**: mature projects with an existing queue 
 
 Tests: `tests/test_doctor.py`.
 
-Related: `docs/setup/env-loading.md`, `docs/workflow/prompt-handover.md`, `docs/tasks/tasks-cli.md`.
+Related: `docs/cli/doctor-cloud-check.md`, `docs/setup/env-loading.md`, `docs/workflow/prompt-handover.md`, `docs/tasks/tasks-cli.md`, `docs/tasks/capabilities.md`.

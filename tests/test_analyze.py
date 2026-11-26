@@ -380,6 +380,72 @@ def test_analyze_complexity_chunks_large_queue(
     assert len(report["complexityAnalysis"]) == 16
 
 
+def test_split_reply_persists_analysis_and_repair_contains_first_fragment(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    ensure_native_layout(project_root)
+    store = TaskStore(project_root, backend="native")
+    store.save_tag_tasks([_sample_task(1), _sample_task(2)], tag="master", merge=True)
+
+    first_fragment = (
+        '{"complexityAnalysis": [{"taskId": 1, "taskTitle": "Task 1", "complexityScore": '
+    )
+    second_fragment = "BROKEN"
+    good = _analysis_json(
+        [_analysis_item(1, score=3), _analysis_item(2, score=8)]
+    )
+    prompts: list[str] = []
+
+    class _SplitRun(_FakeRun):
+        def __init__(self, *, result: str, parts: list[str] | None) -> None:
+            super().__init__(result=result)
+            self._parts = parts
+
+        def conversation_json(self) -> str:
+            if not self._parts:
+                return ""
+            return json.dumps(
+                [
+                    {
+                        "role": "assistant",
+                        "message": {
+                            "content": [{"type": "text", "text": part}],
+                        },
+                    }
+                    for part in self._parts
+                ]
+            )
+
+    queue: list[_SplitRun] = [
+        _SplitRun(result=second_fragment, parts=[first_fragment, second_fragment]),
+        _SplitRun(result=good, parts=None),
+    ]
+
+    def fake_create(**_kwargs: object) -> _FakeAgent:
+        return _FakeAgent()
+
+    def fake_send(agent: _FakeAgent, prompt: str) -> _SplitRun:
+        agent.sent.append(prompt)
+        prompts.append(prompt)
+        return queue.pop(0)
+
+    ran = analyze_complexity_with_cursor(
+        project_root,
+        tag="master",
+        config=AnalyzeComplexityConfig(analyze_model="composer-2.5"),
+        create_agent=fake_create,
+        send_fn=fake_send,
+    )
+
+    assert ran is True
+    assert first_fragment in prompts[1]
+    report = store.load_complexity_report()
+    assert report["meta"]["tasksAnalyzed"] == 2
+    assert parse_complexity_payload(report) == {1: 3, 2: 8}
+
+
 def test_analyze_complexity_retries_once_on_invalid_json(
     project_root: Path,
     monkeypatch: pytest.MonkeyPatch,

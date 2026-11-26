@@ -13,6 +13,7 @@ from typing import Any
 
 from cursor_sdk import ModelSelection, SDKModel
 
+from cyclopsctl.agent_reply import joined_assistant_text
 from cyclopsctl.runner import (
     AgentRunError,
     CreateAgentFn,
@@ -20,6 +21,7 @@ from cyclopsctl.runner import (
     WaitFn,
     bootstrap_progress_writer,
     create_local_agent,
+    invoke_send,
     send_and_wait,
 )
 from cyclopsctl.tasks.cli import DONE_STATUS, list_pending_tasks
@@ -368,13 +370,20 @@ def _call_analyze_agent_once(
         api_key=api_key,
         create_agent=create_agent,
     )
+    captured_run: dict[str, Any] = {}
+
+    def _capturing_send(agent_obj: Any, prompt_text: str) -> Any:
+        run = invoke_send(agent_obj, prompt_text, send_fn)
+        captured_run["run"] = run
+        return run
+
     progress = bootstrap_progress_writer(_log_analyze_progress)
     try:
         result = send_and_wait(
             agent,
             prompt,
             phase="analyze-complexity",
-            send_fn=send_fn,
+            send_fn=_capturing_send,
             wait_fn=wait_fn,
             on_activity=progress,
         )
@@ -386,7 +395,9 @@ def _call_analyze_agent_once(
         if callable(close):
             close()
 
-    response = (result.result or "").strip()
+    response = joined_assistant_text(captured_run.get("run")).strip()
+    if not response:
+        response = (result.result or "").strip()
     if not response:
         raise AnalyzeComplexityError("agent completed without returning complexity JSON")
     return response

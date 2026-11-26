@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from io import StringIO
@@ -12,12 +13,13 @@ import pytest
 from rich.console import Console
 
 from cyclopsctl.cli import main
-from cyclopsctl.config import DoctorConfig, load_doctor_config
+from cyclopsctl.config import CloudConfig, DoctorConfig, load_doctor_config
 from cyclopsctl.doctor import (
     DiagnosticCheck,
     apply_safe_fixes,
     check_active_tag_mismatch,
     check_api_key,
+    check_cloud_queue,
     check_complexity_report_readable,
     check_handover_drift,
     check_handover_in_queue,
@@ -910,3 +912,131 @@ def test_brownfield_fixture_tag_mismatch_warning(tmp_path: Path):
     tag_check = next(check for check in checks if check.name == "Active tag")
     assert tag_check.informational is True
     assert "phase-5" in tag_check.detail
+
+
+def _write_tasks_with_cloud(
+    root: Path,
+    *,
+    needs_repo: bool = False,
+    cloud_enabled: bool = False,
+) -> None:
+    tasks_json = root / ".cyclopsctl" / "tasks" / "tasks.json"
+    tasks_json.parent.mkdir(parents=True, exist_ok=True)
+    cloud_task = {
+        "id": 9,
+        "title": "Cloud work",
+        "description": "d",
+        "details": "d",
+        "testStrategy": "t",
+        "priority": "high",
+        "dependencies": [],
+        "status": "pending",
+        "subtasks": [],
+        "executor": "cloud",
+        "executorReason": "needs cloud",
+    }
+    if needs_repo:
+        cloud_task["needsRepo"] = True
+    tasks_json.write_text(
+        json.dumps(
+            {
+                "master": {
+                    "tasks": [
+                        {
+                            "id": 1,
+                            "title": "Local",
+                            "status": "pending",
+                            "dependencies": [],
+                        },
+                        cloud_task,
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = root / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(
+        '{"complexityAnalysis": [{"taskId": 1, "complexityScore": 4}, {"taskId": 9, "complexityScore": 5}]}',
+        encoding="utf-8",
+    )
+
+
+def test_check_cloud_warns_when_executor_disabled(project_tree: Path) -> None:
+    _write_tasks_with_cloud(project_tree, cloud_enabled=False)
+    result = check_cloud_queue(
+        project_tree,
+        tag="master",
+        cloud=CloudConfig(enabled=False),
+        run_git=lambda *args, **kwargs: subprocess.CompletedProcess([], 0, "", ""),
+    )
+    assert result.passed is True
+    assert result.informational is True
+    assert "1 cloud task remains and [cloud] is not enabled" in result.detail
+
+    text = format_diagnostics_plain([result])
+    assert "[NOTE] Cloud" in text
+    assert exit_code_for_checks([result]) == 0
+
+
+def test_check_cloud_warns_missing_origin_when_enabled(project_tree: Path) -> None:
+    _write_tasks_with_cloud(project_tree, needs_repo=True)
+
+    def fake_git(*_args, **_kwargs):
+        return subprocess.CompletedProcess([], 1, "", "")
+
+    result = check_cloud_queue(
+        project_tree,
+        tag="master",
+        cloud=CloudConfig(enabled=True),
+        run_git=fake_git,
+    )
+    assert result.passed is True
+    assert result.informational is True
+    assert "needs the repository and there is no origin remote" in result.detail
+    assert exit_code_for_checks([result]) == 0
+
+
+def test_run_diagnostics_no_cloud_warning_when_queue_has_no_cloud_tasks(
+    project_tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tasks_json = project_tree / ".cyclopsctl" / "tasks" / "tasks.json"
+    tasks_json.parent.mkdir(parents=True, exist_ok=True)
+    tasks_json.write_text(
+        '{"master": {"tasks": [{"id": 5, "title": "Doctor task", "status": "pending", "dependencies": []}]}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    with patch("cyclopsctl.doctor.needs_windows_bridge_bootstrap", return_value=False), patch(
+        "cyclopsctl.doctor.bridge_env_configured",
+        return_value=False,
+    ):
+        checks = run_diagnostics(_doctor_config(project_tree))
+
+    cloud_checks = [check for check in checks if check.name == "Cloud"]
+    assert len(cloud_checks) == 1
+    assert cloud_checks[0].informational is False
+    assert "No remaining cloud tasks" in cloud_checks[0].detail
+    assert all(check.passed for check in checks)
+
+
+def test_run_diagnostics_cloud_warn_in_full_output(
+    project_tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_tasks_with_cloud(project_tree)
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    with patch("cyclopsctl.doctor.needs_windows_bridge_bootstrap", return_value=False), patch(
+        "cyclopsctl.doctor.bridge_env_configured",
+        return_value=False,
+    ):
+        checks = run_diagnostics(_doctor_config(project_tree, cloud=CloudConfig(enabled=False)))
+
+    cloud = next(check for check in checks if check.name == "Cloud")
+    assert cloud.informational is True
+    assert "[cloud] is not enabled" in cloud.detail
+    assert exit_code_for_checks(checks) == 0
+    plain = format_diagnostics_plain(checks)
+    assert "[NOTE] Cloud" in plain

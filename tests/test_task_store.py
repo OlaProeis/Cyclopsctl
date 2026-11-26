@@ -103,6 +103,31 @@ def test_tasks_document_round_trip(project_root: Path):
     assert loaded == payload
 
 
+def test_cloud_fields_round_trip_in_tasks_document(project_root: Path) -> None:
+    path = project_root / ".cyclopsctl/tasks/tasks.json"
+    path.parent.mkdir(parents=True)
+    cloud_task = _sample_task(
+        3,
+        title="Browser check",
+    )
+    cloud_task.update(
+        {
+            "executor": "cloud",
+            "executorReason": "Requires a desktop browser",
+            "needsRepo": True,
+            "resultPath": "reports/cloud-3.md",
+        }
+    )
+    payload = {"master": {"tasks": [cloud_task]}}
+    save_tasks_document(path, payload)
+    loaded = load_tasks_document(path)
+    task = loaded["master"]["tasks"][0]
+    assert task["executor"] == "cloud"
+    assert task["executorReason"] == "Requires a desktop browser"
+    assert task["needsRepo"] is True
+    assert task["resultPath"] == "reports/cloud-3.md"
+
+
 def test_tag_tasks_round_trip_merge(project_root: Path):
     path = project_root / ".cyclopsctl/tasks/tasks.json"
     path.parent.mkdir(parents=True)

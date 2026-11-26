@@ -14,9 +14,42 @@ from typing import Any
 
 from cursor_sdk import Agent, CursorAgentError, LocalAgentOptions, ModelSelection, RunResult
 
+from cyclopsctl.bridge_store import is_backend_rejection_code, lookup_run_error_code
 from cyclopsctl.budget import RunBudget
 
 logger = logging.getLogger(__name__)
+
+# A run that reaches ``status == "error"`` faster than this, without a single
+# activity event, never got to the model: the backend or transport rejected
+# it (auth, quota, closed stream). Such failures are retried in place.
+INSTANT_RUN_FAILURE_SECONDS = 15.0
+# Pauses between in-place resends of the same prompt after instant failures.
+# The original attempt plus ``len(...)`` retries; auth/quota rejections that
+# outlast ~7.5 minutes are treated as real.
+INSTANT_FAILURE_BACKOFF_SECONDS: tuple[int, ...] = (30, 120, 300)
+
+
+class _ActivityRecorder:
+    """Wraps an activity callback and remembers whether anything arrived.
+
+    Without an inner callback nothing is streamed, so ``seen`` stays ``None``
+    (unknown) and ``callback`` is ``None`` to keep the no-stream code path.
+    """
+
+    def __init__(self, inner: ActivityCallback | None) -> None:
+        self._inner = inner
+        self.seen: bool | None = False if inner is not None else None
+
+    @property
+    def callback(self) -> ActivityCallback | None:
+        if self._inner is None:
+            return None
+        return self._record
+
+    def _record(self, line: str) -> None:
+        self.seen = True
+        if self._inner is not None:
+            self._inner(line)
 
 # How often the budget watchdog wakes up while the run worker thread blocks in
 # the activity stream / ``run.wait()``. Also bounds how quickly a Ctrl+C is
@@ -137,6 +170,9 @@ class AgentRunError(RuntimeError):
         budget_exceeded: bool = False,
         interrupted: bool = False,
         work_in_progress: bool | None = None,
+        bridge_error_code: str | None = None,
+        run_duration_seconds: float | None = None,
+        activity_seen: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
@@ -168,6 +204,19 @@ class AgentRunError(RuntimeError):
         # dropped, so a fresh agent would redo (and likely re-trigger) that
         # work. ``None`` means unknown (no git).
         self.work_in_progress = work_in_progress
+        # The bridge's own ``runs.error_code`` for this run (the SDK result
+        # carries no reason), e.g. "Authentication error ..." - see
+        # ``bridge_store``. ``None`` when unavailable.
+        self.bridge_error_code = bridge_error_code
+        # Wall-clock seconds between ``send`` and the terminal status, and
+        # whether any agent activity streamed in between. A run that errors
+        # within seconds with no activity never reached the model: that is
+        # a backend/transport rejection, retried in place with backoff.
+        self.run_duration_seconds = run_duration_seconds
+        self.activity_seen = activity_seen
+        # How many times CycleSession resent the same prompt after instant
+        # rejections before giving up (for the failure report).
+        self.instant_retries = 0
 
 
 @dataclass(frozen=True)
@@ -183,6 +232,19 @@ class SendRunResult:
 CreateAgentFn = Callable[..., Agent]
 SendFn = Callable[[Agent, str], Any]
 WaitFn = Callable[[Any], RunResult]
+
+
+def invoke_send(agent: Any, prompt: str, send_fn: SendFn | None = None) -> Any:
+    """Send ``prompt`` through ``send_fn`` or the agent's bound ``send``.
+
+    ``Agent.send`` already binds ``self``. Passing the agent in again shifts
+    the prompt into the options argument, and the SDK then tries to build a
+    dict from that string (``dictionary update sequence element #0 has length
+    1``). Injected test doubles still receive ``(agent, prompt)``.
+    """
+    if send_fn is not None:
+        return send_fn(agent, prompt)
+    return agent.send(prompt)
 
 
 def truncate_activity_text(
@@ -918,6 +980,9 @@ def send_and_wait(
     ``on_run_started`` receives the live ``Run`` handle right after ``send``
     so callers (interrupt controller) can cancel it.
     """
+    started = time.monotonic()
+    activity = _ActivityRecorder(on_activity)
+    on_activity = activity.callback
     try:
         run = send_fn(agent, prompt) if send_fn is not None else agent.send(prompt)
     except CursorAgentError as exc:
@@ -981,11 +1046,28 @@ def send_and_wait(
         # is actionable. Kept separate from ``result_detail`` because retry
         # classification keys off whether the SDK itself reported a reason.
         diagnostic = "" if detail else extract_run_error_detail(run)
+        bridge_code = None if detail else lookup_run_error_code(result.id)
+        # Our own clock, or the SDK's run duration when it reports a longer one.
+        duration = max(
+            time.monotonic() - started,
+            float(getattr(result, "duration_ms", 0) or 0) / 1000.0,
+        )
         message = f"{phase} run failed: agent={agent.agent_id} run={result.id}"
         if detail:
             message = f"{message}: {detail}"
+        elif bridge_code:
+            message = f"{message} (bridge: {bridge_code})"
         elif diagnostic:
             message = f"{message} ({diagnostic})"
+        if bridge_code:
+            logger.warning(
+                "Bridge recorded error for %s run %s after %.1fs (activity=%s): %s",
+                phase,
+                result.id,
+                duration,
+                activity.seen,
+                bridge_code,
+            )
         raise AgentRunError(
             message,
             kind=RunFailureKind.RUN,
@@ -995,6 +1077,9 @@ def send_and_wait(
             result_detail=detail or None,
             diagnostic_detail=diagnostic or None,
             phase=phase,
+            bridge_error_code=bridge_code,
+            run_duration_seconds=duration,
+            activity_seen=activity.seen,
         )
 
     return SendRunResult(
@@ -1107,6 +1192,37 @@ _PRODUCTIVE_RUN_DROP_HINTS: tuple[str, ...] = (
     "playwright",
     "soak",
 )
+
+
+def is_instant_infrastructure_failure(
+    exc: BaseException,
+    *,
+    threshold_seconds: float = INSTANT_RUN_FAILURE_SECONDS,
+) -> bool:
+    """Whether a run was rejected before the agent could do anything.
+
+    True for an empty-detail ``status == "error"`` run that either carries a
+    bridge error code naming an up-front backend refusal (authentication,
+    quota) or ended within ``threshold_seconds`` of ``send`` with no activity
+    streamed. The agent never saw the prompt, so the right recovery is to
+    resend the *same* prompt after a pause - not a "continue where you left
+    off" nudge, and not a fresh agent that redoes the task.
+    """
+    if not isinstance(exc, AgentRunError):
+        return False
+    if exc.kind != RunFailureKind.RUN or exc.budget_exceeded or exc.interrupted:
+        return False
+    if (exc.result_detail or "").strip():
+        return False
+    if is_backend_rejection_code(exc.bridge_error_code):
+        return True
+    if (exc.diagnostic_detail or "").strip():
+        # The run conversation has agent output: the model did start work.
+        return False
+    duration = exc.run_duration_seconds
+    if duration is None or duration > threshold_seconds:
+        return False
+    return exc.activity_seen is not True
 
 
 def should_continue_same_agent(exc: BaseException) -> bool:

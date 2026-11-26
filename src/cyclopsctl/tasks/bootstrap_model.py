@@ -7,6 +7,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from cursor_sdk import ModelSelection, SDKModel
 
@@ -58,12 +59,12 @@ _BOOTSTRAP_PRESETS: tuple[tuple[str, str, str], ...] = (
     (
         "4",
         BOOTSTRAP_PRESET_GROK,
-        "Grok 4.7 — strong agentic parse/analyze; good cost/speed for most PRDs (API credits)",
+        "Grok 4.7 — PRD parse at extra-high, not fast; analyze stays high (API credits)",
     ),
     (
         "5",
         BOOTSTRAP_PRESET_FABLE,
-        "Fable 5.1 — high-thinking preset for strong decomposition (API credits)",
+        "Fable 5.2 — high-thinking preset for strong decomposition (API credits)",
     ),
     (
         "6",
@@ -98,6 +99,8 @@ _PRESET_ALIASES: dict[str, str] = {
     "f": BOOTSTRAP_PRESET_FABLE,
     "fable": BOOTSTRAP_PRESET_FABLE,
     "fable-high-thinking": BOOTSTRAP_PRESET_FABLE,
+    "fable-5.2": BOOTSTRAP_PRESET_FABLE,
+    "fable-5-2": BOOTSTRAP_PRESET_FABLE,
     "fable-5.1": BOOTSTRAP_PRESET_FABLE,
     "fable-5-1": BOOTSTRAP_PRESET_FABLE,
     "fable-5": BOOTSTRAP_PRESET_FABLE,
@@ -246,6 +249,7 @@ def bootstrap_model_attempt_chain(
     *,
     api_key: str | None = None,
     list_models: Callable[..., list[SDKModel]] | None = None,
+    grok_effort: Literal["high", "xhigh"] = "high",
 ) -> list[ModelSelection]:
     """
     Return ordered model attempts for a bootstrap preset or explicit id.
@@ -254,6 +258,10 @@ def bootstrap_model_attempt_chain(
     ``composer`` and explicit Composer ids use Composer only.
     Premium presets fall back through weaker tiers, then Composer.
     Other explicit ids run once with no automatic fallback.
+
+    ``grok_effort`` is ``xhigh`` for PRD parse and ``high`` for analyze.
+    Both stay on the non-fast Grok variant. Extra-high falls back to high
+    when that variant is not listed.
     """
     preset = normalize_bootstrap_preset(configured)
 
@@ -297,7 +305,15 @@ def bootstrap_model_attempt_chain(
         return [composer]
 
     if preset == BOOTSTRAP_PRESET_GROK:
-        grok = detect_grok(models, grok_tier="standard") if models else None
+        grok = (
+            detect_grok(
+                models,
+                grok_tier="standard",
+                prefer_effort=grok_effort,
+            )
+            if models
+            else None
+        )
         return _credit_aware_fallback_chain(grok, sonnet, composer=composer)
 
     if preset == BOOTSTRAP_PRESET_FABLE:

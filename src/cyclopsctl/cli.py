@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
+import subprocess
 import sys
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 from cursor_sdk import SDKModel
@@ -21,13 +24,26 @@ from cyclopsctl.config import (
     load_status_config,
     resolve_project_root,
 )
+from cyclopsctl.console import (
+    CONSOLE_MODES,
+    DEFAULT_CONSOLE_MODE,
+    OWN_CONSOLE_ENV,
+    format_detached_notice,
+    format_ide_terminal_warning,
+    format_new_console_notice,
+    ide_terminal_name,
+    new_console_popen_kwargs,
+    own_console,
+    should_run_in_new_console,
+)
 from cyclopsctl.doctor import run_doctor
-from cyclopsctl.launcher import run_launch
+from cyclopsctl.launcher import LaunchAction, run_launch
 from cyclopsctl.env import EnvLoadError, load_project_env
 from cyclopsctl.errors import INTERRUPT_EXIT_CODE, KNOWN_RUN_ERRORS, exit_code_for
 from cyclopsctl.interrupt import RunInterruptController, RunInterruptedError
 from cyclopsctl.logging import CycleLogger, log_error
 from cyclopsctl.loop import RunLoopResult, run_cycles
+from cyclopsctl.phases.definitions import PhasesDefinitionError
 from cyclopsctl.models import (
     ModelListingError,
     fetch_model_inventory,
@@ -40,6 +56,42 @@ from cyclopsctl.history import format_history_summary, read_history
 from cyclopsctl.bootstrap import BootstrapError, run_bootstrap, resolve_bootstrap_config
 from cyclopsctl.state import RunStateTracker, format_state_summary, read_state
 from cyclopsctl.tui import managed_cycle_display, print_run_summary
+
+
+def _add_prd_capability_arguments(parser: argparse.ArgumentParser) -> None:
+    """Flags for the pre-parse phase and cloud-marking questions.
+
+    Omitted flags leave the choice to the PRD scan. ``--yes`` does not answer
+    these. ``--mark-cloud`` records cloud tasks and sets ``[cloud] enabled = true``.
+    ``enabled = false`` in the file still pauses a later run.
+    """
+    phases = parser.add_mutually_exclusive_group()
+    phases.add_argument(
+        "--phases",
+        dest="allow_phases",
+        action="store_true",
+        help="Create phase gates when parsing this PRD",
+    )
+    phases.add_argument(
+        "--no-phases",
+        dest="allow_phases",
+        action="store_false",
+        help="Parse this PRD without phase gates",
+    )
+    cloud = parser.add_mutually_exclusive_group()
+    cloud.add_argument(
+        "--mark-cloud",
+        dest="mark_cloud",
+        action="store_true",
+        help="Mark cloud check tasks and set [cloud] enabled = true",
+    )
+    cloud.add_argument(
+        "--no-mark-cloud",
+        dest="mark_cloud",
+        action="store_false",
+        help="Parse this PRD without cloud tasks",
+    )
+    parser.set_defaults(allow_phases=None, mark_cloud=None)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -417,6 +469,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip completed parent tasks recorded in run history",
     )
     launch_parser.add_argument(
+        "--console",
+        choices=list(CONSOLE_MODES),
+        default=DEFAULT_CONSOLE_MODE,
+        metavar="MODE",
+        help=(
+            "Where the run's dashboard lives (Windows): 'auto' opens a separate console "
+            "window when launched from an IDE terminal (Cursor / VS Code) so an editor "
+            "crash cannot freeze the run; 'new-window' always does; 'inherit' never does"
+        ),
+    )
+    launch_parser.add_argument(
         "--from-prd",
         type=Path,
         metavar="PATH",
@@ -500,6 +563,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip confirmation when launching with explicit flags",
     )
+    _add_prd_capability_arguments(launch_parser)
 
     for command_name in ("doctor", "check"):
         doctor_parser = subparsers.add_parser(
@@ -598,6 +662,7 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="AI context file path used for handover environment defaults",
     )
+    _add_prd_capability_arguments(bootstrap_parser)
 
     analyze_parser = subparsers.add_parser(
         "analyze-complexity",
@@ -706,6 +771,7 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Optional cap on parent tasks when parsing a PRD (default: model decides)",
     )
+    _add_prd_capability_arguments(init_parser)
 
     from cyclopsctl.tasks.cli import add_tasks_subparser
 
@@ -713,6 +779,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from cyclopsctl.memory_cli import add_memory_subparser
 
     add_memory_subparser(subparsers)
+    from cyclopsctl.phases_cli import add_phases_subparser
+
+    add_phases_subparser(subparsers)
 
     return parser
 
@@ -760,6 +829,8 @@ def _log_and_exit_agent_run(
         run_id=exc.run_id,
         result_detail=exc.result_detail,
         diagnostic_detail=exc.diagnostic_detail,
+        bridge_error_code=exc.bridge_error_code,
+        instant_retries=exc.instant_retries,
     )
     print(f"cyclopsctl: error: {exc}", file=sys.stderr)
     print(
@@ -779,8 +850,6 @@ def _install_run_file_log(path: Path) -> None:
     recovery, retry decisions, resource caps, and verification results
     reviewable the morning after. Best effort: an unwritable path is ignored.
     """
-    import logging
-
     root = logging.getLogger("cyclopsctl")
     if any(getattr(h, "name", "") == _RUN_FILE_LOG_HANDLER_NAME for h in root.handlers):
         return
@@ -804,6 +873,194 @@ def _startup_load_env(*, project_root: Path, no_env: bool) -> None:
     if no_env:
         return
     load_project_env(project_root)
+
+
+def _validate_phases_at_startup(*, project_root: Path, tag: str | None) -> None:
+    """Fail fast when ``phases.json`` exists and definitions for ``tag`` are invalid."""
+    from cyclopsctl.phases.definitions import (
+        NATIVE_PHASES_JSON_REL,
+        PhasesDefinitionError,
+        load_phases_definitions,
+    )
+    from cyclopsctl.phases.validation import validate_phased_tasks
+    from cyclopsctl.tasks.store import TaskStore
+
+    phases_path = (project_root / NATIVE_PHASES_JSON_REL).resolve()
+    if not phases_path.is_file() or not tag:
+        return
+    phases_config = load_phases_definitions(project_root, tag)
+    if phases_config is None:
+        return
+    tasks = TaskStore(project_root).load_tag_tasks(tag)
+    task_errors = validate_phased_tasks(phases_config, tasks)
+    if task_errors:
+        raise PhasesDefinitionError("\n".join(task_errors))
+
+
+def _resolve_run_tag(config_tag: str | None, project_root: Path) -> str | None:
+    if config_tag:
+        return config_tag
+    try:
+        from cyclopsctl.tasks.store import TaskStore, TaskStoreError
+
+        return TaskStore(project_root).current_tag()
+    except (TaskStoreError, OSError, ValueError):
+        return None
+
+
+def _desk_registration_argv() -> list[str]:
+    """Argument list stored on the desk registration (the ``run`` invocation)."""
+    argv = [str(part) for part in sys.argv]
+    for index, token in enumerate(argv):
+        if token == "run":
+            return argv[index:]
+    return argv[1:] if len(argv) > 1 else argv
+
+
+def _desk_done_at_start(config: object, *, no_state: bool) -> int:
+    """Count ``done`` tasks on the run tag. Zero when state or the store is absent."""
+    state_file = getattr(config, "state_file", None)
+    if no_state or state_file is None:
+        return 0
+    from cyclopsctl.tasks.store import (
+        TaskStore,
+        TaskStoreError,
+        native_tasks_storage_exists,
+    )
+
+    project_root = config.project_root
+    if not native_tasks_storage_exists(project_root):
+        return 0
+    try:
+        tag = _resolve_run_tag(config.tag, project_root)
+        tasks = TaskStore(project_root).load_tag_tasks(tag)
+    except (TaskStoreError, OSError, ValueError):
+        return 0
+    return sum(
+        1
+        for task in tasks
+        if isinstance(task, dict) and str(task.get("status", "")).strip() == "done"
+    )
+
+
+@dataclass
+class _DeskIntegration:
+    """Held run lock plus the ids the result wrapper and interrupt handler share."""
+
+    desk_dir: Path
+    run_id: str
+    _lock: AbstractContextManager[None]
+
+    def close(self) -> None:
+        from cyclopsctl.interrupt import clear_desk_run_result_context
+
+        clear_desk_run_result_context()
+        self._lock.__exit__(None, None, None)
+
+
+def _open_desk_integration(config: object, *, no_state: bool) -> _DeskIntegration | None:
+    """Register this process with the pipeline desk, or skip when integration is off.
+
+    A lock or registration failure logs a warning and returns None so the run
+    continues with no desk files and no desk process.
+    """
+    from cyclopsctl.desk_run import (
+        ENV_DESK_RUN_ID,
+        ensure_desk_running,
+        generate_run_id,
+        install_console_close_handler,
+        is_desk_integration_on,
+        start_stop_watcher,
+        take_run_lock,
+        write_registration,
+    )
+    from cyclopsctl.interrupt import (
+        clear_desk_run_result_context,
+        set_desk_run_result_context,
+    )
+
+    if not is_desk_integration_on(config, bool(getattr(config, "dry_run", False))):
+        clear_desk_run_result_context()
+        return None
+
+    run_id = os.environ.get(ENV_DESK_RUN_ID) or generate_run_id()
+    desk_dir = config.project_root / ".cyclopsctl" / "desk"
+    for name in ("runs", "results", "stop"):
+        (desk_dir / name).mkdir(parents=True, exist_ok=True)
+
+    done_at_start = _desk_done_at_start(config, no_state=no_state)
+    try:
+        lock = take_run_lock(desk_dir, run_id)
+        lock.__enter__()
+    except Exception as exc:
+        logging.getLogger("cyclopsctl.cli").warning(
+            "desk run lock failed; continuing without desk integration: %s",
+            exc,
+        )
+        clear_desk_run_result_context()
+        return None
+
+    tag = config.tag or ""
+    state_file = None if no_state or config.state_file is None else str(config.state_file)
+    try:
+        write_registration(
+            desk_dir,
+            run_id,
+            _desk_registration_argv(),
+            os.getcwd(),
+            str(config.project_root),
+            tag,
+            int(config.cycles),
+            done_at_start,
+            state_file,
+        )
+    except Exception as exc:
+        logging.getLogger("cyclopsctl.cli").warning(
+            "desk registration failed; continuing without desk integration: %s",
+            exc,
+        )
+        lock.__exit__(None, None, None)
+        clear_desk_run_result_context()
+        return None
+
+    ensure_desk_running(config.project_root, desk_dir)
+    start_stop_watcher(desk_dir, run_id)
+    install_console_close_handler(desk_dir, run_id)
+    set_desk_run_result_context(
+        desk_dir=desk_dir,
+        run_id=run_id,
+        cycles_finished=0,
+        cycles_requested=int(config.cycles),
+        tag=tag,
+        task_id=config.pinned_task_id,
+    )
+    return _DeskIntegration(desk_dir=desk_dir, run_id=run_id, _lock=lock)
+
+
+def _dispatch_loaded_run(args: argparse.Namespace, config: object) -> int:
+    """Run the loaded command, wrapping it when desk integration is active."""
+    from cyclopsctl.desk_run import run_with_result
+
+    integration = _open_desk_integration(
+        config,
+        no_state=bool(getattr(args, "no_state", False)),
+    )
+    if integration is None:
+        return _execute_loaded_run(args, config)
+    try:
+        return run_with_result(
+            integration.desk_dir,
+            integration.run_id,
+            _execute_loaded_run,
+            args=args,
+            config=config,
+            cycles_finished=0,
+            cycles_requested=int(config.cycles),
+            tag=config.tag or "",
+            task_id=config.pinned_task_id,
+        )
+    finally:
+        integration.close()
 
 
 def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -859,6 +1116,10 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     except ConfigError as exc:
         return _log_and_exit(exc, message="Configuration failed")
 
+    return _dispatch_loaded_run(args, config)
+
+
+def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
     try:
         _startup_load_env(project_root=config.project_root, no_env=getattr(args, "no_env", False))
     except EnvLoadError as exc:
@@ -868,6 +1129,29 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         api_key = run_preflight()
     except PreflightError as exc:
         return _log_and_exit(exc, message="Preflight check failed")
+
+    try:
+        _validate_phases_at_startup(
+            project_root=config.project_root,
+            tag=_resolve_run_tag(config.tag, config.project_root),
+        )
+    except PhasesDefinitionError as exc:
+        return _log_and_exit(exc, message="Phases definition validation failed")
+
+    if config.pinned_task_id is not None:
+        try:
+            from cyclopsctl.task_selection import TaskSelectionError, validate_pinned_task_for_cycle
+            from cyclopsctl.tasks.backend import resolve_run_task_hooks
+
+            _next, _list, get_task_by_id_fn = resolve_run_task_hooks(config.task_backend)
+            validate_pinned_task_for_cycle(
+                config,
+                config.pinned_task_id,
+                tag=_resolve_run_tag(config.tag, config.project_root),
+                get_task_by_id_fn=get_task_by_id_fn,
+            )
+        except TaskSelectionError as exc:
+            return _log_and_exit(exc, message="Task selection failed")
 
     # Resource caps must be in os.environ before the bridge (and therefore the
     # agent and every command it runs) is spawned.
@@ -895,6 +1179,17 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         )
         configure_bridge_log_path(logs_dir / "bridge.log")
         _install_run_file_log(logs_dir / "cyclopsctl.log")
+        run_logger = logging.getLogger("cyclopsctl.cli")
+        if config.config_path is not None:
+            run_logger.info("Using config file %s", config.config_path)
+        else:
+            run_logger.info(
+                "No cyclopsctl.toml found in %s; running with built-in defaults",
+                config.project_root,
+            )
+        ide_name = ide_terminal_name()
+        if ide_name is not None:
+            run_logger.warning(format_ide_terminal_warning(ide_name))
         # The transport must outlive the longest phase deadline, otherwise a
         # bridge ReadTimeout (classified transient) fires before the watchdog.
         configure_bridge_timeout_floor(
@@ -963,6 +1258,29 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             exit_code=INTERRUPT_EXIT_CODE,
         )
         print("cyclopsctl: interrupted by user", file=sys.stderr)
+        from cyclopsctl.phase_exit import PhaseRunStop, format_phase_run_stop_line
+        from cyclopsctl.phases.selection import load_phase_queue_hold
+
+        effective = result if result is not None else exc.partial_result
+        if (
+            isinstance(effective, RunLoopResult)
+            and effective.phase_run_stop is None
+        ):
+            hold = load_phase_queue_hold(config.project_root, config.tag)
+            if hold is not None and hold.gate_state == "pending":
+                print(
+                    format_phase_run_stop_line(
+                        PhaseRunStop(
+                            outcome="pending",
+                            exit_code=INTERRUPT_EXIT_CODE,
+                            gate_id=hold.gate_id,
+                            phase_name=hold.phase_name,
+                            reason="run interrupted; gate check not finished",
+                            remediation_command="run cyclopsctl run again",
+                        )
+                    ),
+                    file=sys.stderr,
+                )
         exit_code = INTERRUPT_EXIT_CODE
     except SdkBridgeError as exc:
         return _log_and_exit(exc, message="Cursor SDK bridge startup failed")
@@ -990,10 +1308,27 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     if result is None:
         return 0
 
+    from cyclopsctl.phase_exit import (
+        format_phase_run_stop_line,
+        print_held_cloud_tasks,
+        resolve_run_exit_code,
+    )
+
+    phase_exit = resolve_run_exit_code(result)
+    if phase_exit != 0:
+        if result.held:
+            print_held_cloud_tasks(result.held)
+        if result.phase_run_stop is not None:
+            print(format_phase_run_stop_line(result.phase_run_stop), file=sys.stderr)
+        return phase_exit
+
     if result.dry_run:
+        gate_part = ""
+        if result.dry_run_gate_id:
+            gate_part = f" Stops at gate {result.dry_run_gate_id!r}."
         print(
             f"Dry-run complete; planned {result.completed_cycles} cycle(s) at "
-            f"{config.project_root}. No agent sessions were started.",
+            f"{config.project_root}.{gate_part} No agent sessions were started.",
             file=sys.stderr,
         )
         return 0
@@ -1161,8 +1496,9 @@ def _launch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     opus_enabled = False if args.no_opus else None
     fable_enabled = False if getattr(args, "no_fable", False) else None
+    console_mode = getattr(args, "console", DEFAULT_CONSOLE_MODE)
     try:
-        with managed_sdk_bridge(config.project_root):
+        with managed_sdk_bridge(config.project_root) as bridge:
             dispatch = run_launch(
                 config,
                 action=args.action,
@@ -1185,14 +1521,74 @@ def _launch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 bootstrap_model=args.bootstrap_model,
                 parse_model=args.parse_model,
                 analyze_model=args.analyze_model,
+                allow_phases=args.allow_phases,
+                mark_cloud=args.mark_cloud,
                 bridge_manager=managed_sdk_bridge,
             )
             if dispatch.argv is None:
                 return dispatch.exit_code
 
+            if dispatch.action is LaunchAction.RUN and should_run_in_new_console(console_mode):
+                # Free the bridge that lives in this (IDE) console; the child
+                # starts its own inside the new window so nothing of the run
+                # is attached to a terminal that can vanish.
+                if bridge is not None:
+                    bridge.close()
+                return _run_in_new_console(dispatch.argv, project_root=config.project_root)
+
             return _dispatch_launch_argv(dispatch.argv, parser)
     except SdkBridgeError as exc:
         return _log_and_exit(exc, message="Cursor SDK bridge startup failed")
+
+
+def _run_in_new_console(
+    argv: list[str],
+    *,
+    project_root: Path,
+    env: dict[str, str] | None = None,
+    popen: Callable[..., "subprocess.Popen[bytes]"] | None = None,
+) -> int:
+    """Start ``cyclopsctl <argv>`` in its own console window and wait for it.
+
+    Used when ``launch`` runs inside an IDE terminal: the dashboard, the SDK
+    bridge and every build the agent starts then live in a window that
+    survives an editor crash or reload. This terminal only waits; Ctrl+C here
+    detaches instead of killing the run.
+    """
+    from cyclopsctl.sdk_bridge import bridge_env_names
+
+    child_env = dict(os.environ if env is None else env)
+    for name in bridge_env_names():
+        child_env.pop(name, None)
+    child_env[OWN_CONSOLE_ENV] = "1"
+    command = [sys.executable, "-m", "cyclopsctl", *argv]
+    spawn = popen or subprocess.Popen
+    try:
+        process = spawn(
+            command,
+            cwd=str(project_root),
+            env=child_env,
+            **new_console_popen_kwargs(),
+        )
+    except OSError as exc:
+        print(f"cyclopsctl: could not open a new console window: {exc}", file=sys.stderr)
+        return STARTUP_EXIT_CODE
+    print(format_new_console_notice(process.pid, ide_terminal_name()), file=sys.stderr)
+    try:
+        return int(process.wait())
+    except KeyboardInterrupt:
+        print(format_detached_notice(process.pid), file=sys.stderr)
+        return 0
+
+
+def _pause_before_exit(exit_code: int) -> None:
+    """Keep a console window cyclopsctl opened itself readable after the run."""
+    if not own_console():
+        return
+    try:
+        input(f"\ncyclopsctl finished with exit code {exit_code}. Press Enter to close this window.")
+    except (EOFError, KeyboardInterrupt, OSError):
+        pass
 
 
 def _doctor_command(args: argparse.Namespace) -> int:
@@ -1268,6 +1664,8 @@ def _bootstrap_command(args: argparse.Namespace) -> int:
             force_workflow_paths=args.force_workflow_paths,
             tech_stack=args.tech_stack,
             test_cmd=args.test_cmd,
+            allow_phases=args.allow_phases,
+            mark_cloud=args.mark_cloud,
         )
     except BootstrapError as exc:
         return _log_and_exit(exc, message="Bootstrap configuration failed")
@@ -1331,6 +1729,8 @@ def _init_command(args: argparse.Namespace) -> int:
             parse_model=args.parse_model,
             analyze_model=args.analyze_model,
             max_tasks=args.max_tasks,
+            allow_phases=args.allow_phases,
+            mark_cloud=args.mark_cloud,
         )
     except ProjectSetupError as exc:
         return _log_and_exit(exc, message="Init setup failed")
@@ -1379,6 +1779,8 @@ _KNOWN_COMMANDS = frozenset(
         "analyze-complexity",
         "init",
         "tasks",
+        "memory",
+        "phases",
     }
 )
 
@@ -1396,8 +1798,91 @@ def _normalize_argv(argv: list[str] | None) -> list[str] | None:
     return argv
 
 
+def _read_desk_json_pid(desk_dir: Path) -> int | None:
+    """Return the informational pid from ``desk.json`` when present."""
+    import json
+
+    path = desk_dir / "desk.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    if isinstance(pid, int):
+        return pid
+    if isinstance(pid, str) and pid.isdigit():
+        return int(pid)
+    return None
+
+
+def _dispatch_bare_argv_desk(argv: list[str]) -> int | None:
+    """On Windows, bare ``cyclopsctl`` opens the pipeline desk instead of ``launch``."""
+    if argv:
+        return None
+    if sys.platform != "win32":
+        return None
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("cyclopsctl desk requires a terminal", file=sys.stderr)
+        return 2
+
+    from cyclopsctl.desk import desk_dir_for, run_desk
+    from cyclopsctl.desk_run import ensure_desk_running
+    from cyclopsctl.project_setup import (
+        format_init_required_message,
+        is_project_initialized_for_launch,
+    )
+    from cyclopsctl.tasks.lock import release_lock, try_lock
+
+    project_root = resolve_project_root(None)
+    if not is_project_initialized_for_launch(project_root):
+        message = format_init_required_message(project_root)
+        print(f"cyclopsctl: {message}", file=sys.stderr)
+        return 1
+
+    desk_dir = desk_dir_for(project_root)
+    anchor = desk_dir / "desk"
+    if not try_lock(anchor):
+        pid = _read_desk_json_pid(desk_dir)
+        if pid is not None:
+            print(f"desk running (pid {pid})")
+        else:
+            print("desk running")
+        return 0
+    release_lock(anchor)
+
+    if ide_terminal_name() is not None:
+        spawned: list[int] = []
+
+        def _spawn_popen(*args: object, **kwargs: object) -> subprocess.Popen[object]:
+            proc = subprocess.Popen(*args, **kwargs)  # type: ignore[arg-type]
+            spawned.append(proc.pid)
+            return proc
+
+        ensure_desk_running(project_root, desk_dir, popen=_spawn_popen)
+        if spawned:
+            print(f"desk spawned (pid {spawned[0]})")
+        return 0
+
+    return run_desk(project_root)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Console script entrypoint."""
+    if argv is None:
+        argv = sys.argv[1:]
+    bare_desk = _dispatch_bare_argv_desk(argv)
+    exit_code = bare_desk if bare_desk is not None else _main(argv)
+    # Inside a window ``launch`` opened for us the process exit would close it
+    # and take the run summary along; hold it until the operator has read it.
+    _pause_before_exit(exit_code)
+    return exit_code
+
+
+def _main(argv: list[str] | None) -> int:
     parser = _build_parser()
     args, exit_code = _parse_args(_normalize_argv(argv), parser)
     if args is None:
@@ -1436,6 +1921,11 @@ def main(argv: list[str] | None = None) -> int:
         from cyclopsctl.memory_cli import run_memory_command
 
         return run_memory_command(args)
+
+    if args.command == "phases":
+        from cyclopsctl.phases_cli import run_phases_command
+
+        return run_phases_command(args)
 
     return 0
 

@@ -79,9 +79,14 @@ Each task must include ALL fields below. Vague tasks fail; specific tasks succee
   none). Reflect real ordering; no cycles; foundation tasks come first. A task must
   not depend on a higher id unless that dependency is intentional.
 - `status` (always `"pending"` for new tasks).
+- {{phase_field_rule}}
 
 There is no subtask concept — every task is a flat, self-contained unit of work
 implemented in one cycle. Do not nest or split tasks into subtasks.
+
+{{phase_rules}}
+
+{{cloud_task_rules}}
 
 ## Coverage
 
@@ -101,7 +106,7 @@ Re-read your task list and revise until ALL are true:
 ## Output shape
 
 Return **only** valid JSON — no markdown fences, commentary, or prose before or
-after the JSON. Return a JSON object with a single `tasks` array:
+after the JSON. Return a JSON object with a `tasks` array. {{phase_output_clause}}
 
 ```json
 {

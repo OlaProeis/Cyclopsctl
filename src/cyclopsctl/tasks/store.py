@@ -192,7 +192,17 @@ def _normalize_legacy_tasks_document(data: Any) -> Any:
     return {DEFAULT_TAG: tag_entry}
 
 
-def _validate_tasks_document(data: Any) -> dict[str, Any]:
+def _project_root_from_tasks_path(path: Path) -> Path:
+    """Infer project root from ``<root>/.cyclopsctl/tasks/tasks.json``."""
+    resolved = path.resolve()
+    return resolved.parents[2]
+
+
+def _validate_tasks_document(
+    data: Any,
+    *,
+    project_root: Path | None = None,
+) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise TaskStoreCorruptError("tasks document must be a JSON object")
     for tag_name, tag_data in data.items():
@@ -207,7 +217,51 @@ def _validate_tasks_document(data: Any) -> dict[str, Any]:
             raise TaskStoreCorruptError(
                 f"tasks document entry for tag {tag_name!r} must include a tasks array"
             )
+        for task in tasks:
+            if not isinstance(task, dict):
+                raise TaskStoreCorruptError(
+                    f"tasks document entry for tag {tag_name!r} contains a non-object task"
+                )
+            try:
+                validate_stored_task_optional_fields(task, project_root=project_root)
+            except TaskStoreValidationError as exc:
+                raise TaskStoreValidationError(
+                    f"tag {tag_name!r}: {exc}"
+                ) from exc
     return data
+
+
+def optional_task_phase_from_raw(
+    raw: Any,
+    *,
+    task_id: int | str,
+) -> str | None:
+    """Return a stripped non-empty phase string, or ``None`` when absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise TaskStoreValidationError(f"task {task_id} phase must be a string")
+    stripped = raw.strip()
+    return stripped or None
+
+
+def validate_stored_task_optional_fields(
+    task: dict[str, Any],
+    *,
+    project_root: Path | None = None,
+) -> None:
+    """Validate optional fields on a task record persisted in ``tasks.json``."""
+    label = _task_id_str(task)
+    if "phase" in task:
+        phase = optional_task_phase_from_raw(task.get("phase"), task_id=label)
+        if phase is None:
+            raise TaskStoreValidationError(
+                f"task {label} phase must be a non-empty string"
+            )
+    if project_root is not None:
+        from cyclopsctl.tasks.cloud_fields import apply_cloud_fields_in_place
+
+        apply_cloud_fields_in_place(task, project_root=project_root)
 
 
 def _task_id_str(task: dict[str, Any]) -> str:
@@ -257,7 +311,8 @@ def load_tasks_document(path: Path) -> dict[str, Any]:
     """Load the full tag-keyed tasks document from disk."""
     data = _read_json_file(path)
     data = _normalize_legacy_tasks_document(data)
-    return _validate_tasks_document(data)
+    project_root = _project_root_from_tasks_path(path)
+    return _validate_tasks_document(data, project_root=project_root)
 
 
 def save_tasks_document(
@@ -267,7 +322,8 @@ def save_tasks_document(
     validate_cycles: bool = True,
 ) -> None:
     """Persist the tag-keyed tasks document with atomic write and validation."""
-    document = _validate_tasks_document(data)
+    project_root = _project_root_from_tasks_path(path)
+    document = _validate_tasks_document(data, project_root=project_root)
     if validate_cycles:
         for tag_data in document.values():
             tasks = tag_data.get("tasks", [])
@@ -415,6 +471,25 @@ class TaskStore:
 
     def load_tag_tasks(self, tag: str | None = None) -> list[dict[str, Any]]:
         return load_tag_tasks(self.tasks_path, tag=tag or self.current_tag())
+
+    def get_tasks_for_tag(self, tag: str) -> list[dict[str, Any]]:
+        """Return tasks for ``tag``, or an empty list when the tag is absent or empty."""
+        normalized = tag.strip()
+        if not normalized:
+            return []
+        if not self.tasks_path.is_file():
+            return []
+        try:
+            document = load_tasks_document(self.tasks_path)
+        except TaskStoreError:
+            return []
+        tag_data = document.get(normalized)
+        if not isinstance(tag_data, dict):
+            return []
+        tasks = tag_data.get("tasks")
+        if not isinstance(tasks, list):
+            return []
+        return [task for task in tasks if isinstance(task, dict)]
 
     def save_tag_tasks(
         self,

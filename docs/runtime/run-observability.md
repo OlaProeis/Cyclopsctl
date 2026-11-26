@@ -37,6 +37,10 @@ cycle_log = ".cyclopsctl/cycle-log.jsonl"
 
 Exit 0 when the plan is valid; strict handover misalignment still raises before any agent work (same as live run).
 
+On phased tags, dry-run also simulates completing each planned task, stops at the first uncleared gate (no gate command or replan), and may set `RunLoopResult.dry_run_gate_id`; see `docs/runtime/dry-run-phases.md`.
+
+When the selected task uses the cloud executor, dry-run prints precondition and reattach hints without SDK or `.cyclopsctl/cloud/` writes; see `docs/runtime/dry-run-cloud.md`.
+
 ## Git diff summary
 
 When `--git-summary` is enabled (or `[run] git_summary = true`):
@@ -94,6 +98,10 @@ When outcomes include agent ids or git summaries, `print_run_summary` adds colum
 | Git changes | Any outcome has `git_diff_summary` |
 
 Dry-run outcomes omit agent/run columns (empty ids). Verification shows `dry-run` styling in Rich mode.
+
+## Cloud executor cycles
+
+When the selected task uses `executor: cloud`, observability uses the same JSONL and post-run summary paths as local cycles, but `model_id` and the summary **Model** column are the literal `cloud`, and **Run ID** is the remote cloud run id (`impl_run_id`). Crash-recovery state uses phase `cloud`. See `docs/tasks/cloud-cycle.md` (Observability).
 
 ## Key modules
 

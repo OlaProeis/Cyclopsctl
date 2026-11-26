@@ -11,7 +11,12 @@ import pytest
 from cursor_sdk import ModelSelection, RunResult
 
 from cyclopsctl import sdk_bridge
-from cyclopsctl.interrupt import RunInterruptController, RunInterruptedError
+from cyclopsctl.interrupt import (
+    RunInterruptController,
+    RunInterruptedError,
+    clear_desk_run_result_context,
+    set_desk_run_result_context,
+)
 from cyclopsctl.loop import run_cycles
 from cyclopsctl.runner import AgentRunError, RunFailureKind
 from cyclopsctl.sdk_bridge import bridge_spawn_kwargs
@@ -45,6 +50,60 @@ class _CancellableRun:
     def cancel(self) -> None:
         self.cancelled = True
         self.release.set()
+
+
+def test_first_stop_writes_desk_stopped_before_cleanup(tmp_path: Path, monkeypatch):
+    calls: list[str] = []
+    desk_dir = tmp_path / "desk"
+    run_id = "abc123"
+
+    def _write_once(*_args, **kwargs):
+        calls.append("write_result_once")
+        outcome = _args[2] if len(_args) > 2 else kwargs.get("outcome")
+        assert outcome == "stopped"
+        return True
+
+    def _cancel_active_run(self) -> None:
+        calls.append("cancel")
+
+    monkeypatch.setattr(
+        "cyclopsctl.desk_run.write_result_once",
+        _write_once,
+    )
+    monkeypatch.setattr(
+        CycleSession,
+        "cancel_active_run",
+        _cancel_active_run,
+    )
+    set_desk_run_result_context(desk_dir=desk_dir, run_id=run_id, tag="main", cycles_requested=3)
+    try:
+        controller = RunInterruptController(hard_exit_on_second_signal=False)
+        controller.set_active_session(CycleSession(project_root=tmp_path, model=ModelSelection(id="x")))
+        controller._on_sigint(2, None)
+        assert calls == ["write_result_once", "cancel"]
+    finally:
+        clear_desk_run_result_context()
+
+
+def test_second_sigint_does_not_write_desk_result_again(tmp_path: Path, monkeypatch):
+    write_calls: list[tuple[str, str]] = []
+
+    def _write_once(desk_dir, run_id, outcome, *_rest):
+        write_calls.append((str(desk_dir), outcome))
+        return len(write_calls) == 1
+
+    monkeypatch.setattr("cyclopsctl.desk_run.write_result_once", _write_once)
+    set_desk_run_result_context(desk_dir=tmp_path / "desk", run_id="run1")
+    try:
+        controller = RunInterruptController(
+            hard_exit_on_second_signal=False,
+            hard_exit_fn=lambda: None,
+        )
+        controller._on_sigint(2, None)
+        controller._on_sigint(2, None)
+        assert write_calls == [(str(tmp_path / "desk"), "stopped")]
+    finally:
+        clear_desk_run_result_context()
 
 
 def test_request_stop_cancels_run_before_closing_agent(tmp_path: Path):
@@ -123,7 +182,10 @@ def test_second_sigint_can_be_disabled():
 def test_bridge_spawn_kwargs_isolate_process_group(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(sdk_bridge.sys, "platform", "win32")
     monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
-    assert bridge_spawn_kwargs() == {"creationflags": 0x200}
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    # Own process group (Ctrl+C isolation) and own hidden console (an IDE
+    # terminal freeze must not stall the agent tree).
+    assert bridge_spawn_kwargs() == {"creationflags": 0x200 | 0x08000000}
     monkeypatch.setattr(sdk_bridge.sys, "platform", "linux")
     assert bridge_spawn_kwargs() == {"start_new_session": True}
 

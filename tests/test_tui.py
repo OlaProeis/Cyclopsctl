@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.console import Console
 
 from cyclopsctl.logging import CycleLogRecord, CycleLogger
 from cyclopsctl.tasks.types import NextTaskResult
@@ -17,6 +19,8 @@ from cyclopsctl.tui import (
     AgentPlanItemStatus,
     AgentPlanState,
     DEFAULT_ACTIVITY_MAX_VISUAL_LINES,
+    CLOUD_CYCLE_STEPS,
+    OPTIONAL_STEPS,
     RichCycleLogger,
     RunDashboardState,
     StepStatus,
@@ -190,7 +194,188 @@ def test_rich_logger_advances_steps_through_cycle():
     assert state.update_status == "finished"
     assert state.verification_result == "passed"
     assert state.phase == "complete"
-    assert all(status is StepStatus.DONE for status in state.step_status.values())
+    # No cyclopsctl-owned verification ran, so its optional step stays hidden/pending.
+    # Cloud steps stay pending on a local cycle and are hidden in the panel.
+    assert all(
+        status is StepStatus.DONE
+        for key, status in state.step_status.items()
+        if key not in OPTIONAL_STEPS and key not in CLOUD_CYCLE_STEPS
+    )
+    assert state.step_status["suite"] is StepStatus.PENDING
+    assert all(
+        state.step_status[key] is StepStatus.PENDING for key in CLOUD_CYCLE_STEPS
+    )
+    assert not state.suite_seen
+
+
+def _start_cycle_and_finish_implementation(logger: RichCycleLogger) -> None:
+    logger.log_cycle_start(
+        cycle_number=2,
+        total_cycles=5,
+        next_task_id=7,
+        next_task_title="Task 7",
+        model_id="composer-2.5",
+        handover_task_id=7,
+    )
+    logger.log_run_complete(
+        cycle_number=2,
+        total_cycles=5,
+        phase="implementation",
+        agent_id="agent-1",
+        run_id="run-1",
+        status="finished",
+    )
+
+
+def test_rich_logger_shows_running_suite_with_elapsed_and_log_name():
+    """A long ``cargo test`` owned by cyclopsctl must never look like a hang."""
+    clock = [1000.0]
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state, _monotonic=lambda: clock[0])
+    _start_cycle_and_finish_implementation(logger)
+    assert state.step_status["snapshot"] is StepStatus.RUNNING
+
+    logger.log_suite_start(
+        cycle_number=2,
+        command="cargo test",
+        attempt=0,
+        log_path=Path(".cyclopsctl/logs/verify-cycle-2.log"),
+        timeout_minutes=30,
+    )
+    assert state.phase == "verification"
+    assert state.suite_seen
+    assert state.step_status["suite"] is StepStatus.RUNNING
+    # Verification runs before the snapshot; the early "snapshot next" guess is undone.
+    assert state.step_status["snapshot"] is StepStatus.PENDING
+    assert render_heartbeat(state, now=clock[0] + 600) is None
+
+    clock[0] += 275.0
+    rendered = _render_to_text(state, now=clock[0])
+    assert "Full verification (cyclopsctl) · running 4m 35s · verify-cycle-2.log" in rendered
+    assert "cargo test" in rendered
+
+    logger.log_suite_result(
+        cycle_number=2,
+        attempt=0,
+        passed=True,
+        detail="passed (exit 0)",
+        log_path=Path(".cyclopsctl/logs/verify-cycle-2.log"),
+        elapsed_seconds=275.0,
+    )
+    assert state.step_status["suite"] is StepStatus.DONE
+    assert state.step_status["snapshot"] is StepStatus.RUNNING
+    assert state.phase == "snapshot"
+    rendered = _render_to_text(state, now=clock[0])
+    assert "Full verification (cyclopsctl) · passed (exit 0) · verify-cycle-2.log" in rendered
+
+
+def test_rich_logger_suite_failure_then_fix_and_rerun():
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state, _monotonic=lambda: 50.0)
+    _start_cycle_and_finish_implementation(logger)
+    log_path = Path("verify-cycle-2.log")
+    logger.log_suite_start(
+        cycle_number=2, command="cargo test", attempt=0, log_path=log_path, timeout_minutes=30
+    )
+    logger.log_suite_result(
+        cycle_number=2, attempt=0, passed=False, detail="failed (exit 101)", log_path=log_path
+    )
+    # Still "running" from the step's point of view: a fix follow-up comes next.
+    assert state.step_status["suite"] is StepStatus.RUNNING
+    assert state.phase == "verify-fix"
+    assert "failed (exit 101)" in _render_to_text(state, now=50.0)
+
+    logger.log_run_complete(
+        cycle_number=2,
+        total_cycles=5,
+        phase="verify-fix",
+        agent_id="agent-1",
+        run_id="run-fix",
+        status="finished",
+    )
+    assert state.phase == "verification"
+    logger.log_suite_start(
+        cycle_number=2,
+        command="cargo test",
+        attempt=1,
+        log_path=Path("verify-cycle-2-fix1.log"),
+        timeout_minutes=30,
+    )
+    rendered = _render_to_text(state, now=50.0)
+    assert "re-run #1" in rendered
+    assert "verify-cycle-2-fix1.log" in rendered
+
+    # Red after the last fix attempt with on_failure = "continue": the update
+    # phase starts and the suite step is closed out instead of spinning forever.
+    logger.log_suite_result(
+        cycle_number=2, attempt=1, passed=False, detail="failed (exit 101)", log_path=log_path
+    )
+    logger.log_handover_snapshot(
+        cycle_number=2,
+        total_cycles=5,
+        label="before",
+        path=Path("handover.md"),
+        task_id=7,
+        content_hash="a" * 64,
+        missing=False,
+    )
+    assert state.step_status["suite"] is StepStatus.DONE
+    assert state.step_status["update"] is StepStatus.RUNNING
+
+
+def test_suite_step_hidden_until_verification_starts():
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state)
+    _start_cycle_and_finish_implementation(logger)
+    assert "Full verification (cyclopsctl)" not in _render_to_text(state, now=0.0)
+    # The next cycle starts clean even if the previous one ran the suite.
+    logger.log_suite_start(
+        cycle_number=2, command="cargo test", attempt=0, log_path=Path("v.log"), timeout_minutes=5
+    )
+    assert state.suite_seen
+    logger.log_cycle_start(
+        cycle_number=3,
+        total_cycles=5,
+        next_task_id=8,
+        next_task_title="Task 8",
+        model_id="composer-2.5",
+        handover_task_id=8,
+    )
+    assert not state.suite_seen
+    assert state.step_status["suite"] is StepStatus.PENDING
+
+
+def test_plain_logger_emits_suite_events_to_jsonl(tmp_path: Path):
+    jsonl = tmp_path / "cycles.jsonl"
+    logger = CycleLogger(jsonl_path=jsonl)
+    logger.log_suite_start(
+        cycle_number=2,
+        command="cargo test",
+        attempt=0,
+        log_path=tmp_path / "verify-cycle-2.log",
+        timeout_minutes=30,
+    )
+    logger.log_suite_result(
+        cycle_number=2,
+        attempt=0,
+        passed=False,
+        detail="timed out after 1800s",
+        log_path=tmp_path / "verify-cycle-2.log",
+        elapsed_seconds=1800.0,
+    )
+    events = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
+    assert [event["event"] for event in events] == ["suite_start", "suite_result"]
+    assert events[0]["command"] == "cargo test"
+    assert events[0]["timeout_minutes"] == 30
+    assert events[1]["passed"] is False
+    assert events[1]["elapsed_seconds"] == 1800.0
+    assert events[1]["log_path"].endswith("verify-cycle-2.log")
+
+
+def _render_to_text(state: RunDashboardState, *, now: float) -> str:
+    console = Console(width=140, record=True, file=io.StringIO())
+    console.print(render_dashboard(state, now=now))
+    return console.export_text()
 
 
 def test_rich_logger_suppresses_plain_logs_but_keeps_jsonl(tmp_path: Path, caplog):
@@ -781,3 +966,295 @@ def test_plain_cycle_logger_emits_queue_summary_line(caplog):
         )
 
     assert "Queue: [✓4] [✓5] [●6] [7] [8] [9] … (12 pending)" in caplog.text
+
+
+def test_cloud_cycle_rich_logger_records_activity_and_phase(tmp_path: Path) -> None:
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.loop import CloudCycleContext, run_cloud_cycle
+    from cyclopsctl.tasks.store import save_tag_tasks
+
+    from tests.test_cloud_cycle import _Clock, _Run, _sdk
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "prompts").mkdir()
+    (root / "prompts" / "first.md").write_text("# First\n", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text(
+        "# Task ID: 1\n\nWork.\n",
+        encoding="utf-8",
+    )
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": []}',
+        encoding="utf-8",
+    )
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 1,
+                "title": "Cloud task",
+                "status": "pending",
+                "dependencies": [],
+                "executor": "cloud",
+                "executorReason": "remote",
+                "needsRepo": False,
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    cfg = build_run_config(
+        {
+            "cycles": 1,
+            "project_root": root,
+            "first_prompt": root / "prompts" / "first.md",
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "tag": "master",
+        },
+        {"cloud": {"enabled": True, "timeout_seconds": 30, "poll_seconds": 1}},
+    )
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state)
+    clock = _Clock(jump=1.0)
+    sdk = _sdk([_Run("running"), _Run("finished", "done")])
+
+    run_cloud_cycle(
+        CloudCycleContext(
+            config=cfg,
+            log=logger,
+            cycle_number=1,
+            cloud_sdk=sdk,
+            clock=clock,
+            sleep_fn=clock.sleep,
+        ),
+        NextTaskResult(
+            task_id="1",
+            title="Cloud task",
+            status="pending",
+            priority="high",
+            complexity=4,
+            tag="master",
+        ),
+    )
+
+    assert state.model_id == "cloud"
+    assert state.phase == "complete"
+    joined = "\n".join(state.activity_lines)
+    assert "started" in joined
+    assert "running" in joined
+    assert "finished" in joined
+    assert state.run_id == "run-1"
+
+
+def test_cloud_cycle_dashboard_names_the_missing_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cyclopsctl.cloud_executor import PreconditionCheck
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.loop import CloudCycleContext, run_cloud_cycle
+    from cyclopsctl.tasks.store import save_tag_tasks
+
+    def fake_list(_task, _cloud_config, _project_root, **_kwargs):
+        return [
+            PreconditionCheck(
+                name="[cloud] enabled",
+                ok=False,
+                detail="cloud executor is not enabled",
+                advice="set [cloud] enabled = true in cyclopsctl.toml",
+            ),
+            PreconditionCheck(name="origin remote", ok=True),
+            PreconditionCheck(name="working tree", ok=True),
+            PreconditionCheck(name="HEAD on origin", ok=True),
+        ]
+
+    monkeypatch.setattr(
+        "cyclopsctl.cloud_executor.list_precondition_checks",
+        fake_list,
+    )
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "prompts").mkdir()
+    (root / "prompts" / "first.md").write_text("# First\n", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text(
+        "# Task ID: 3\n\nWalk through.\n",
+        encoding="utf-8",
+    )
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": []}',
+        encoding="utf-8",
+    )
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 3,
+                "title": "Walk through greeting and empty-name behavior in Firefox",
+                "status": "pending",
+                "dependencies": [],
+                "executor": "cloud",
+                "executorReason": "browser",
+                "needsRepo": True,
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    cfg = build_run_config(
+        {
+            "cycles": 1,
+            "project_root": root,
+            "first_prompt": root / "prompts" / "first.md",
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "tag": "master",
+        },
+        {"cloud": {"enabled": False}},
+    )
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state)
+    run_cloud_cycle(
+        CloudCycleContext(config=cfg, log=logger, cycle_number=1),
+        NextTaskResult(
+            task_id="3",
+            title="Walk through greeting and empty-name behavior in Firefox",
+            status="pending",
+            priority="high",
+            complexity=2,
+            tag="master",
+        ),
+    )
+
+    console = Console(width=160, record=True)
+    console.print(render_dashboard(state, console_width=160))
+    rendered = console.export_text()
+
+    assert "Cloud checks" in rendered
+    assert "cloud executor is not enabled" in rendered
+    assert "cyclopsctl.toml" in rendered
+    assert "origin remote" in rendered
+    assert "working tree" in rendered
+    assert "HEAD on origin" in rendered
+    assert "Cloud preconditions" in rendered
+    assert "Implementation" not in rendered
+    assert "PreconditionFailure: cloud executor is not enabled" in rendered
+    assert state.activity_lines[0] == "started"
+    assert state.activity_lines[-1].startswith("held ·")
+    assert "PreconditionFailure" not in state.activity_lines[-1]
+    assert state.step_status["cloud_preconditions"] is StepStatus.FAILED
+
+
+def test_cloud_cycle_dashboard_explains_a_hidden_github_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cyclopsctl.cloud_executor import CloudSdk, PreconditionCheck, RepoInfo
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.loop import CloudCycleContext, run_cloud_cycle
+    from cyclopsctl.tasks.store import save_tag_tasks
+
+    repo = RepoInfo(
+        head_sha="a" * 40,
+        repo_url="https://github.com/OlaProeis/test",
+        branch="main",
+    )
+
+    def fake_list(_task, _cloud_config, _project_root, **_kwargs):
+        return [
+            PreconditionCheck(name="[cloud] enabled", ok=True),
+            PreconditionCheck(name="origin remote", ok=True),
+            PreconditionCheck(name="working tree", ok=True),
+            PreconditionCheck(name="HEAD on origin", ok=True),
+        ]
+
+    monkeypatch.setattr("cyclopsctl.cloud_executor.publish_repo_for_cloud", lambda *_a, **_k: repo)
+    monkeypatch.setattr("cyclopsctl.cloud_executor.check_preconditions", lambda *_a, **_k: repo)
+    monkeypatch.setattr("cyclopsctl.cloud_executor.list_precondition_checks", fake_list)
+
+    class _Agent:
+        id = "agent-1"
+
+    def create_agent(**_kwargs):
+        return _Agent()
+
+    def send(_agent, _brief):
+        raise RuntimeError(
+            "invalid_argument: [validation_error] Failed to verify existence of "
+            "branch 'main' in repository OlaProeis/test. Please ensure the branch "
+            "name is correct."
+        )
+
+    sdk = CloudSdk(
+        create_agent=create_agent,
+        send=send,
+        get_run=lambda *_a, **_k: None,
+        cancel_run=lambda *_a, **_k: None,
+        resume_agent=lambda *_a, **_k: None,
+        list_runs=lambda *_a, **_k: [],
+    )
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "prompts").mkdir()
+    (root / "prompts" / "first.md").write_text("# First\n", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text("# Task ID: 3\n", encoding="utf-8")
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": []}',
+        encoding="utf-8",
+    )
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 3,
+                "title": "Walk through greeting and empty-name behavior in Firefox",
+                "status": "pending",
+                "dependencies": [],
+                "executor": "cloud",
+                "executorReason": "browser",
+                "needsRepo": True,
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    cfg = build_run_config(
+        {
+            "cycles": 1,
+            "project_root": root,
+            "first_prompt": root / "prompts" / "first.md",
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "tag": "master",
+        },
+        {"cloud": {"enabled": True, "timeout_seconds": 30, "poll_seconds": 1}},
+    )
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state)
+    run_cloud_cycle(
+        CloudCycleContext(config=cfg, log=logger, cycle_number=1, cloud_sdk=sdk),
+        NextTaskResult(
+            task_id="3",
+            title="Walk through greeting and empty-name behavior in Firefox",
+            status="pending",
+            priority="high",
+            complexity=2,
+            tag="master",
+        ),
+    )
+
+    console = Console(width=160, record=True)
+    console.print(render_dashboard(state, console_width=160))
+    rendered = console.export_text()
+
+    assert "Error: Cursor cannot see main on https://github.com/OlaProeis/test" in rendered
+    assert "Cursor GitHub app" in rendered
+    assert "https://cursor.com/dashboard?tab=integrations" in rendered
+    assert "Failed to verify existence" not in rendered
+    assert state.step_status["cloud_agent"] is StepStatus.FAILED

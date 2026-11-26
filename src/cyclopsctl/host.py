@@ -12,7 +12,20 @@ import ctypes
 import logging
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from cyclopsctl.logging import CycleLogger
+
+SleepFn = Callable[[float], None]
+
+# Retry after a bridge death waits until this much of physical RAM is free
+# again (the orphaned build tree has been killed and its pages reclaimed).
+MEMORY_HEADROOM_MIN_FRACTION = 0.25
+MEMORY_HEADROOM_MAX_WAIT_SECONDS = 300.0
+MEMORY_HEADROOM_POLL_SECONDS = 5.0
 
 logger = logging.getLogger(__name__)
 
@@ -139,12 +152,67 @@ def format_host_summary() -> str:
     return f"{cpus} CPUs / {status.total_gb:.0f} GB RAM ({status.available_gb:.0f} GB free)"
 
 
+def wait_for_memory_headroom(
+    *,
+    log: CycleLogger,
+    cycle_number: int,
+    sleep_fn: SleepFn,
+    min_fraction: float = MEMORY_HEADROOM_MIN_FRACTION,
+    max_wait_seconds: float = MEMORY_HEADROOM_MAX_WAIT_SECONDS,
+    poll_seconds: float = MEMORY_HEADROOM_POLL_SECONDS,
+) -> bool:
+    """Block until free RAM is above ``min_fraction`` or the wait times out.
+
+    Returns ``True`` when headroom was reached (or cannot be measured, in which
+    case pressure is never assumed) and ``False`` on timeout.
+    """
+    waited = 0.0
+    while True:
+        status = memory_status()
+        if status is None:
+            return True
+        if status.available_fraction >= min_fraction:
+            if waited > 0:
+                log.log_warning(
+                    "Memory headroom recovered; resuming retry",
+                    cycle_number=cycle_number,
+                    available_gb=round(status.available_gb, 1),
+                    waited_seconds=int(waited),
+                )
+            return True
+        if waited >= max_wait_seconds:
+            log.log_warning(
+                "Memory headroom did not recover within the wait budget",
+                cycle_number=cycle_number,
+                available_gb=round(status.available_gb, 1),
+                total_gb=round(status.total_gb, 1),
+                waited_seconds=int(waited),
+            )
+            return False
+        if waited == 0:
+            log.log_warning(
+                "Host is low on memory after the agent run dropped; waiting for "
+                "headroom before retrying",
+                cycle_number=cycle_number,
+                available_gb=round(status.available_gb, 1),
+                total_gb=round(status.total_gb, 1),
+                min_free_fraction=min_fraction,
+            )
+        sleep_fn(poll_seconds)
+        waited += poll_seconds
+
+
 __all__ = [
     "GiB",
     "MemoryStatus",
+    "MEMORY_HEADROOM_MAX_WAIT_SECONDS",
+    "MEMORY_HEADROOM_MIN_FRACTION",
+    "MEMORY_HEADROOM_POLL_SECONDS",
+    "SleepFn",
     "available_memory_bytes",
     "format_host_summary",
     "logical_cpus",
     "memory_status",
     "total_memory_bytes",
+    "wait_for_memory_headroom",
 ]

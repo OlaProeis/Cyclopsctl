@@ -7,7 +7,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -125,6 +125,30 @@ class LaunchPrdChangeResult:
     steps: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class NewTagPipelineConfig:
+    """Inputs for ``run_new_tag_pipeline`` shared by launch and desk setup."""
+
+    current_handover: Path
+    complexity_report: Path
+    ai_context: Path
+    parse_model: str | None = None
+    analyze_model: str | None = None
+    backend: TaskBackend | None = None
+    stdin_is_tty: bool | None = None
+    assume_yes: bool = False
+    allow_phases: bool | None = None
+    mark_cloud: bool | None = None
+
+
+@dataclass
+class NewTagPipelineState:
+    """Mutable progress for ``run_new_tag_pipeline``."""
+
+    create_tag: bool = True
+    steps: list[str] = field(default_factory=list)
+
+
 class ProjectSetupError(RuntimeError):
     """Project setup prerequisites or repair failure."""
 
@@ -154,6 +178,8 @@ class ProjectSetupConfig:
     parse_model: str | None = None
     analyze_model: str | None = None
     max_tasks: int | None = None
+    allow_phases: bool | None = None
+    mark_cloud: bool | None = None
     task_backend: TaskBackendKind = "native"  # type: ignore[assignment]
 
 
@@ -208,6 +234,8 @@ def resolve_project_setup_config(
     parse_model: str | None = None,
     analyze_model: str | None = None,
     max_tasks: int | None = None,
+    allow_phases: bool | None = None,
+    mark_cloud: bool | None = None,
 ) -> ProjectSetupConfig:
     root = (project_root or Path.cwd()).resolve()
     if not root.is_dir():
@@ -257,6 +285,8 @@ def resolve_project_setup_config(
         parse_model=parse_model,
         analyze_model=analyze_model,
         max_tasks=max_tasks,
+        allow_phases=allow_phases,
+        mark_cloud=mark_cloud,
         task_backend=task_backend,
     )
 
@@ -778,6 +808,116 @@ def prd_source_changed(
     return sha256_file(prd_path) != resolved_last.sha256
 
 
+def run_new_tag_pipeline(
+    project_root: Path,
+    prd_path: Path,
+    tag_name: str,
+    bootstrap_model: str | None,
+    config: NewTagPipelineConfig,
+    state: NewTagPipelineState,
+) -> None:
+    """
+    Run add-tag, parse, analyze, workflow refresh, handover sync, and last-parsed update.
+
+    Mutates ``state.steps`` in pipeline order. Raises on any failure.
+    """
+    root = project_root.resolve()
+    resolved_prd = prd_path.resolve()
+    resolved_backend = config.backend or get_task_backend(TaskBackendConfig())
+
+    from cyclopsctl.tasks.bootstrap_model import resolve_bootstrap_tasks_settings
+
+    config_path = root / "cyclopsctl.toml"
+    file_cfg: dict = {}
+    if config_path.is_file():
+        file_cfg = load_config_file(config_path)
+
+    is_tty = config.stdin_is_tty if config.stdin_is_tty is not None else sys.stdin.isatty()
+    bootstrap_settings = resolve_bootstrap_tasks_settings(
+        bootstrap_model=bootstrap_model,
+        parse_model=config.parse_model,
+        analyze_model=config.analyze_model,
+        max_tasks=None,
+        file_cfg=file_cfg,
+        stdin_is_tty=is_tty,
+        interactive=is_tty and not config.assume_yes,
+    )
+    _print_setup_progress(
+        "Bootstrap model: "
+        f"{bootstrap_settings.parse_model!r} "
+        "(PRD parse + complexity analysis)"
+    )
+
+    if state.create_tag:
+        resolved_backend.add_tag(root, tag_name)
+        state.steps.append("add-tag")
+    resolved_backend.use_tag(root, tag_name)
+    state.steps.append("use-tag")
+    load_project_env(root)
+    from cyclopsctl.prd_capabilities import resolve_prd_capabilities
+
+    capability = resolve_prd_capabilities(
+        root,
+        resolved_prd,
+        tag=tag_name,
+        allow_phases=config.allow_phases,
+        mark_cloud=config.mark_cloud,
+        stdin_is_tty=is_tty,
+    )
+    parse_result = resolved_backend.parse_prd(
+        root,
+        resolved_prd,
+        tag=tag_name,
+        parse_model=bootstrap_settings.parse_model,
+        max_tasks=bootstrap_settings.max_tasks,
+        allow_phases=capability.allow_phases,
+        mark_tasks=capability.mark_cloud,
+    )
+    from cyclopsctl.bootstrap import report_after_successful_parse
+
+    cloud_assessment = (
+        parse_result.cloud_assessment if parse_result is not None else None
+    )
+    report_after_successful_parse(
+        root,
+        tag_name,
+        cloud_assessment,
+        console=_print_setup_progress,
+    )
+    state.steps.append("parse-prd")
+    resolved_backend.analyze_complexity(
+        root,
+        tag=tag_name,
+        skip_if_exists=False,
+        analyze_model=bootstrap_settings.analyze_model,
+    )
+    state.steps.append("analyze-complexity")
+
+    workflow_result = generate_workflow_files(
+        WorkflowGenConfig(
+            project_root=root,
+            prd_path=resolved_prd,
+            force_workflow=False,
+        )
+    )
+    if workflow_result.generated_paths:
+        state.steps.append("workflow refresh")
+
+    bootstrap_cfg = BootstrapConfig(
+        project_root=root,
+        from_prd=resolved_prd,
+        current_handover=config.current_handover,
+        complexity_report=config.complexity_report,
+        ai_context=config.ai_context,
+        tag=tag_name,
+    )
+    sync_current_handover(bootstrap_cfg, backend=resolved_backend)
+    state.steps.append("handover sync")
+
+    write_last_parsed_prd(root, resolved_prd, tag=tag_name)
+    state.steps.append("last-parsed-prd")
+
+
 def handle_launch_prd_change(
     project_root: Path,
     *,
@@ -792,6 +932,8 @@ def handle_launch_prd_change(
     parse_model: str | None = None,
     analyze_model: str | None = None,
     stdin_is_tty: bool | None = None,
+    allow_phases: bool | None = None,
+    mark_cloud: bool | None = None,
     tag_prompt: Callable[[str], str | None] | None = None,
     backend: TaskBackend | None = None,
     task_backend: TaskBackendKind | None = None,
@@ -859,86 +1001,36 @@ def handle_launch_prd_change(
                 raise LaunchPrdChangeError("PRD-change tag creation cancelled.")
             new_tag = prompted.strip() or new_tag
 
-    steps: list[str] = []
-
-    from cyclopsctl.tasks.bootstrap_model import resolve_bootstrap_tasks_settings
-
-    config_path = root / "cyclopsctl.toml"
-    file_cfg: dict = {}
-    if config_path.is_file():
-        file_cfg = load_config_file(config_path)
-
-    is_tty = stdin_is_tty if stdin_is_tty is not None else sys.stdin.isatty()
-    bootstrap_settings = resolve_bootstrap_tasks_settings(
-        bootstrap_model=bootstrap_model,
+    pipeline_config = NewTagPipelineConfig(
+        current_handover=current_handover,
+        complexity_report=complexity_report,
+        ai_context=ai_context,
         parse_model=parse_model,
         analyze_model=analyze_model,
-        max_tasks=None,
-        file_cfg=file_cfg,
-        stdin_is_tty=is_tty,
-        interactive=is_tty and not assume_yes,
+        backend=resolved_backend,
+        stdin_is_tty=stdin_is_tty,
+        assume_yes=assume_yes,
+        allow_phases=allow_phases,
+        mark_cloud=mark_cloud,
     )
-    _print_setup_progress(
-        "Bootstrap model: "
-        f"{bootstrap_settings.parse_model!r} "
-        "(PRD parse + complexity analysis)"
-    )
+    pipeline_state = NewTagPipelineState(create_tag=create_tag)
 
     try:
-        if create_tag:
-            resolved_backend.add_tag(root, new_tag)
-            steps.append("add-tag")
-        resolved_backend.use_tag(root, new_tag)
-        steps.append("use-tag")
-        load_project_env(root)
-        resolved_backend.parse_prd(
+        run_new_tag_pipeline(
             root,
             resolved_prd,
-            tag=new_tag,
-            parse_model=bootstrap_settings.parse_model,
-            max_tasks=bootstrap_settings.max_tasks,
+            new_tag,
+            bootstrap_model,
+            pipeline_config,
+            pipeline_state,
         )
-        steps.append("parse-prd")
-        resolved_backend.analyze_complexity(
-            root,
-            tag=new_tag,
-            skip_if_exists=False,
-            analyze_model=bootstrap_settings.analyze_model,
-        )
-        steps.append("analyze-complexity")
-
-        # Preserve customized ai-context.md / update-handover across phases.
-        # Only missing or generic-stub workflow files are regenerated.
-        workflow_result = generate_workflow_files(
-            WorkflowGenConfig(
-                project_root=root,
-                prd_path=resolved_prd,
-                force_workflow=False,
-            )
-        )
-        if workflow_result.generated_paths:
-            steps.append("workflow refresh")
-
-        bootstrap_cfg = BootstrapConfig(
-            project_root=root,
-            from_prd=resolved_prd,
-            current_handover=current_handover,
-            complexity_report=complexity_report,
-            ai_context=ai_context,
-            tag=new_tag,
-        )
-        sync_current_handover(bootstrap_cfg, backend=resolved_backend)
-        steps.append("handover sync")
-
-        write_last_parsed_prd(root, resolved_prd, tag=new_tag)
-        steps.append("last-parsed-prd")
     except (TasksCliError, BootstrapError, ValueError) as exc:
         raise LaunchPrdChangeError(str(exc)) from exc
 
     return LaunchPrdChangeResult(
         active_tag=new_tag,
         new_tag_created=create_tag,
-        steps=tuple(steps),
+        steps=tuple(pipeline_state.steps),
     )
 
 
@@ -1457,7 +1549,17 @@ def run_project_setup(
             _print_setup_progress(
                 "Parsing PRD into tasks (AI call — typically 30–90 seconds)..."
             )
-            resolved_backend.parse_prd(
+            from cyclopsctl.prd_capabilities import resolve_prd_capabilities
+
+            capability = resolve_prd_capabilities(
+                config.project_root,
+                prd_path,
+                tag=tag,
+                allow_phases=config.allow_phases,
+                mark_cloud=config.mark_cloud,
+                stdin_is_tty=stdin_is_tty,
+            )
+            parse_result = resolved_backend.parse_prd(
                 config.project_root,
                 prd_path,
                 tag=config.tag,
@@ -1471,6 +1573,19 @@ def run_project_setup(
                     if bootstrap_settings is not None
                     else None
                 ),
+                allow_phases=capability.allow_phases,
+                mark_tasks=capability.mark_cloud,
+            )
+            from cyclopsctl.bootstrap import report_after_successful_parse
+
+            cloud_assessment = (
+                parse_result.cloud_assessment if parse_result is not None else None
+            )
+            report_after_successful_parse(
+                config.project_root,
+                tag,
+                cloud_assessment,
+                console=_print_setup_progress,
             )
             _print_setup_progress(
                 "Analyzing task complexity (AI call — typically 30–60 seconds)..."
