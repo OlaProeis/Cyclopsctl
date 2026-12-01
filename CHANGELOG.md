@@ -4,6 +4,9 @@ Newest entries first. The update phase appends one entry per completed task.
 
 ## Unreleased
 
+### Task 6 — Create objectives.json atomic store with schema validation
+- Added `iteration_objectives.py`: version-1 `.cyclopsctl/tasks/objectives.json` with atomic load/save under the task-store lock, strict objective/measurement/best validation, and a missing file meaning no objective. Documented in `docs/tasks/iteration-objectives.md`.
+
 ### Task 5 — Wire --iterate and --no-iterate on launch, init, and bootstrap
 - Added a mutually exclusive `--iterate` / `--no-iterate` group on `launch`, `init`, and `bootstrap` and threaded `allow_iteration` through launcher, bootstrap, and project setup into `resolve_prd_capabilities` (`--yes` unchanged). Documented in `docs/cli/iteration-capability-flags.md`.
 
