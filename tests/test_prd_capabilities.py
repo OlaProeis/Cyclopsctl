@@ -26,6 +26,34 @@ def test_plain_prd_has_no_capability_signals() -> None:
     scan = scan_prd_text("# PRD: Widget\n\nBuild a CLI. Mention the implementation phase once.\n")
     assert scan.phases is False
     assert scan.cloud is False
+    assert scan.iteration is False
+
+
+def test_iteration_heading_is_detected() -> None:
+    scan = scan_prd_text("# PRD\n\n### Iteration\n\nImprove the score each round.\n")
+    assert scan.iteration is True
+    assert "Iteration" in scan.iteration_evidence
+
+
+def test_fenced_iteration_heading_is_ignored() -> None:
+    scan = scan_prd_text("# PRD\n\n```\n### Iteration\nleaderboard\n```\n\nShip.\n")
+    assert scan.iteration is False
+
+
+def test_leaderboard_matches_iteration() -> None:
+    scan = scan_prd_text("# PRD\n\nTrack results on the leaderboard.\n")
+    assert scan.iteration is True
+    assert "leaderboard" in scan.iteration_evidence
+
+
+def test_bare_score_does_not_match_iteration() -> None:
+    scan = scan_prd_text("# PRD\n\nRaise the score when possible.\n")
+    assert scan.iteration is False
+
+
+def test_tests_must_pass_does_not_match_iteration() -> None:
+    scan = scan_prd_text("# PRD\n\nThe tests must pass.\n")
+    assert scan.iteration is False
 
 
 def test_phases_heading_is_detected() -> None:
