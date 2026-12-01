@@ -10,7 +10,7 @@ Full order for a multi-task batch:
 
 1. `plan_local_batch`
 2. Log batch lines
-3. `ensure_clean_main_for_multi_task_batch`
+3. `ensure_clean_main_for_multi_task_batch` (cleanup agent once when dirty, then the porcelain check)
 4. `ensure_parallel_worktrees_for_batch`
 5. Mark every member `in-progress`
 
@@ -65,7 +65,7 @@ Parallel records also store `baselineCommit` (HEAD when the worktree is register
 | Error | When |
 |-------|------|
 | `ParallelWorktreeError` | Git missing, `worktree add` failure, path inside project, foreign repo sibling, main not a Git repo |
-| `DirtyMainCheckoutError` | Dirty main (task 17; runs before worktrees) |
+| `DirtyMainCheckoutError` | Dirty main after the one cleanup agent (runs before worktrees) |
 
 Both map to exit **1** through `errors.exit_code_for`.
 

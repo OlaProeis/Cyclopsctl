@@ -64,6 +64,9 @@ class DirtyMainCheckoutError(Exception):
         super().__init__(f"multi-task batch requires a clean main checkout: {listed}")
 
 
+CleanMainFn = Callable[[tuple[int, ...], tuple[str, ...]], None]
+
+
 class ParallelWorktreeError(Exception):
     """Detached worktree setup for a multi-task batch failed before agents start."""
 
@@ -201,19 +204,74 @@ def plan_local_batch(
     return BatchPlan(task_ids=ids, log_lines=tuple(lines))
 
 
+def dirty_main_paths(
+    project_root: Path,
+    *,
+    run_fn: RunFn | None = None,
+) -> tuple[str, ...]:
+    """Porcelain paths outside the per-task commit denylist."""
+    porcelain = capture_porcelain(project_root, run_fn=run_fn)
+    return porcelain_paths_outside_denylist(porcelain)
+
+
+def render_clean_main_checkout_prompt(
+    paths: tuple[str, ...],
+    task_ids: tuple[int, ...],
+) -> str:
+    """One-shot prompt that may commit or delete dirt blocking a parallel batch.
+
+    Cyclopsctl does not trust the reply. It re-reads porcelain and still
+    refuses the batch when any listed class of path remains.
+    """
+    listed = "\n".join(f"- {path}" for path in paths)
+    ids = ", ".join(str(task_id) for task_id in task_ids)
+    return (
+        "The main checkout is blocking a parallel batch of local tasks "
+        f"({ids}). A batch of two or more cannot start while git status "
+        "shows paths outside cyclopsctl's denylist. Worktree landing would "
+        "mix this dirt with the task diffs.\n\n"
+        "These paths are blocking the batch:\n"
+        f"{listed}\n\n"
+        "Make the checkout clean except for paths cyclopsctl already ignores: "
+        "anything under `.cyclopsctl/`, `current-handover-prompt.md`, and "
+        "`update-handover-prompt.md`. Leave those files alone.\n\n"
+        "You may commit outstanding project files that are real work, in as "
+        "few commits as the changes need. You may delete untracked junk that "
+        "is not project source, such as temp directories, editor backups, and "
+        "test leftovers.\n\n"
+        "Do not push. Do not change git config. Do not amend or reset history. "
+        "Do not commit secrets (`.env`, credentials, private keys). Do not edit "
+        "the task queue, the handover prompts, or anything under `.cyclopsctl/`. "
+        "Do not start the batch tasks.\n\n"
+        "When you finish, `git status` should be empty or show only the ignored "
+        "paths above. Cyclopsctl checks that itself and will still stop the "
+        "batch if anything else remains."
+    )
+
+
 def ensure_clean_main_for_multi_task_batch(
     project_root: Path,
     task_ids: tuple[int, ...],
     *,
     run_fn: RunFn | None = None,
+    recover_fn: CleanMainFn | None = None,
 ) -> None:
-    """Refuse a batch of two or more when porcelain has paths outside the denylist."""
+    """Refuse a batch of two or more when porcelain has paths outside the denylist.
+
+    ``recover_fn`` may run once to commit or delete that dirt. The porcelain
+    check runs again afterward. A tree that is still dirty raises
+    ``DirtyMainCheckoutError`` and does not start the batch.
+    """
     if len(task_ids) < 2:
         return
-    porcelain = capture_porcelain(project_root, run_fn=run_fn)
-    paths = porcelain_paths_outside_denylist(porcelain)
+    paths = dirty_main_paths(project_root, run_fn=run_fn)
     if not paths:
         return
+    if recover_fn is not None:
+        recover_fn(task_ids, paths)
+        paths = dirty_main_paths(project_root, run_fn=run_fn)
+        if not paths:
+            return
     print(str(DirtyMainCheckoutError(paths)), file=sys.stderr)
     raise DirtyMainCheckoutError(paths)
 

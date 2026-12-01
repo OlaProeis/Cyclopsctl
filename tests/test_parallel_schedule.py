@@ -22,6 +22,7 @@ from cyclopsctl.parallel_schedule import (
     parallel_record_path,
     parallel_worktree_path,
     plan_local_batch,
+    render_clean_main_checkout_prompt,
 )
 from cyclopsctl.prompt import HandoverTestBudget
 from cyclopsctl.phases.definitions import PhaseDefinition, PhasesConfig
@@ -341,6 +342,136 @@ def test_dirty_file_outside_denylist_blocks_a_two_task_batch(tmp_path: Path) -> 
     assert get_task_by_id(tmp_path, "1", tag="master").task.status == "pending"
     assert get_task_by_id(tmp_path, "2", tag="master").task.status == "pending"
     assert _worktree_count(tmp_path) == 1
+
+
+def test_recovery_that_clears_dirt_allows_the_batch(tmp_path: Path) -> None:
+    _git_init(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    (tmp_path / "src" / "b.py").write_text("b\n", encoding="utf-8")
+    _git_commit_all(tmp_path)
+    dirt = tmp_path / "src" / "dirt.py"
+    dirt.write_text("dirty\n", encoding="utf-8")
+    _save_two_task_store(tmp_path)
+    seen: list[tuple[tuple[int, ...], tuple[str, ...]]] = []
+
+    def recover(task_ids: tuple[int, ...], paths: tuple[str, ...]) -> None:
+        seen.append((task_ids, paths))
+        dirt.unlink()
+
+    with patch("cyclopsctl.parallel_schedule.ensure_parallel_worktrees_for_batch") as worktrees:
+        _plan_and_mark_local_batch(
+            SimpleNamespace(
+                project_root=tmp_path,
+                tag="master",
+                parallel=SimpleNamespace(max_agents=2),
+                pinned_task_id=None,
+                dry_run=False,
+            ),
+            anchor_id=1,
+            cycles_remaining=2,
+            log=SimpleNamespace(log_warning=lambda *_a, **_k: None),
+            cycle_number=1,
+            recover_fn=recover,
+        )
+        worktrees.assert_called_once()
+
+    assert seen == [((1, 2), ("src/dirt.py",))]
+    assert get_task_by_id(tmp_path, "1", tag="master").task.status == "in-progress"
+    assert get_task_by_id(tmp_path, "2", tag="master").task.status == "in-progress"
+
+
+def test_recovery_that_leaves_dirt_still_blocks_the_batch(tmp_path: Path) -> None:
+    _git_init(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    (tmp_path / "src" / "b.py").write_text("b\n", encoding="utf-8")
+    _git_commit_all(tmp_path)
+    (tmp_path / "src" / "dirt.py").write_text("dirty\n", encoding="utf-8")
+    _save_two_task_store(tmp_path)
+    calls: list[tuple[str, ...]] = []
+
+    def recover(_task_ids: tuple[int, ...], paths: tuple[str, ...]) -> None:
+        calls.append(paths)
+
+    with patch("cyclopsctl.parallel_schedule.ensure_parallel_worktrees_for_batch") as worktrees:
+        with pytest.raises(DirtyMainCheckoutError) as caught:
+            _plan_and_mark_local_batch(
+                SimpleNamespace(
+                    project_root=tmp_path,
+                    tag="master",
+                    parallel=SimpleNamespace(max_agents=2),
+                    pinned_task_id=None,
+                    dry_run=False,
+                ),
+                anchor_id=1,
+                cycles_remaining=2,
+                log=SimpleNamespace(log_warning=lambda *_a, **_k: None),
+                cycle_number=1,
+                recover_fn=recover,
+            )
+        assert caught.value.paths == ("src/dirt.py",)
+        worktrees.assert_not_called()
+
+    assert calls == [("src/dirt.py",)]
+    assert get_task_by_id(tmp_path, "1", tag="master").task.status == "pending"
+    assert get_task_by_id(tmp_path, "2", tag="master").task.status == "pending"
+
+
+def test_clean_main_prompt_names_paths_and_forbids_push() -> None:
+    prompt = render_clean_main_checkout_prompt(
+        ("pytest-tmp-hold/hold", "src/dirt.py"),
+        (5, 6),
+    )
+    assert "pytest-tmp-hold/hold" in prompt
+    assert "src/dirt.py" in prompt
+    assert "5, 6" in prompt
+    assert "Do not push." in prompt
+    assert "current-handover-prompt.md" in prompt
+    assert ".cyclopsctl/" in prompt
+
+
+def test_failed_clean_main_agent_is_closed_and_does_not_raise(tmp_path: Path) -> None:
+    from cyclopsctl.budget import BudgetConfig
+    from cyclopsctl.loop import _recover_dirty_main_checkout
+
+    _git_init(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "dirt.py").write_text("dirty\n", encoding="utf-8")
+    warnings: list[str] = []
+
+    class Session:
+        def __init__(self) -> None:
+            self.closed = False
+            self.prompt = ""
+
+        def start_implementation(self, prompt: str) -> None:
+            self.prompt = prompt
+            raise RuntimeError("bridge down")
+
+        def close(self) -> None:
+            self.closed = True
+
+    session = Session()
+    _recover_dirty_main_checkout(
+        SimpleNamespace(
+            project_root=tmp_path,
+            budget=BudgetConfig(update_timeout_minutes=20),
+        ),
+        task_ids=(5, 6),
+        paths=("src/dirt.py",),
+        model_router=SimpleNamespace(route=lambda _task_id: SimpleNamespace(model="composer")),
+        make_session=lambda **_kwargs: session,
+        log=SimpleNamespace(
+            log_warning=lambda message, **_kwargs: warnings.append(message)
+        ),
+        cycle_number=4,
+    )
+
+    assert session.closed
+    assert "src/dirt.py" in session.prompt
+    assert "clean-main agent failed" in warnings
+    assert "main checkout still dirty after cleanup agent" in warnings
 
 
 def test_denylist_only_dirt_does_not_block_multi_task_batch(tmp_path: Path) -> None:

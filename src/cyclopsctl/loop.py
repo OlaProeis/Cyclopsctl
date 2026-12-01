@@ -2514,6 +2514,77 @@ def _ensure_commit_baseline_before_implementation(
     )
 
 
+def _recover_dirty_main_checkout(
+    config: CyclopsctlConfig,
+    *,
+    task_ids: tuple[int, ...],
+    paths: tuple[str, ...],
+    model_router: ModelRouter,
+    make_session: Callable[..., CycleSession],
+    log: CycleLogger,
+    cycle_number: int,
+) -> None:
+    """Ask one agent to clear dirt that blocks a parallel batch.
+
+    A failed or timed-out agent does not raise. The caller re-reads porcelain
+    and still refuses the batch when paths remain.
+    """
+    from cyclopsctl.budget import BudgetConfig
+    from cyclopsctl.parallel_schedule import (
+        dirty_main_paths,
+        render_clean_main_checkout_prompt,
+    )
+
+    log.log_warning(
+        "main checkout is dirty; asking an agent to clean it before the parallel batch",
+        cycle_number=cycle_number,
+        batch_task_ids=list(task_ids),
+        dirty_path_count=len(paths),
+    )
+    session = None
+    try:
+        routing = model_router.route(task_ids[0])
+        budget = config.budget
+        cleanup_budget = BudgetConfig(
+            implementation_timeout_minutes=budget.update_timeout_minutes,
+            update_timeout_minutes=budget.update_timeout_minutes,
+            idle_timeout_minutes=budget.idle_timeout_minutes,
+            test_timeout_minutes=budget.test_timeout_minutes,
+        )
+        session = make_session(
+            model=routing.model,
+            project_root=config.project_root,
+            budget=cleanup_budget,
+        )
+        session.start_implementation(
+            render_clean_main_checkout_prompt(paths, task_ids)
+        )
+    except Exception as exc:
+        log.log_warning(
+            "clean-main agent failed",
+            cycle_number=cycle_number,
+            batch_task_ids=list(task_ids),
+            error=str(exc),
+        )
+    finally:
+        if session is not None:
+            session.close()
+    remaining = dirty_main_paths(config.project_root)
+    if remaining:
+        log.log_warning(
+            "main checkout still dirty after cleanup agent",
+            cycle_number=cycle_number,
+            batch_task_ids=list(task_ids),
+            dirty_path_count=len(remaining),
+        )
+        return
+    log.log_warning(
+        "main checkout is clean after cleanup agent; continuing the parallel batch",
+        cycle_number=cycle_number,
+        batch_task_ids=list(task_ids),
+    )
+
+
 def _plan_and_mark_local_batch(
     config: CyclopsctlConfig,
     *,
@@ -2521,6 +2592,7 @@ def _plan_and_mark_local_batch(
     cycles_remaining: int,
     log: CycleLogger,
     cycle_number: int,
+    recover_fn: Callable[..., None] | None = None,
 ):
     """Plan the non-overlapping batch and mark every member in-progress.
 
@@ -2564,7 +2636,11 @@ def _plan_and_mark_local_batch(
     if config.dry_run:
         return plan
     if len(plan.task_ids) >= 2:
-        ensure_clean_main_for_multi_task_batch(config.project_root, plan.task_ids)
+        ensure_clean_main_for_multi_task_batch(
+            config.project_root,
+            plan.task_ids,
+            recover_fn=recover_fn,
+        )
         ensure_parallel_worktrees_for_batch(
             config.project_root,
             plan.task_ids,
@@ -4682,7 +4758,7 @@ def run_cycles(
             api_key=api_key,
             on_activity=activity_callback,
             on_plan_update=plan_callback,
-            budget=config.budget,
+            budget=kwargs.pop("budget", config.budget),
             stop_requested=stop_requested,
             # In-place resends after instant backend rejections follow the
             # operator's transient-retry switch.
@@ -4978,6 +5054,15 @@ def _run_cycle_loop(
             cycles_remaining=cycles_remaining,
             log=log,
             cycle_number=cycle_number,
+            recover_fn=lambda task_ids, paths: _recover_dirty_main_checkout(
+                config,
+                task_ids=task_ids,
+                paths=paths,
+                model_router=model_router,
+                make_session=make_session,
+                log=log,
+                cycle_number=cycle_number,
+            ),
         )
         if (
             batch_plan is not None
