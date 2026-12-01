@@ -26,7 +26,7 @@ Non-boolean flags or an invalid `prdSha256` raise `PrdCapabilityError`. `refresh
 
 - **Phases and cloud:** `resolve_prd_capabilities` prompts when scan signals are present, then saves; matching hash reuses stored answers (see `docs/tasks/parse-prd.md`).
 - **Cloud replan:** `cloud_config_for_replan` honors stored `markCloud` when `[cloud] mark_tasks` is on.
-- **Iteration:** `allowIteration` is persisted and loaded; operator prompts, CLI `--iterate` / `--no-iterate`, and stderr summary for iteration are wired in later iteration tasks (`docs/prd-iteration.md`). Scan signals are documented in `docs/tasks/prd-capability-scan.md`.
+- **Iteration:** `resolve_prd_capabilities` asks, stores, and reprints `allowIteration` (see `docs/tasks/iteration-capability-prompt.md`). Scan signals are in `docs/tasks/prd-capability-scan.md`. Parser flags `--iterate` / `--no-iterate` are a later task.
 
 ## Tests
 

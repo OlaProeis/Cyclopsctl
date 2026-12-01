@@ -107,7 +107,8 @@ def test_plain_prd_resolves_without_asking(tmp_path: Path) -> None:
     assert asked == []
     assert choice.allow_phases is False
     assert choice.mark_cloud is False
-    assert lines == ["PRD capabilities: phases off, cloud marking off."]
+    assert lines == ["PRD capabilities: phases off, cloud marking off, iteration off."]
+    assert choice.allow_iteration is False
 
 
 def test_detected_phases_ask_and_default_no(tmp_path: Path) -> None:
@@ -194,6 +195,131 @@ def test_matching_stored_choice_is_reused(tmp_path: Path) -> None:
     assert second == first
 
 
+def test_iteration_prompt_defaults_to_no(tmp_path: Path) -> None:
+    prd = _write_prd(tmp_path, "# PRD\n\n## Iteration\n\nRaise the score.\n")
+    asked: list[str] = []
+    lines: list[str] = []
+    choice = resolve_prd_capabilities(
+        tmp_path,
+        prd,
+        tag="master",
+        stdin_is_tty=True,
+        input_fn=lambda prompt: asked.append(prompt) or "",
+        console=lines.append,
+    )
+    assert asked == [
+        "This PRD describes a scored loop (## Iteration). "
+        "After the scaffold tasks, measure a command and add further tasks "
+        "from the number? [y/N]: "
+    ]
+    assert choice.allow_iteration is False
+    assert lines == ["PRD capabilities: phases off, cloud marking off, iteration off."]
+
+
+def test_iteration_yes_and_other_answers(tmp_path: Path) -> None:
+    prd = _write_prd(tmp_path, "# PRD\n\nKeep a leaderboard of scores.\n")
+    yes = resolve_prd_capabilities(
+        tmp_path,
+        prd,
+        tag="yes",
+        stdin_is_tty=True,
+        input_fn=lambda _prompt: "yes",
+        console=lambda _line: None,
+    )
+    other = resolve_prd_capabilities(
+        tmp_path,
+        prd,
+        tag="other",
+        stdin_is_tty=True,
+        input_fn=lambda _prompt: "maybe",
+        console=lambda _line: None,
+    )
+    assert yes.allow_iteration is True
+    assert other.allow_iteration is False
+
+
+def test_iteration_eof_cancels(tmp_path: Path) -> None:
+    prd = _write_prd(tmp_path, "# PRD\n\n## Score loop\n\n")
+
+    def _eof(_prompt: str) -> str:
+        raise EOFError
+
+    with pytest.raises(PrdCapabilityError, match="PRD capability choice cancelled."):
+        resolve_prd_capabilities(
+            tmp_path,
+            prd,
+            tag="master",
+            stdin_is_tty=True,
+            input_fn=_eof,
+            console=lambda _line: None,
+        )
+
+
+def test_iteration_noninteractive_names_flags(tmp_path: Path) -> None:
+    prd = _write_prd(tmp_path, "# PRD\n\nMaximize the score each round.\n")
+    with pytest.raises(PrdCapabilityError, match="--iterate") as exc:
+        resolve_prd_capabilities(
+            tmp_path,
+            prd,
+            tag="master",
+            stdin_is_tty=False,
+        )
+    assert "--no-iterate" in str(exc.value)
+
+
+def test_iteration_flags_force_without_a_match_or_prompt(tmp_path: Path) -> None:
+    plain = _write_prd(tmp_path, "# PRD\n\nBuild a widget.\n")
+    asked: list[str] = []
+    forced = resolve_prd_capabilities(
+        tmp_path,
+        plain,
+        tag="force",
+        allow_iteration=True,
+        stdin_is_tty=False,
+        input_fn=lambda prompt: asked.append(prompt) or "n",
+        console=lambda _line: None,
+    )
+    matched_root = tmp_path / "matched"
+    matched_root.mkdir()
+    matched = _write_prd(matched_root, "# PRD\n\n## Iteration\n\n")
+    declined = resolve_prd_capabilities(
+        matched_root,
+        matched,
+        tag="decline",
+        allow_iteration=False,
+        stdin_is_tty=False,
+        input_fn=lambda prompt: asked.append(prompt) or "y",
+        console=lambda _line: None,
+    )
+    assert asked == []
+    assert forced.allow_iteration is True
+    assert declined.allow_iteration is False
+
+
+def test_stored_iteration_choice_is_reused(tmp_path: Path) -> None:
+    prd = _write_prd(tmp_path, "# PRD\n\n## Iteration\n\n")
+    first = resolve_prd_capabilities(
+        tmp_path,
+        prd,
+        tag="loop",
+        allow_iteration=True,
+        stdin_is_tty=False,
+        console=lambda _line: None,
+    )
+    asked: list[str] = []
+    second = resolve_prd_capabilities(
+        tmp_path,
+        prd,
+        tag="loop",
+        stdin_is_tty=False,
+        input_fn=lambda prompt: asked.append(prompt) or "n",
+        console=lambda _line: None,
+    )
+    assert asked == []
+    assert second.allow_iteration is True
+    assert second == first
+
+
 def test_stored_no_forces_replan_cloud_marking_off(tmp_path: Path) -> None:
     from cyclopsctl.prd_capabilities import CapabilityChoice, save_capability_choice
 
@@ -227,7 +353,9 @@ def test_yes_writes_cloud_enabled(tmp_path: Path) -> None:
     assert asked and "billed as usage" in asked[0]
     assert "GitHub" in asked[0]
     assert "commits and pushes" in asked[0]
-    assert lines[0] == "PRD capabilities: phases off, cloud marking on, execution on."
+    assert lines[0] == (
+        "PRD capabilities: phases off, cloud marking on, execution on, iteration off."
+    )
     assert "GitHub" in lines[1]
     text = toml_path.read_text(encoding="utf-8")
     assert "[cloud]\nenabled = true\n" in text

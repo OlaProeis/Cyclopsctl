@@ -21,9 +21,9 @@ Applied line-by-line on fence-stripped text (see `docs/prd-iteration.md` for the
 
 Bare `score` alone does not match. Phrases such as "The tests must pass" do not match.
 
-## Operator flow (partial)
+## Operator flow
 
-`resolve_prd_capabilities` still uses only **phases** and **cloud** for prompts and CLI flags (`--phases`, `--mark-cloud`). Stored fields including `allowIteration` are documented in `docs/tasks/capability-choices.md`. Iteration operator flow (`--iterate`, stderr third clause) is implemented in later iteration tasks.
+Phases, cloud, and iteration each prompt from their scan signal. The iteration question, `allow_iteration`, and the third stderr clause are in `docs/tasks/iteration-capability-prompt.md`. Stored fields are in `docs/tasks/capability-choices.md`. CLI flags for iteration are not on the parser yet.
 
 ## Tests
 
