@@ -46,6 +46,7 @@ from cyclopsctl.tasks.backend import (
     resolve_task_backend,
 )
 from cyclopsctl.tasks.cli import TasksCliError
+from cyclopsctl.tasks.types import NextTaskLookup
 from cyclopsctl.tasks.store import NATIVE_COMPLEXITY_REPORT_REL
 from cyclopsctl.workflow_gen import (
     WorkflowGenConfig,
@@ -354,30 +355,41 @@ def _format_missing_prd_error(expected_prd: Path, *, has_existing_content: bool)
     return message
 
 
-def _confirm_prd_continue(
+def _confirm_parse_prd(
     config: ProjectSetupConfig,
     prd_path: Path,
     *,
+    default_yes: bool,
     stdin_is_tty: bool | None = None,
 ) -> bool:
-    """Warn and confirm PRD bootstrap when an existing repo has no task queue yet."""
-    print(
-        "cyclopsctl init: Existing repository detected; parsing PRD will use "
-        "the Cursor SDK (typically 1–2 minutes; API cost applies).",
-        file=sys.stderr,
-    )
-    print(f"cyclopsctl init: PRD: {prd_path}", file=sys.stderr)
+    """Ask whether to spend a model call parsing the detected PRD.
+
+    Non-interactive runs parse only with ``--yes``. An empty greenfield
+    defaults to yes on a TTY; a repo that already has code defaults to no.
+    """
     if config.assume_yes:
         return True
 
     is_tty = stdin_is_tty if stdin_is_tty is not None else sys.stdin.isatty()
     if not is_tty:
-        raise ProjectSetupError(PRD_CONTINUE_CONFIRM_MESSAGE)
-
-    try:
-        answer = input("Parse PRD into tasks? [y/N]: ").strip().lower()
-    except EOFError:
+        _print_setup_progress(
+            f"Not parsing {prd_path.name}. Re-run with --yes to parse it."
+        )
         return False
+
+    hint = "Y/n" if default_yes else "y/N"
+    print(
+        "cyclopsctl init: Parsing the PRD uses the Cursor SDK "
+        "(typically 1–2 minutes).",
+        file=sys.stderr,
+    )
+    print(f"cyclopsctl init: PRD: {prd_path}", file=sys.stderr)
+    try:
+        answer = input(f"Parse {prd_path.name} into tasks? [{hint}]: ").strip().lower()
+    except EOFError:
+        return default_yes
+    if not answer:
+        return default_yes
     return answer in ("y", "yes")
 
 
@@ -494,6 +506,38 @@ def tasks_exist_in_tag(
     _ = backend_kind
     backend = get_task_backend(TaskBackendConfig())
     return backend.tasks_exist(project_root, tag=tag)
+
+
+def restore_task_store_after_parse_cancel(
+    project_root: Path,
+    *,
+    previous_tag: str | None,
+    cancelled_tag: str,
+    remove_inserted_tag_key: bool,
+) -> None:
+    """
+    Undo ``add_tag`` / ``use_tag`` side effects when a parse is declined.
+
+    Drops a tag key only when this run inserted it. Always restores
+    ``currentTag`` when a previous tag was recorded.
+    """
+    from cyclopsctl.tasks.store import TaskStore, load_tasks_document, save_tasks_document
+
+    root = project_root.resolve()
+    normalized = cancelled_tag.strip()
+    tasks_path = root / NATIVE_TASKS_JSON_REL
+
+    if remove_inserted_tag_key and normalized and tasks_path.is_file():
+        document = load_tasks_document(tasks_path)
+        if normalized in document:
+            del document[normalized]
+            if document:
+                save_tasks_document(tasks_path, document, validate_cycles=False)
+            else:
+                tasks_path.unlink(missing_ok=True)
+
+    if previous_tag and previous_tag.strip():
+        TaskStore(root, backend="native").set_current_tag(previous_tag.strip())
 
 
 def load_current_tag(
@@ -848,6 +892,12 @@ def run_new_tag_pipeline(
         "(PRD parse + complexity analysis)"
     )
 
+    previous_tag = load_current_tag(root)
+    if previous_tag is None:
+        from cyclopsctl.tasks.store import TaskStore
+
+        previous_tag = TaskStore(root, backend="native").current_tag()
+
     if state.create_tag:
         resolved_backend.add_tag(root, tag_name)
         state.steps.append("add-tag")
@@ -864,15 +914,27 @@ def run_new_tag_pipeline(
         mark_cloud=config.mark_cloud,
         stdin_is_tty=is_tty,
     )
-    parse_result = resolved_backend.parse_prd(
-        root,
-        resolved_prd,
-        tag=tag_name,
-        parse_model=bootstrap_settings.parse_model,
-        max_tasks=bootstrap_settings.max_tasks,
-        allow_phases=capability.allow_phases,
-        mark_tasks=capability.mark_cloud,
-    )
+    from cyclopsctl.tasks.parse_prd import ParseCancelled
+
+    try:
+        parse_result = resolved_backend.parse_prd(
+            root,
+            resolved_prd,
+            tag=tag_name,
+            parse_model=bootstrap_settings.parse_model,
+            max_tasks=bootstrap_settings.max_tasks,
+            allow_phases=capability.allow_phases,
+            mark_tasks=capability.mark_cloud,
+            assume_yes=config.assume_yes,
+        )
+    except ParseCancelled:
+        restore_task_store_after_parse_cancel(
+            root,
+            previous_tag=previous_tag,
+            cancelled_tag=tag_name,
+            remove_inserted_tag_key=state.create_tag,
+        )
+        raise
     from cyclopsctl.bootstrap import report_after_successful_parse
 
     cloud_assessment = (
@@ -1015,6 +1077,8 @@ def handle_launch_prd_change(
     )
     pipeline_state = NewTagPipelineState(create_tag=create_tag)
 
+    from cyclopsctl.tasks.parse_prd import ParseCancelled
+
     try:
         run_new_tag_pipeline(
             root,
@@ -1024,6 +1088,8 @@ def handle_launch_prd_change(
             pipeline_config,
             pipeline_state,
         )
+    except ParseCancelled:
+        raise
     except (TasksCliError, BootstrapError, ValueError) as exc:
         raise LaunchPrdChangeError(str(exc)) from exc
 
@@ -1245,6 +1311,37 @@ def _plan_workflow_file_repairs(
     return tuple(planned)
 
 
+class _MissingTagAsEmpty:
+    """Treat a queue that has no tag yet as an empty queue.
+
+    Scaffold-only init and a declined PRD parse create task storage without
+    a tag document. Status and handover sync should report "no tasks yet"
+    instead of failing the setup.
+    """
+
+    def __init__(self, backend: TaskBackend) -> None:
+        self._backend = backend
+
+    def get_next(self, project_root: Path, *, tag: str | None = None) -> NextTaskLookup:
+        try:
+            return self._backend.get_next(project_root, tag=tag)
+        except (TasksCliError, ValueError, RuntimeError) as exc:
+            if "tag not found" not in str(exc).lower():
+                raise
+            return NextTaskLookup.empty(tag=tag, reason="no tasks yet")
+
+    def list_pending(self, project_root: Path, *, tag: str | None = None) -> list:
+        try:
+            return self._backend.list_pending(project_root, tag=tag)
+        except (TasksCliError, ValueError, RuntimeError) as exc:
+            if "tag not found" not in str(exc).lower():
+                raise
+            return []
+
+    def __getattr__(self, name: str):
+        return getattr(self._backend, name)
+
+
 def _finalize_project_setup(
     config: ProjectSetupConfig,
     *,
@@ -1257,13 +1354,14 @@ def _finalize_project_setup(
     continue_mode: bool = False,
 ) -> ProjectSetupResult:
     bootstrap_cfg = _to_bootstrap_config(config, prd_path)
+    status_backend = _MissingTagAsEmpty(resolved_backend)
 
     try:
-        next_lookup = resolved_backend.get_next(
+        next_lookup = status_backend.get_next(
             config.project_root,
             tag=config.tag,
         )
-        pending = resolved_backend.list_pending(
+        pending = status_backend.list_pending(
             config.project_root,
             tag=config.tag,
         )
@@ -1274,7 +1372,7 @@ def _finalize_project_setup(
         try:
             _, task_id = sync_current_handover(
                 bootstrap_cfg,
-                backend=resolved_backend,
+                backend=status_backend,
             )
         except Exception as exc:
             raise ProjectSetupError(str(exc)) from exc
@@ -1317,6 +1415,108 @@ def _finalize_project_setup(
     )
 
 
+def _routing_has_advanced_model(config_path: Path) -> bool:
+    if not config_path.is_file():
+        return False
+    try:
+        file_cfg = load_config_file(config_path)
+    except (OSError, ValueError):
+        return False
+    routing = file_cfg.get("routing")
+    if not isinstance(routing, dict):
+        return False
+    value = routing.get("advanced_model")
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _prompt_advanced_model(*, stdin_is_tty: bool | None) -> str:
+    is_tty = stdin_is_tty if stdin_is_tty is not None else sys.stdin.isatty()
+    if not is_tty:
+        return "neon"
+    print(_format_advanced_model_menu(), file=sys.stderr, end="")
+    try:
+        answer = input("Enter 1-4 [1]: ").strip().lower()
+    except EOFError:
+        return "neon"
+    choices = {"1": "neon", "2": "opus", "3": "fable", "4": "grok"}
+    if not answer or answer in {"1", "n", "neon"}:
+        return "neon"
+    if answer in choices:
+        return choices[answer]
+    aliases = {
+        "o": "opus",
+        "opus": "opus",
+        "f": "fable",
+        "fable": "fable",
+        "g": "grok",
+        "grok": "grok",
+    }
+    if answer in aliases:
+        return aliases[answer]
+    print("Unrecognised choice; using Gemini Neon.", file=sys.stderr)
+    return "neon"
+
+
+def _format_advanced_model_menu() -> str:
+    lines = [
+        "Advanced tasks are complexity 9-10.",
+        "Scores 1-5 stay on Composer. Scores 6-8 stay on Grok (included).",
+        "  1) Gemini Neon [default]",
+        "  2) Opus",
+        "  3) Fable",
+        "  4) Grok only (included, no third-party charge)",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _persist_advanced_model(config_path: Path, model: str) -> None:
+    text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
+    line = f'advanced_model = "{model}"'
+    pattern = r'^(\s*advanced_model\s*=\s*)(".*?"|\'.*?\'|[^\n#]+)'
+    if re.search(pattern, text, flags=re.MULTILINE):
+        text = re.sub(pattern, f"\\1\"{model}\"", text, count=1, flags=re.MULTILINE)
+    elif "[routing]" in text:
+        text = text.replace("[routing]\n", f"[routing]\n{line}\n", 1)
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += f"\n[routing]\n{line}\n"
+    config_path.write_text(text, encoding="utf-8")
+
+
+def _ensure_advanced_model(
+    config: ProjectSetupConfig,
+    *,
+    repairs: list[str],
+    stdin_is_tty: bool | None,
+) -> None:
+    """Save the complexity 9-10 family. Ask on a TTY when it is not set yet."""
+    config_path = config.config_path
+    if config_path is None:
+        config_path = config.project_root / "cyclopsctl.toml"
+    if not config_path.is_file() or _routing_has_advanced_model(config_path):
+        return
+
+    is_tty = stdin_is_tty if stdin_is_tty is not None else sys.stdin.isatty()
+    created_now = _config_relative_path(config) in repairs
+    if not is_tty and not created_now:
+        return
+    chosen = _prompt_advanced_model(stdin_is_tty=stdin_is_tty) if is_tty else "neon"
+    _persist_advanced_model(config_path, chosen)
+    repairs.append("routing advanced_model")
+    _print_setup_progress(f"Advanced tasks (complexity 9-10): {chosen}")
+
+
+def _announce_generations(project_root: Path) -> None:
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    from cyclopsctl.models import announce_model_generations
+
+    for line in announce_model_generations(project_root):
+        _print_setup_progress(line)
+
+
 def run_project_setup(
     config: ProjectSetupConfig,
     *,
@@ -1343,19 +1543,19 @@ def run_project_setup(
     has_tasks = tasks_exist_in_tag(config.project_root, tag=config.tag)
     has_existing_content = repo_has_existing_content(config.project_root)
 
-    if prd_missing and not has_tasks:
-        raise ProjectSetupError(
-            _format_missing_prd_error(
-                expected_prd,
-                has_existing_content=has_existing_content,
-            )
-        )
-
+    scaffold_only = prd_missing and not has_tasks
     attach_mode = prd_missing and has_tasks
     continue_mode = False
+    parse_requested = False
     prd_path: Path | None = None
 
-    if attach_mode:
+    if scaffold_only:
+        _print_setup_progress(
+            f"No PRD at {expected_prd.name}. Scaffolding without a task queue. "
+            "Add a PRD and run `cyclopsctl init` again, or "
+            "`cyclopsctl launch --prd <file>`."
+        )
+    elif attach_mode:
         if not _confirm_attach_continue(
             config,
             expected_prd,
@@ -1384,17 +1584,22 @@ def run_project_setup(
             tag=config.tag,
         ):
             raise ProjectSetupError(PRD_CHANGED_MESSAGE)
-        if not has_tasks and has_existing_content:
-            continue_mode = True
-            if not _confirm_prd_continue(
+        if not has_tasks:
+            continue_mode = has_existing_content
+            parse_requested = _confirm_parse_prd(
                 config,
                 prd_path,
+                default_yes=not has_existing_content,
                 stdin_is_tty=stdin_is_tty,
-            ):
-                raise ProjectSetupError("PRD bootstrap cancelled.")
-            _print_setup_progress(
-                "PRD continue mode: parsing PRD into tasks for existing repository"
             )
+            if parse_requested and continue_mode:
+                _print_setup_progress(
+                    "PRD continue mode: parsing PRD into tasks for existing repository"
+                )
+            elif not parse_requested:
+                _print_setup_progress(
+                    "Skipping PRD parse. Workflow files can still read the PRD."
+                )
 
     if config.dry_run:
         planned = list(_plan_scaffold_repairs(config))
@@ -1413,9 +1618,9 @@ def run_project_setup(
                 config.project_root
             ):
                 planned.append("cyclopsctl skill")
-        if not attach_mode and not has_tasks:
+        if parse_requested:
             planned.extend(("parse-prd", "analyze-complexity"))
-        elif not config.complexity_report.is_file():
+        elif not attach_mode and not scaffold_only and not config.complexity_report.is_file() and has_tasks:
             planned.append("analyze-complexity")
         planned.extend(_plan_workflow_file_repairs(config, prd_path=prd_path))
         if _handover_likely_needs_sync(config.current_handover):
@@ -1505,15 +1710,28 @@ def run_project_setup(
             )
 
     parsed_prd = False
-    if not attach_mode and backfill_last_parsed_prd_if_missing(
-        config.project_root,
-        prd_path,
-        tag=tag,
+    if (
+        not attach_mode
+        and not scaffold_only
+        and has_tasks
+        and prd_path is not None
+        and backfill_last_parsed_prd_if_missing(
+            config.project_root,
+            prd_path,
+            tag=tag,
+        )
     ):
         repairs.append("last-parsed-prd")
 
     bootstrap_settings = None
-    if not attach_mode and (not has_tasks or not config.complexity_report.is_file()):
+    offer_parse_menu = parse_requested and not config.assume_yes and not config.dry_run
+    needs_analyze = (
+        not attach_mode
+        and not scaffold_only
+        and has_tasks
+        and not config.complexity_report.is_file()
+    )
+    if offer_parse_menu or (parse_requested and not config.dry_run) or needs_analyze:
         from cyclopsctl.tasks.bootstrap_model import (
             persist_bootstrap_tasks_settings,
             resolve_bootstrap_tasks_settings,
@@ -1531,7 +1749,7 @@ def run_project_setup(
             max_tasks=config.max_tasks,
             file_cfg=file_cfg,
             stdin_is_tty=stdin_is_tty,
-            interactive=not config.assume_yes and not config.dry_run,
+            interactive=offer_parse_menu,
         )
         if not config.dry_run and config_path is not None and config_path.is_file():
             persist_bootstrap_tasks_settings(
@@ -1544,7 +1762,9 @@ def run_project_setup(
                 "(PRD parse + complexity analysis)"
             )
 
-    if not attach_mode and not has_tasks:
+    if parse_requested:
+        from cyclopsctl.tasks.parse_prd import ParseCancelled
+
         try:
             _print_setup_progress(
                 "Parsing PRD into tasks (AI call — typically 30–90 seconds)..."
@@ -1575,6 +1795,7 @@ def run_project_setup(
                 ),
                 allow_phases=capability.allow_phases,
                 mark_tasks=capability.mark_cloud,
+                assume_yes=config.assume_yes,
             )
             from cyclopsctl.bootstrap import report_after_successful_parse
 
@@ -1601,11 +1822,13 @@ def run_project_setup(
             )
         except (TasksCliError, ValueError, RuntimeError) as exc:
             raise ProjectSetupError(str(exc)) from exc
+        except ParseCancelled:
+            raise
         write_last_parsed_prd(config.project_root, prd_path, tag=tag)
         repairs.extend(("parse-prd", "analyze-complexity"))
         parsed_prd = True
         has_tasks = True
-    elif not config.complexity_report.is_file():
+    elif has_tasks and not config.complexity_report.is_file():
         try:
             _print_setup_progress(
                 "Analyzing task complexity (AI call — typically 30–60 seconds)..."
@@ -1622,6 +1845,14 @@ def run_project_setup(
         except (TasksCliError, ValueError, RuntimeError) as exc:
             raise ProjectSetupError(str(exc)) from exc
         repairs.append("analyze-complexity")
+
+    if not config.dry_run:
+        _ensure_advanced_model(
+            config,
+            repairs=repairs,
+            stdin_is_tty=stdin_is_tty,
+        )
+        _announce_generations(config.project_root)
 
     return _finalize_project_setup(
         config,
@@ -1650,6 +1881,12 @@ def format_ready_message(result: ProjectSetupResult) -> str:
     if result.next_task_id is not None and result.next_task_title:
         lines.append(
             f"  Next task: {result.next_task_id} — {result.next_task_title}"
+        )
+    elif result.pending_count == 0 and not result.parsed_prd and not result.already_ready:
+        lines.append("  Next task: (no tasks yet)")
+        lines.append(
+            "  No PRD was parsed. Run `cyclopsctl init --yes` to parse prd.md, "
+            "or `cyclopsctl launch --prd <file>`."
         )
     elif result.pending_count == 0:
         lines.append("  Next task: (queue complete)")

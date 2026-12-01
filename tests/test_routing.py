@@ -64,6 +64,7 @@ def _capabilities(
     opus: ModelSelection | None = None,
     fable: ModelSelection | None = None,
     grok: ModelSelection | None = None,
+    neon: ModelSelection | None = None,
     composer_id: str = COMPOSER_MODEL_ID,
     composer_fast: ModelSelection | None = None,
 ) -> ModelCapabilities:
@@ -80,6 +81,8 @@ def _capabilities(
         opus=opus,
         fable_available=fable is not None,
         fable=fable,
+        neon_available=neon is not None,
+        neon=neon,
     )
 
 
@@ -167,6 +170,29 @@ def test_route_high_complexity_uses_fable():
     assert decision.used_fable is True
     assert decision.used_opus is False
     assert decision.fallback is False
+
+
+def test_route_high_complexity_uses_saved_neon():
+    neon = ModelSelection(id="gemini-4-neon")
+    grok = ModelSelection(id="grok-4.7")
+    router = ModelRouter(
+        complexity_report=ComplexityReport(scores={7: 9}),
+        routing_config=RoutingConfig(advanced_model="neon", fable_enabled=False),
+        capabilities=_capabilities(
+            fable=ModelSelection(id="claude-fable-5"),
+            grok=grok,
+            neon=neon,
+        ),
+    )
+    decision = router.route(7)
+    assert decision.model == neon
+    assert decision.used_neon is True
+    assert decision.used_fable is False
+    router.disable_premium_runtime()
+    fallback = router.route(7)
+    assert fallback.model == grok
+    assert fallback.used_neon is False
+    assert fallback.used_grok is True
 
 
 def test_route_missing_score_falls_back_to_composer():

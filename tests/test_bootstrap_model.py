@@ -12,6 +12,7 @@ from cyclopsctl.tasks.bootstrap_model import (
     BOOTSTRAP_PRESET_COMPOSER,
     BOOTSTRAP_PRESET_FABLE,
     BOOTSTRAP_PRESET_GROK,
+    BOOTSTRAP_PRESET_NEON,
     BOOTSTRAP_PRESET_OPUS,
     BOOTSTRAP_PRESET_OPUS_MAX,
     BOOTSTRAP_PRESET_SONNET_MAX,
@@ -118,6 +119,9 @@ def test_normalize_bootstrap_preset_aliases():
     assert normalize_bootstrap_preset("grok-4.7") == BOOTSTRAP_PRESET_GROK
     assert normalize_bootstrap_preset("grok-4.6") == BOOTSTRAP_PRESET_GROK
     assert normalize_bootstrap_preset("grok-4.5") == BOOTSTRAP_PRESET_GROK
+    assert normalize_bootstrap_preset("grok-4.8") == BOOTSTRAP_PRESET_GROK
+    assert normalize_bootstrap_preset("neon") == BOOTSTRAP_PRESET_NEON
+    assert normalize_bootstrap_preset("gemini-4-neon") == BOOTSTRAP_PRESET_NEON
     assert normalize_bootstrap_preset("fable-5.2") == BOOTSTRAP_PRESET_FABLE
     assert normalize_bootstrap_preset("fable-5-2") == BOOTSTRAP_PRESET_FABLE
     assert normalize_bootstrap_preset("fable-5.1") == BOOTSTRAP_PRESET_FABLE
@@ -131,6 +135,7 @@ def test_normalize_bootstrap_preset_aliases():
 def test_bootstrap_preset_names_includes_new_presets():
     names = bootstrap_preset_names()
     assert BOOTSTRAP_PRESET_GROK in names
+    assert BOOTSTRAP_PRESET_NEON in names
     assert BOOTSTRAP_PRESET_FABLE in names
     assert BOOTSTRAP_PRESET_OPUS in names
     assert BOOTSTRAP_PRESET_SONNET_MAX in names
@@ -313,32 +318,44 @@ def test_should_not_fallback_from_composer():
     )
 
 
-def test_prompt_bootstrap_model_choice_non_tty_defaults_auto(monkeypatch):
+def test_prompt_bootstrap_model_choice_non_tty_defaults_grok(monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
-    assert prompt_bootstrap_model_choice() == BOOTSTRAP_PRESET_AUTO
+    assert prompt_bootstrap_model_choice() == BOOTSTRAP_PRESET_GROK
 
 
 def test_prompt_bootstrap_model_choice_reads_selection(monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "2")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "5")
     assert prompt_bootstrap_model_choice() == BOOTSTRAP_PRESET_COMPOSER
+
+
+def test_prompt_bootstrap_model_choice_reads_neon_selection(monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "2")
+    assert prompt_bootstrap_model_choice() == BOOTSTRAP_PRESET_NEON
 
 
 def test_prompt_bootstrap_model_choice_reads_grok_selection(monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "4")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "1")
     assert prompt_bootstrap_model_choice() == BOOTSTRAP_PRESET_GROK
 
 
 def test_prompt_bootstrap_model_choice_reads_fable_selection(monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "5")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "4")
     assert prompt_bootstrap_model_choice() == BOOTSTRAP_PRESET_FABLE
+
+
+def test_prompt_bootstrap_model_choice_unrecognised_defaults_grok(monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    assert prompt_bootstrap_model_choice() == BOOTSTRAP_PRESET_GROK
 
 
 def test_prompt_bootstrap_model_choice_reads_opus_max_selection(monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "8")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "opus-max")
     assert prompt_bootstrap_model_choice() == BOOTSTRAP_PRESET_OPUS_MAX
 
 

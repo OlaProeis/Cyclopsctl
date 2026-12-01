@@ -298,6 +298,11 @@ def _task_show_detail(task: dict[str, Any], *, tag: str | None = None) -> TaskSh
             resolved_tag = tag if tag is not None else "master"
             result_path = default_result_path(resolved_tag, summary["id"])
 
+    paths_raw = task.get("paths")
+    paths: tuple[str, ...] | None = None
+    if isinstance(paths_raw, list) and paths_raw:
+        paths = tuple(str(entry) for entry in paths_raw)
+
     return TaskShowDetail(
         task_id=str(summary["id"]),
         title=str(summary["title"]),
@@ -318,6 +323,7 @@ def _task_show_detail(task: dict[str, Any], *, tag: str | None = None) -> TaskSh
         executor_reason=executor_reason,
         needs_repo=needs_repo,
         result_path=result_path,
+        paths=paths,
     )
 
 
@@ -838,6 +844,8 @@ def format_show_plain(detail: TaskShowDetail) -> str:
         lines.append(f"Details: {detail.details}")
     if detail.test_strategy:
         lines.append(f"Test strategy: {detail.test_strategy}")
+    if detail.paths:
+        lines.append(f"Paths: {', '.join(detail.paths)}")
     if detail.executor is not None:
         lines.append(f"Executor: {detail.executor}")
         if detail.executor_reason is not None:

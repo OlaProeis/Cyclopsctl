@@ -79,6 +79,26 @@ Each task must include ALL fields below. Vague tasks fail; specific tasks succee
   none). Reflect real ordering; no cycles; foundation tasks come first. A task must
   not depend on a higher id unless that dependency is intentional.
 - `status` (always `"pending"` for new tasks).
+- `paths` (array of strings) — required on every task. List every repo-relative
+  file path this task's implementation may **create, change, or delete**, including
+  tests. Prefer specific files over broad paths. Use a directory path only when the
+  task legitimately owns everything under that directory. Do not use globs,
+  wildcards, or patterns (`*`, `**`, `?`). Each entry must be a concrete path an
+  implementer could open in the repo.
+  When this task creates or edits a package manifest, `paths` must also include
+  the lockfile that tool rewrites (repo-relative, forward slashes, no globs):
+  - Any `Cargo.toml`, including a member such as `services/ais-fusion/Cargo.toml`,
+    requires the workspace-root `Cargo.lock`. Cargo has one lockfile at the
+    workspace root, not a `Cargo.lock` next to the member.
+  - `package.json` requires the sibling lockfile the tool writes:
+    `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`,
+    `bun.lock`, or `bun.lockb`.
+  - `pyproject.toml` or `requirements.txt` requires the sibling `uv.lock` or
+    `poetry.lock` that tool writes. `Pipfile` requires the sibling `Pipfile.lock`
+    only.
+  - `go.mod` requires the sibling `go.sum`.
+  - `composer.json` requires the sibling `composer.lock`.
+  - `Gemfile` requires the sibling `Gemfile.lock`.
 - `phase` (string, only when the PRD defines phases) — the phase name this task belongs to. Must be one of the names in the top-level `phases` array. Omit `phase` when the PRD does not define phases.
 
 There is no subtask concept — every task is a flat, self-contained unit of work
@@ -98,10 +118,46 @@ When the PRD defines named phases (stages, milestones, or an ordered phase list)
 When the PRD does not define phases, omit both the `phases` array and every
 task `phase` field.
 
+## Vagueness warnings
+
+Return a top-level `warnings` array beside `tasks`. Each warning is one object with:
+- `prdExcerpt` (string) — a short quote copied verbatim from the PRD (or the
+  smallest contiguous span that shows the issue). One sentence when the issue
+  is one sentence.
+- `reason` (string) — exactly one sentence explaining what decision, file, module,
+  command, endpoint, or field is missing or unclear.
+- `choices` (array of 2 or 3 strings) — each string is one sentence that could
+  replace `prdExcerpt` and decides the missing point. Make them concrete and
+  different from each other. Cyclopsctl adds "Leave it as written" and
+  "Cancel the parse" itself. Do not put those in `choices`.
+- `taskIds` (array of task id numbers) — every task that implements the warned
+  sentence. At least one id.
+
+Emit a warning when **any** of these is true for in-scope PRD content:
+- The PRD leaves a **real choice open** and does not pick one (e.g. "either A or B",
+  "TBD", "decide later", "something like", "maybe").
+- An in-scope requirement names **no file, module, command, endpoint, or field**
+  an implementer could open or locate.
+- Two in-scope sentences **contradict** each other.
+- A task you would assign **cannot be tied** to any repo-relative file or directory
+  an implementer could open (its `paths` array would be empty or pure guesswork).
+
+**Do not** emit a warning for:
+- Items explicitly **out of scope** in the PRD.
+- A choice the PRD **already resolved** with a clear decision.
+- A task whose `paths` array already has **more than one** entry (paths are
+  sufficiently concrete).
+
+Use `[]` when there are no warnings. Warnings are diagnostic only — they do not
+remove work from the task list.
+
 ## Coverage
 
 Cover the full PRD with no important requirement left out and no duplicated work
 across tasks. Every PRD requirement should be traceable to at least one task.
+You must still return the **full** `tasks` array in the same reply. Do not stop
+early, shrink the list, or **drop** a requirement because you also warned about it.
+Every warned requirement must still appear in at least one task.
 
 ## Before you answer — self-check
 
@@ -109,17 +165,36 @@ Re-read your task list and revise until ALL are true:
 - No task bundles multiple endpoints/models/screens/integrations.
 - No task would plausibly score 7+ in implementation complexity.
 - Every `details` names concrete files/modules and an approach.
+- Every task includes a `paths` array listing create/change/delete targets (tests
+  included); no globs.
+- Every task that creates or edits a manifest lists the lockfile that tool
+  rewrites. For Cargo that path is the workspace-root `Cargo.lock`, not a
+  lockfile next to a member.
 - Every `testStrategy` is concretely verifiable, automated, local, and fast;
   anything heavier was moved to `manualVerification`.
 - Dependencies are acyclic and foundation-first.
+- `warnings` follow the rules above (including do-not-warn cases). Each warning
+  has 2 or 3 `choices` and a non-empty `taskIds` list.
 
 ## Output shape
 
 Return **only** valid JSON — no markdown fences, commentary, or prose before or
-after the JSON. Return a JSON object with a `tasks` array. When phases are enabled, also include the top-level `phases` array described above. Do not include gate objects; cyclopsctl assigns default gates.
+after the JSON. Return a JSON object with a `warnings` array and a `tasks` array.
+When phases are enabled, also include the top-level `phases` array described above. Do not include gate objects; cyclopsctl assigns default gates.
 
 ```json
 {
+  "warnings": [
+    {
+      "prdExcerpt": "short quote copied from the PRD",
+      "reason": "One sentence: what decision or concrete path is missing.",
+      "choices": [
+        "One sentence that replaces the quote and picks a concrete answer.",
+        "A different sentence that picks the other concrete answer."
+      ],
+      "taskIds": [1]
+    }
+  ],
   "tasks": [
     {
       "id": 1,
@@ -130,7 +205,11 @@ after the JSON. Return a JSON object with a `tasks` array. When phases are enabl
       "manualVerification": "Optional: heavier checks a human runs later.",
       "priority": "high",
       "dependencies": [],
-      "status": "pending"
+      "status": "pending",
+      "paths": [
+        "src/example/module.py",
+        "tests/test_module.py"
+      ]
     }
   ]
 }

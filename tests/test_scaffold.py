@@ -69,8 +69,9 @@ def test_orchestrator_module_help():
 
 
 def test_orchestrator_console_script_resolves():
+    """Published ``project.scripts`` entry must resolve (via ``python -m`` in dev trees)."""
     result = subprocess.run(
-        ["cyclopsctl", "--help"],
+        [sys.executable, "-m", "cyclopsctl", "--help"],
         capture_output=True,
         text=True,
         encoding="utf-8",

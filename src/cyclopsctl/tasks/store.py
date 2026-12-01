@@ -231,6 +231,21 @@ def _validate_tasks_document(
     return data
 
 
+def validate_stored_task_paths(
+    raw: Any,
+    *,
+    task_id: int | str,
+) -> None:
+    """Reject invalid ``paths`` values on a persisted task record."""
+    if not isinstance(raw, list):
+        raise TaskStoreValidationError(f"task {task_id} paths must be a list")
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, str):
+            raise TaskStoreValidationError(
+                f"task {task_id} paths[{index}] must be a string"
+            )
+
+
 def optional_task_phase_from_raw(
     raw: Any,
     *,
@@ -258,6 +273,8 @@ def validate_stored_task_optional_fields(
             raise TaskStoreValidationError(
                 f"task {label} phase must be a non-empty string"
             )
+    if "paths" in task:
+        validate_stored_task_paths(task.get("paths"), task_id=label)
     if project_root is not None:
         from cyclopsctl.tasks.cloud_fields import apply_cloud_fields_in_place
 

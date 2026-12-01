@@ -30,14 +30,14 @@ _TASK_RUNNABLE_STATUSES = frozenset({"pending", "in-progress"})
 def task_status_is_runnable(status: str | None) -> bool:
     """Whether a task status may still drive desk cycle / continuation logic."""
     return (status or "").strip() in _TASK_RUNNABLE_STATUSES
-from cyclopsctl.desk_run import result_path, run_lock_anchor
+from cyclopsctl.desk_run import result_path, run_lock_anchor, stop_request_path
 from cyclopsctl.host import (
     MEMORY_HEADROOM_MIN_FRACTION,
     MEMORY_HEADROOM_POLL_SECONDS,
     MemoryStatus,
     memory_status as host_memory_status,
 )
-from cyclopsctl.state import write_atomic
+from cyclopsctl.state import read_state, write_atomic
 from cyclopsctl.tasks.lock import release_lock, try_lock
 
 logger = logging.getLogger(__name__)
@@ -48,9 +48,24 @@ _RESULT_STATUS = {
     "stopped": "stopped",
     "failed": "failed",
     "host_pressure": "waiting",
+    "sharing_lock": "waiting",
 }
 
 _RESTART_IDLE_STATUSES = frozenset({"setup", "waiting"})
+_LIVE_QUEUE_STATUSES = frozenset({"setup", "running", "waiting"})
+_FINISHED_RUN_STATUSES = frozenset(
+    {
+        "waiting",
+        "completed",
+        "partial",
+        "needs_operator",
+        "stopped",
+        "failed",
+        "crashed",
+    }
+)
+_ANOTHER_LIVE = "another run is already live"
+_LAUNCH_EVENT = "started from launch"
 _CRASH_EVENT = "desk restarted: no result found"
 _RESTART_EVENT = "desk restarted"
 _SUPERVISION_LOCK_POLL_SECONDS = 2.0
@@ -201,18 +216,360 @@ def _pipeline_has_live_run(queue: QueueFile, live_runs: dict[str, dict[str, Any]
     return any(entry in live_runs for entry in queue.pipeline)
 
 
+def _tracked_run_ids(queue: QueueFile) -> set[str]:
+    tracked: set[str] = set()
+    for row in queue.rows:
+        if row.run_id:
+            tracked.add(row.run_id)
+    for run in queue.manual_runs:
+        if run.run_id:
+            tracked.add(run.run_id)
+    return tracked
+
+
+def _tracked_run_statuses(queue: QueueFile) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for row in queue.rows:
+        if row.run_id:
+            found.append((row.run_id, row.status))
+    for run in queue.manual_runs:
+        if run.run_id:
+            found.append((run.run_id, run.status))
+    return found
+
+
+def _read_registration(path: Path) -> dict[str, Any] | None:
+    """Load a registration file. A missing file is not an error."""
+    if not path.is_file():
+        return None
+    return _load_registration(path)
+
+
+def _lock_is_held(desk_dir: Path, run_id: str) -> bool:
+    anchor = run_lock_anchor(desk_dir, run_id)
+    if try_lock(anchor):
+        release_lock(anchor)
+        return False
+    return True
+
+
+def _pid_from_payload(payload: dict[str, Any] | None) -> int | None:
+    if not payload:
+        return None
+    pid = payload.get("pid")
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        return pid
+    return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return whether ``pid`` still names a process."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if handle:
+            kernel32.CloseHandle(handle)
+            return True
+        # Access denied means the process exists and this desk cannot open it.
+        return ctypes.get_last_error() == 5
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _registration_process_alive(payload: dict[str, Any] | None) -> bool:
+    pid = _pid_from_payload(payload)
+    if pid is None:
+        return False
+    return _pid_is_alive(pid)
+
+
+def _cycles_from_registration(payload: dict[str, Any]) -> int | str:
+    raw = payload.get("cycles_requested")
+    if raw == "all":
+        return "all"
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return 1
+
+
+def _argv_from_registration(payload: dict[str, Any]) -> list[str]:
+    argv = payload.get("argv")
+    if isinstance(argv, list) and all(isinstance(part, str) for part in argv) and argv:
+        return list(argv)
+    return ["run"]
+
+
+def _text_field(payload: dict[str, Any], key: str, default: str = "") -> str:
+    value = payload.get(key)
+    if isinstance(value, str) and value:
+        return value
+    return default
+
+
+def _manual_from_registration(
+    run_id: str,
+    payload: dict[str, Any],
+    *,
+    last_event: str,
+) -> ManualRun:
+    done = payload.get("done_at_start")
+    done_at = done if isinstance(done, int) and not isinstance(done, bool) and done >= 0 else None
+    cwd = _text_field(payload, "cwd") or _text_field(payload, "project_root", ".")
+    return ManualRun(
+        run_id=run_id,
+        argv=_argv_from_registration(payload),
+        cwd=cwd,
+        tag=_text_field(payload, "tag"),
+        cycles_requested=_cycles_from_registration(payload),
+        done_at_start=done_at,
+        restarts_used=0,
+        status="running",
+        last_event=last_event,
+    )
+
+
+def _another_run_is_live(queue: QueueFile, desk_dir: Path, run_id: str) -> bool:
+    for row in queue.rows:
+        if row.status in _LIVE_QUEUE_STATUSES:
+            return True
+    for run in queue.manual_runs:
+        if run.run_id != run_id and run.status in _LIVE_QUEUE_STATUSES:
+            return True
+    runs_dir = desk_dir / "runs"
+    if not runs_dir.is_dir():
+        return False
+    for lock_file in runs_dir.glob("*.lock"):
+        other = lock_file.name[: -len(".lock")]
+        if not other or other == run_id:
+            continue
+        if _lock_is_held(desk_dir, other):
+            return True
+    return False
+
+
+def ingest_operator_runs(desk_dir: Path, queue: QueueFile) -> tuple[bool, list[str]]:
+    """Add a ``manual_runs`` entry for a launch the desk did not spawn.
+
+    A registration already stored on a row or manual run is left alone. A live
+    lock, or a process that is still alive after releasing its lock, becomes a
+    ``running`` manual run. Dead leftovers are not queued. Returns whether
+    ``queue`` changed and the new run ids that still need a lock watch.
+    """
+    runs_dir = desk_dir / "runs"
+    if not runs_dir.is_dir():
+        return False, []
+    changed = False
+    live_ids: list[str] = []
+    tracked = _tracked_run_ids(queue)
+    for path in sorted(runs_dir.glob("*.json")):
+        payload = _load_registration(path)
+        if payload is None:
+            continue
+        run_id = _run_id_from_registration(path, payload)
+        if run_id in tracked:
+            continue
+        held = _lock_is_held(desk_dir, run_id)
+        if not held and not _registration_process_alive(payload):
+            continue
+        last_event = _LAUNCH_EVENT
+        if _another_run_is_live(queue, desk_dir, run_id):
+            last_event = f"{_LAUNCH_EVENT}; {_ANOTHER_LIVE}"
+        queue.manual_runs.append(
+            _manual_from_registration(run_id, payload, last_event=last_event)
+        )
+        tracked.add(run_id)
+        live_ids.append(run_id)
+        changed = True
+        logger.info("operator run %s tag %s", run_id, _text_field(payload, "tag"))
+    return changed, live_ids
+
+
+def _state_path_from_registration(payload: dict[str, Any]) -> Path | None:
+    raw = payload.get("state_file")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return Path(raw)
+
+
+def _format_live_event(state: Any) -> str:
+    phase = str(getattr(state, "phase", "") or "").strip() or "idle"
+    parts = [f"cycle {state.cycle_number}/{state.total_cycles} · {phase}"]
+    title = str(getattr(state, "task_title", "") or "").strip()
+    if title:
+        parts.append(title)
+    event = str(getattr(state, "last_event", "") or "").strip()
+    if event and event != title:
+        parts.append(event)
+    return " · ".join(parts)
+
+
+def _event_from_registration(payload: dict[str, Any]) -> str | None:
+    path = _state_path_from_registration(payload)
+    if path is None:
+        return None
+    result = read_state(path)
+    if result.kind != "ok" or result.state is None:
+        return None
+    state = result.state
+    reg_pid = _pid_from_payload(payload)
+    if reg_pid is not None and state.pid is not None and state.pid != reg_pid:
+        return None
+    return _format_live_event(state)
+
+
+def refresh_running_events(desk_dir: Path, queue: QueueFile) -> bool:
+    """Copy cycle and phase from each running run's state file onto the queue."""
+    changed = False
+    targets: list[Row | ManualRun] = []
+    for row in queue.rows:
+        if row.status == "running" and row.run_id:
+            targets.append(row)
+    for run in queue.manual_runs:
+        if run.status == "running" and run.run_id:
+            targets.append(run)
+    for target in targets:
+        run_id = target.run_id
+        if not run_id:
+            continue
+        payload = _read_registration(desk_dir / "runs" / f"{run_id}.json")
+        if payload is None:
+            continue
+        event = _event_from_registration(payload)
+        if not event:
+            continue
+        if _ANOTHER_LIVE in target.last_event and _ANOTHER_LIVE not in event:
+            event = f"{event}; {_ANOTHER_LIVE}"
+        if target.last_event == event:
+            continue
+        target.last_event = event
+        changed = True
+    return changed
+
+
+def discard_run_files(desk_dir: Path, run_id: str) -> None:
+    """Remove one run's registration, lock, result, and stop file.
+
+    A lock that is still held is left in place, and so are its siblings.
+    """
+    if _lock_is_held(desk_dir, run_id):
+        return
+    for path in (
+        desk_dir / "runs" / f"{run_id}.json",
+        desk_dir / "runs" / f"{run_id}.lock",
+        result_path(desk_dir, run_id),
+        stop_request_path(desk_dir, run_id),
+    ):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("could not remove desk run file %s", path)
+
+
+def sweep_orphan_run_files(desk_dir: Path, queue: QueueFile) -> None:
+    """Delete registrations the queue never tracked and whose process is gone."""
+    runs_dir = desk_dir / "runs"
+    if not runs_dir.is_dir():
+        return
+    tracked = _tracked_run_ids(queue)
+    for path in list(runs_dir.glob("*.json")):
+        payload = _load_registration(path)
+        if payload is None:
+            continue
+        run_id = _run_id_from_registration(path, payload)
+        if run_id in tracked:
+            continue
+        if _lock_is_held(desk_dir, run_id) or _registration_process_alive(payload):
+            continue
+        discard_run_files(desk_dir, run_id)
+
+
+def sweep_finished_run_files(desk_dir: Path, queue: QueueFile) -> None:
+    """Delete run files after the outcome is applied and the process has exited.
+
+    The result file stays while the process is still alive, so a console that
+    is waiting on Enter cannot replace ``completed`` with ``stopped``.
+    """
+    for run_id, status in _tracked_run_statuses(queue):
+        if status not in _FINISHED_RUN_STATUSES:
+            continue
+        payload = _read_registration(desk_dir / "runs" / f"{run_id}.json")
+        if _registration_process_alive(payload):
+            continue
+        if payload is not None and _pid_from_payload(payload) is None:
+            continue
+        discard_run_files(desk_dir, run_id)
+
+
+def _checkout_label(tag: str, run_id: str | None) -> str:
+    short = run_id[:8] if run_id else ""
+    if tag and short:
+        return f"{tag} ({short})"
+    return tag or short or "run"
+
+
+def describe_checkout(desk_dir: Path, queue: QueueFile) -> str | None:
+    """Name the live run when ``s`` or ``g`` must wait. ``None`` when idle."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for row in queue.rows:
+        if row.status not in _LIVE_QUEUE_STATUSES:
+            continue
+        labels.append(_checkout_label(row.tag or row.title, row.run_id))
+        if row.run_id:
+            seen.add(row.run_id)
+    for run in queue.manual_runs:
+        if run.status not in _LIVE_QUEUE_STATUSES or run.run_id in seen:
+            continue
+        labels.append(_checkout_label(run.tag, run.run_id))
+        seen.add(run.run_id)
+    runs_dir = desk_dir / "runs"
+    if runs_dir.is_dir():
+        for lock_file in sorted(runs_dir.glob("*.lock")):
+            run_id = lock_file.name[: -len(".lock")]
+            if not run_id or run_id in seen or not _lock_is_held(desk_dir, run_id):
+                continue
+            payload = _read_registration(runs_dir / f"{run_id}.json")
+            tag = _text_field(payload, "tag") if payload else ""
+            labels.append(_checkout_label(tag, run_id))
+            seen.add(run_id)
+    if not labels:
+        return None
+    return "checkout is busy: " + ", ".join(labels)
+
+
 def adopt_runs(desk_dir: Path, queue: QueueFile) -> tuple[QueueFile, dict[str, dict[str, Any]]]:
     """Classify registrations under ``desk_dir/runs`` and update ``queue``.
 
+    A launch that is still alive and is not already a row becomes a manual run.
     Live runs (lock held) are returned in ``live_runs``. A free lock with a
-    result updates the row via :func:`_apply_result_to_row` and does not
-    advance the pipeline. A free lock with no result marks the row or manual
-    run ``crashed``. Rows still in ``setup`` or ``waiting`` become ``stopped``.
-    The pipeline is cleared unless a live run id is listed in it.
+    result updates a matching row via :func:`_apply_result_to_row` and does not
+    advance the pipeline. A free lock with no result marks that row or manual
+    run ``crashed``. An operator run whose process is still alive stays
+    ``running`` so the session can apply the result. Rows still in ``setup``
+    or ``waiting`` become ``stopped``. The pipeline is cleared unless a live
+    run id is listed in it.
     """
     live_runs: dict[str, dict[str, Any]] = {}
     idle_row_ids = {row.id for row in queue.rows if row.status in _RESTART_IDLE_STATUSES}
     touched_row_ids: set[str] = set()
+    sweep_orphan_run_files(desk_dir, queue)
+    ingest_operator_runs(desk_dir, queue)
     runs_dir = desk_dir / "runs"
     if runs_dir.is_dir():
         for path in sorted(runs_dir.glob("*.json")):
@@ -226,6 +583,11 @@ def adopt_runs(desk_dir: Path, queue: QueueFile) -> tuple[QueueFile, dict[str, d
                 live_runs[run_id] = payload
                 continue
             try:
+                # A launch that is still on screen (Enter to close) keeps its
+                # manual run in ``running``. The session applies the result so
+                # a restart can still be scheduled. Row adoption is unchanged.
+                if not _rows_for_run(queue, run_id) and _registration_process_alive(payload):
+                    continue
                 if _apply_result_to_row(desk_dir, run_id, queue):
                     touched_row_ids.update(row.id for row in _rows_for_run(queue, run_id))
                 else:
@@ -244,6 +606,7 @@ def adopt_runs(desk_dir: Path, queue: QueueFile) -> tuple[QueueFile, dict[str, d
         queue.pipeline.clear()
 
     save_queue(desk_dir, queue)
+    sweep_finished_run_files(desk_dir, queue)
     return queue, live_runs
 
 
@@ -516,8 +879,13 @@ def _decision_for_target(
     result: DeskRunResult | None,
     task_store_reader: Callable[[str], Any],
 ) -> _OutcomeDecision:
-    if outcome is None or outcome == "host_pressure":
-        label = "host_pressure" if outcome == "host_pressure" else "no result"
+    if outcome is None or outcome in ("host_pressure", "sharing_lock"):
+        if outcome == "host_pressure":
+            label = "host_pressure"
+        elif outcome == "sharing_lock":
+            label = "sharing lock"
+        else:
+            label = "no result"
         reason = _result_reason(result)
         return _OutcomeDecision("waiting", reason or label, "restart")
     if outcome == "needs_operator":
@@ -599,6 +967,16 @@ def _advance_pipeline(
         queue.pipeline.clear()
         return
     spawn_setup_child(next_row)
+    if getattr(next_row, "_defer_advance", False):
+        next_row.status = "waiting"
+        if not next_row.last_event:
+            next_row.last_event = "waiting for checkout"
+        return
+    if getattr(next_row, "_setup_failed", False):
+        next_row.status = "failed"
+        next_row.last_event = str(getattr(next_row, "_setup_error", "") or "setup failed")
+        queue.pipeline.clear()
+        return
     cycles = _cycles_to_spawn(next_row, task_store_reader)
     spawned = spawn_run_child(next_row, cycles)
     next_row.status = "running"
@@ -621,8 +999,9 @@ def apply_outcome(
     ``task_store_reader(tag)`` returns tasks (or ``{"tasks": ...}``) with a
     ``status`` field. ``spawn_setup_child(row)`` and
     ``spawn_run_child(target, cycles)`` run only when the outcome table says
-    to advance or continue. A ``host_pressure`` result or a missing result
-    sets ``waiting`` and appends ``{"run_id": ...}`` to ``queue.restart_requests``.
+    to advance or continue. A ``host_pressure`` result, a ``sharing_lock``
+    result, or a missing result sets ``waiting`` and appends
+    ``{"run_id": ...}`` to ``queue.restart_requests``.
     Restart limits are applied later.
     """
     log = _supervision_logger(desk_dir)
@@ -1135,7 +1514,11 @@ def run_desk(
     stop_event: threading.Event | None = None,
     shutdown_when_missing: Path | None = None,
 ) -> int:
-    """Acquire the desk lock, bootstrap files, run stubs, and shut down cleanly."""
+    """Acquire the desk lock, adopt runs, and show the desk until it quits.
+
+    Test harnesses pass ``stop_event`` or ``shutdown_when_missing`` and keep
+    the supervision and TUI stubs. A real desk process draws the queue instead.
+    """
     root = project_root.expanduser().resolve()
     desk_dir = desk_dir_for(root)
     desk_dir.mkdir(parents=True, exist_ok=True)
@@ -1156,12 +1539,17 @@ def run_desk(
         logs_dir_for(root).mkdir(parents=True, exist_ok=True)
 
         stub_run_adoption(root, desk_dir, queue)
-        stub_run_supervision(root, desk_dir, queue)
-        stub_run_tui(root, desk_dir, queue)
-        _wait_until_shutdown(
-            stop_event=stop_event,
-            shutdown_when_missing=shutdown_when_missing,
-        )
+        if stop_event is None and shutdown_when_missing is None:
+            from cyclopsctl.desk_session import run_interactive_desk
+
+            run_interactive_desk(root, desk_dir)
+        else:
+            stub_run_supervision(root, desk_dir, queue)
+            stub_run_tui(root, desk_dir, queue)
+            _wait_until_shutdown(
+                stop_event=stop_event,
+                shutdown_when_missing=shutdown_when_missing,
+            )
     finally:
         release_lock(anchor)
 

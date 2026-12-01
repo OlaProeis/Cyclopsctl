@@ -25,7 +25,7 @@ cyclopsctl bootstrap --with-workflow --tech-stack "Python 3.11, FastAPI" --test-
 | File | Behavior |
 |------|----------|
 | `ai-context.md` | Project name, tech stack, test command, workflow rules (Context7 MCP, `cyclopsctl tasks` CLI-only, doc conventions), Where Things Live |
-| `update-handover-prompt.md` | Project root paths, native task commands (`cyclopsctl tasks set-status` / `list` / `show`), test command in final checks |
+| `update-handover-prompt.md` | Project root paths, native task commands (`cyclopsctl tasks set-status` / `list` / `show`), one `CHANGELOG.md` entry per task, `README.md` only when user-facing, test command in final checks |
 | `.cursor/rules/cyclopsctl/*.mdc` | Cyclopsctl-owned Cursor rules (implementation vs update phase, native task CLI) — installed alongside workflow files |
 | `docs/index.md` | Minimal index stub — **created only when absent** unless forced |
 | `current-handover-prompt.md` | **Never** written by workflow generation (owned by bootstrap handover sync) |

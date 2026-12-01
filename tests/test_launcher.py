@@ -62,7 +62,11 @@ def project_tree(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     (root / "update-handover-prompt.md").write_text(
-        "# Update\n\ncyclopsctl tasks set-status --id=14 --status=done\n",
+        "# Update\n\n## Cyclopsctl owns status and commits\n"
+        "- **Do not** run `cyclopsctl tasks set-status`.\n"
+        "- **Do not** run `git commit`.\n\n"
+        "Append CHANGELOG.md after the task.\n"
+        "Update README.md only when user-facing behavior changed.\n",
         encoding="utf-8",
     )
     (root / "ai-context.md").write_text(
@@ -400,7 +404,6 @@ def test_prompt_launch_choices_mocked():
         "Number of cycles",
         "Composer tier for complexity 1-5",
         "Grok tier for complexity 6-8",
-        LAUNCH_FABLE_PROMPT,
         _format_cycles_confirm_message(3, 14),
     ]
 
@@ -861,7 +864,6 @@ def test_run_launch_tty_only_prompts_for_cycles(project_tree: Path):
         "Number of cycles",
         "Composer tier for complexity 1-5",
         "Grok tier for complexity 6-8",
-        LAUNCH_FABLE_PROMPT,
         _format_cycles_confirm_message(4, 14),
     ]
 

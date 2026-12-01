@@ -18,12 +18,19 @@ from cyclopsctl.config import (
     build_run_config,
     build_status_config,
     discover_config_path,
+    load_doctor_config,
+    load_launch_config,
     load_run_config,
     parse_cloud_config,
     parse_desk_config,
+    parse_git_config,
+    parse_parallel_config,
     parse_phases_run_config,
+    GitConfig,
+    ParallelConfig,
     resolve_project_root,
 )
+from cyclopsctl.iteration_config import IterationConfig, parse_iteration_config
 from cyclopsctl.tasks.models import resolve_replan_model
 
 
@@ -504,6 +511,98 @@ def test_phases_replan_model_resolves_auto_like_parse_model():
     assert selection.id == "composer-2.5"
 
 
+def test_parse_iteration_config_defaults():
+    cfg = parse_iteration_config({}, {})
+    assert cfg == IterationConfig()
+
+
+def test_parse_iteration_config_reads_section():
+    file_cfg = {
+        "iteration": {
+            "max_attempts": 5,
+            "plateau": 3,
+            "max_failures": 4,
+            "max_new_tasks": 8,
+            "measure_timeout_seconds": 120,
+            "plan_timeout_seconds": 240,
+            "model": "composer-2.5",
+        }
+    }
+    cfg = parse_iteration_config({}, file_cfg)
+    assert cfg.max_attempts == 5
+    assert cfg.plateau == 3
+    assert cfg.max_failures == 4
+    assert cfg.max_new_tasks == 8
+    assert cfg.measure_timeout_seconds == 120
+    assert cfg.plan_timeout_seconds == 240
+    assert cfg.model == "composer-2.5"
+
+
+def test_build_run_config_includes_iteration_defaults(project_tree: Path):
+    cfg = build_run_config(_base_cli(project_tree))
+    assert cfg.iteration == IterationConfig()
+
+
+def test_load_run_config_merges_iteration_from_toml(project_tree: Path):
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        textwrap.dedent(
+            f"""
+            cycles = 2
+            project_root = "{project_tree.as_posix()}"
+            first_prompt = "prompts/first.md"
+            current_handover = "current-handover-prompt.md"
+            update_handover = "update-handover-prompt.md"
+
+            [iteration]
+            max_attempts = 3
+            plateau = 2
+            max_failures = 2
+            max_new_tasks = 3
+            measure_timeout_seconds = 600
+            plan_timeout_seconds = 900
+            model = "auto"
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_run_config(project_root=project_tree)
+    assert cfg.iteration == IterationConfig()
+
+
+@pytest.mark.parametrize(
+    ("toml_body", "match"),
+    [
+        ("max_attempts = 0", "max_attempts must be >= 1"),
+        ("plateau = -1", "plateau must be >= 1"),
+        ('max_failures = "two"', "max_failures must be an integer"),
+        ("max_new_tasks = true", "max_new_tasks must be an integer"),
+        ("measure_timeout_seconds = 0", "measure_timeout_seconds must be >= 1"),
+        ('model = ""', "model must be a non-empty string"),
+        ("extra = 1", "unknown iteration key"),
+    ],
+)
+def test_iteration_invalid_toml_raises(
+    toml_body: str, match: str, project_tree: Path
+):
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        textwrap.dedent(
+            f"""
+            cycles = 2
+            project_root = "{project_tree.as_posix()}"
+            first_prompt = "prompts/first.md"
+            current_handover = "current-handover-prompt.md"
+            update_handover = "update-handover-prompt.md"
+
+            [iteration]
+            {toml_body}
+            """
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=match):
+        load_run_config(project_root=project_tree)
+
+
 def test_parse_desk_config_defaults_without_section():
     cfg = parse_desk_config({}, {})
     assert cfg == DeskConfig()
@@ -539,6 +638,86 @@ def test_build_run_config_desk_defaults_without_section(project_tree: Path):
     cfg = build_run_config(_base_cli(project_tree))
     assert cfg.desk == DeskConfig()
     assert cfg.desk.auto_start is True
+
+
+def test_parse_git_and_parallel_defaults_without_section():
+    git = parse_git_config({}, {})
+    parallel = parse_parallel_config({}, {})
+    assert git == GitConfig()
+    assert git.commit_per_task is True
+    assert parallel == ParallelConfig()
+    assert parallel.max_agents == 1
+
+
+def test_build_run_config_git_parallel_defaults_without_section(project_tree: Path):
+    cfg = build_run_config(_base_cli(project_tree))
+    assert cfg.git.commit_per_task is True
+    assert cfg.parallel.max_agents == 1
+
+
+def test_parse_git_config_commit_per_task_false():
+    cfg = parse_git_config({}, {"git": {"commit_per_task": False}})
+    assert cfg.commit_per_task is False
+
+
+def test_load_run_config_merges_git_parallel_from_toml(project_tree: Path):
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        textwrap.dedent(
+            f"""
+            cycles = 2
+            project_root = "{project_tree.as_posix()}"
+            first_prompt = "prompts/first.md"
+            current_handover = "current-handover-prompt.md"
+            update_handover = "update-handover-prompt.md"
+
+            [git]
+            commit_per_task = false
+
+            [parallel]
+            max_agents = 1
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_run_config(project_root=project_tree)
+    assert cfg.git.commit_per_task is False
+    assert cfg.parallel.max_agents == 1
+
+
+@pytest.mark.parametrize("max_agents", [2, 3])
+def test_parse_parallel_config_accepts_two_and_three(max_agents: int):
+    cfg = parse_parallel_config({}, {"parallel": {"max_agents": max_agents}})
+    assert cfg.max_agents == max_agents
+
+
+@pytest.mark.parametrize(
+    ("section", "toml_body", "match"),
+    [
+        ("parallel", "max_agents = 0", "max_agents must be 1, 2, or 3"),
+        ("parallel", "max_agents = 4", "max_agents must be 1, 2, or 3"),
+        ("parallel", 'max_agents = "two"', "max_agents must be an integer"),
+        ("parallel", "extra = 1", "unknown parallel key"),
+        ("git", "bogus = true", "unknown git key"),
+    ],
+)
+def test_git_parallel_invalid_toml_raises(section: str, toml_body: str, match: str, project_tree: Path):
+    (project_tree / DEFAULT_CONFIG_FILENAME).write_text(
+        textwrap.dedent(
+            f"""
+            cycles = 2
+            project_root = "{project_tree.as_posix()}"
+            first_prompt = "prompts/first.md"
+            current_handover = "current-handover-prompt.md"
+            update_handover = "update-handover-prompt.md"
+
+            [{section}]
+            {toml_body}
+            """
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match=match):
+        load_run_config(project_root=project_tree)
 
 
 def test_parse_cloud_config_defaults():
@@ -626,6 +805,195 @@ def test_load_run_config_merges_cloud_from_toml(project_tree: Path):
     assert cfg.cloud.model == "my-cloud"
     assert cfg.cloud.timeout_seconds == 100
     assert cfg.cloud.poll_seconds == 5
+
+
+def _write_project_root_toml(root: Path, recorded: Path, *, newline: str = "\n") -> Path:
+    path = root / DEFAULT_CONFIG_FILENAME
+    text = newline.join(
+        [
+            "# Generated by cyclopsctl init",
+            "",
+            f'project_root = "{recorded.as_posix()}"',
+            "cycles = 5",
+            "",
+            "[profile.daytime-fast]",
+            "cycles = 1",
+            "",
+        ]
+    )
+    path.write_text(text, encoding="utf-8", newline="")
+    return path
+
+
+def test_relocated_project_root_asks_and_rewrites_when_accepted(
+    project_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    monkeypatch.chdir(project_tree)
+    recorded = tmp_path / "CursorOrchestrator"
+    path = _write_project_root_toml(project_tree, recorded)
+    prompts: list[str] = []
+
+    def confirm(prompt: str) -> bool:
+        prompts.append(prompt)
+        return True
+
+    cfg = load_launch_config(stdin_is_tty=True, confirm=confirm)
+
+    assert prompts == [f"Update project_root to {project_tree}? [y/N]: "]
+    assert cfg.project_root == project_tree
+    rewritten = path.read_text(encoding="utf-8")
+    assert f'project_root = "{project_tree.as_posix()}"' in rewritten
+    assert "[profile.daytime-fast]" in rewritten
+    assert "cycles = 1" in rewritten
+    assert "# Generated by cyclopsctl init" in rewritten
+    assert "updated project_root" in capsys.readouterr().err
+
+
+def test_relocated_project_root_keeps_file_when_declined(
+    project_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(project_tree)
+    recorded = tmp_path / "CursorOrchestrator"
+    path = _write_project_root_toml(project_tree, recorded)
+    original = path.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="not a directory"):
+        load_launch_config(stdin_is_tty=True, confirm=lambda _prompt: False)
+
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_relocated_project_root_noninteractive_names_the_repair(
+    project_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(project_tree)
+    recorded = tmp_path / "CursorOrchestrator"
+    path = _write_project_root_toml(project_tree, recorded)
+
+    def confirm(_prompt: str) -> bool:
+        raise AssertionError("must not prompt when stdin is not a terminal")
+
+    with pytest.raises(ConfigError, match="answer yes") as excinfo:
+        load_run_config(stdin_is_tty=False, confirm=confirm)
+
+    message = str(excinfo.value)
+    assert str(recorded) in message
+    assert str(project_tree) in message
+    assert 'project_root = "' + recorded.as_posix() + '"' in path.read_text(encoding="utf-8")
+
+
+def test_relocated_project_root_yes_updates_without_a_prompt(
+    project_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(project_tree)
+    _write_project_root_toml(project_tree, tmp_path / "CursorOrchestrator")
+
+    def confirm(_prompt: str) -> bool:
+        raise AssertionError("assume_yes must not prompt")
+
+    cfg = load_doctor_config(assume_yes=True, stdin_is_tty=False, confirm=confirm)
+    assert cfg.project_root == project_tree
+
+
+def test_relocated_project_root_asks_when_old_directory_still_exists(
+    project_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(project_tree)
+    recorded = tmp_path / "still-there"
+    recorded.mkdir()
+    path = _write_project_root_toml(project_tree, recorded)
+
+    declined = load_launch_config(stdin_is_tty=True, confirm=lambda _prompt: False)
+    assert declined.project_root == recorded.resolve()
+    assert recorded.as_posix() in path.read_text(encoding="utf-8")
+
+    accepted = load_launch_config(stdin_is_tty=True, confirm=lambda _prompt: True)
+    assert accepted.project_root == project_tree
+    assert project_tree.as_posix() in path.read_text(encoding="utf-8")
+
+
+def test_config_outside_checkout_is_not_rewritten_while_root_exists(
+    project_tree: Path,
+    tmp_path: Path,
+):
+    toml_path = tmp_path / DEFAULT_CONFIG_FILENAME
+    toml_path.write_text(
+        f'project_root = "{project_tree.as_posix()}"\n',
+        encoding="utf-8",
+    )
+
+    def confirm(_prompt: str) -> bool:
+        raise AssertionError("an external config pointing at a real root is not a move")
+
+    cfg = load_launch_config(config_path=toml_path, stdin_is_tty=True, confirm=confirm)
+    assert cfg.project_root == project_tree
+    assert toml_path.read_text(encoding="utf-8") == f'project_root = "{project_tree.as_posix()}"\n'
+
+
+def test_explicit_project_root_does_not_rewrite_a_stale_file(
+    project_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(project_tree)
+    recorded = tmp_path / "CursorOrchestrator"
+    path = _write_project_root_toml(project_tree, recorded)
+
+    def confirm(_prompt: str) -> bool:
+        raise AssertionError("--project-root wins and must not prompt")
+
+    cfg = load_launch_config(
+        project_root=project_tree,
+        stdin_is_tty=True,
+        confirm=confirm,
+    )
+    assert cfg.project_root == project_tree
+    assert recorded.as_posix() in path.read_text(encoding="utf-8")
+
+
+def test_matching_project_root_does_not_ask(
+    project_tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(project_tree)
+    _write_project_root_toml(project_tree, project_tree)
+
+    def confirm(_prompt: str) -> bool:
+        raise AssertionError("a matching project_root must not prompt")
+
+    cfg = load_launch_config(stdin_is_tty=True, confirm=confirm)
+    assert cfg.project_root == project_tree
+
+
+def test_relocated_project_root_preserves_crlf(
+    project_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(project_tree)
+    path = _write_project_root_toml(
+        project_tree,
+        tmp_path / "CursorOrchestrator",
+        newline="\r\n",
+    )
+
+    load_launch_config(stdin_is_tty=True, confirm=lambda _prompt: True)
+
+    rewritten = path.read_bytes()
+    assert b"\r\n" in rewritten
+    assert project_tree.as_posix().encode() in rewritten
+    assert b"[profile.daytime-fast]\r\n" in rewritten
 
 
 def test_cli_run_invalid_project_root_exits_nonzero():

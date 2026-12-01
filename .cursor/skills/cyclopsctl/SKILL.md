@@ -158,6 +158,10 @@ On **Windows**, bare `cyclopsctl` (no args) opens the **pipeline desk**, not lau
 
 Implementation agents must **not** mutate the queue or handover files — the cyclopsctl owns that. This skill applies to **interactive IDE** requests outside runs.
 
+### Per-task git commits
+
+During `cyclopsctl run`, **cyclopsctl** is the committer for finished local tasks when `[git] commit_per_task` is true (default): one commit on the main checkout after verification and the update phase, staging only that task's allowed paths. Implement and update agent prompts still say **not** to run `git commit` or `tasks set-status`. Set `commit_per_task = false` to disable per-task commits. The cloud **publish** commit before a `needsRepo` cloud agent is separate and unchanged. If git `user.name` / `user.email` are missing, cyclopsctl **skips** the per-task commit and still finishes the task — it does not fail the run for missing identity. A lockfile is allowed when the task already lists the manifest that owns it (any `Cargo.toml` allows the repo-root `Cargo.lock`). Any other path outside the allowlist gets one repair before verification (`docs/tasks/path-breach-repair.md`): move the work back into `paths`, or reopen the done dependency that owns the file. A breach that remains exits 1. Each attempt is one line in `.cyclopsctl/logs/path-repair.jsonl`. Worktree batches park on breach and do not repair.
+
 ## Reference
 
 Every command supports `--help` (e.g. `cyclopsctl tasks --help`, `cyclopsctl phases --help`, `cyclopsctl run --help`). Full documentation lives in the cyclopsctl source repository under `docs/` (e.g. `docs/tasks/tasks-cli.md`, `docs/tasks/phase-gates.md`, `docs/index.md`) and may not be present in this project.

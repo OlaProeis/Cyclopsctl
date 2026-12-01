@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from collections.abc import Callable, Sequence
@@ -18,6 +19,7 @@ from cyclopsctl.models import (
     detect_composer,
     detect_fable_high_thinking,
     detect_grok,
+    detect_neon_high,
     detect_opus_high_thinking,
     detect_opus_max,
     detect_sonnet_max,
@@ -35,51 +37,60 @@ BOOTSTRAP_PRESET_AUTO = "auto"
 BOOTSTRAP_PRESET_COMPOSER = "composer"
 BOOTSTRAP_PRESET_SONNET = "sonnet"
 BOOTSTRAP_PRESET_GROK = "grok"
+BOOTSTRAP_PRESET_NEON = "neon"
 BOOTSTRAP_PRESET_FABLE = "fable-high-thinking"
 BOOTSTRAP_PRESET_OPUS = "opus-high-thinking"
 BOOTSTRAP_PRESET_SONNET_MAX = "sonnet-max"
 BOOTSTRAP_PRESET_OPUS_MAX = "opus-max"
 
-_BOOTSTRAP_PRESETS: tuple[tuple[str, str, str], ...] = (
+_PARSE_MENU: tuple[tuple[str, str, str], ...] = (
     (
         "1",
-        BOOTSTRAP_PRESET_AUTO,
-        "Auto — try Sonnet first, fall back to Composer if unavailable",
+        BOOTSTRAP_PRESET_GROK,
+        "Grok — included; PRD parse at extra-high, complexity scoring at high",
     ),
     (
         "2",
-        BOOTSTRAP_PRESET_COMPOSER,
-        "Composer — included with Cursor; fine for simple PRDs (no extra API credits)",
+        BOOTSTRAP_PRESET_NEON,
+        "Gemini Neon — strong coding model, lower cost than Fable",
     ),
     (
         "3",
-        BOOTSTRAP_PRESET_SONNET,
-        "Sonnet — strong JSON and decomposition; good quality/cost balance (API credits)",
+        BOOTSTRAP_PRESET_OPUS,
+        "Opus — high-thinking",
     ),
     (
         "4",
-        BOOTSTRAP_PRESET_GROK,
-        "Grok 4.7 — PRD parse at extra-high, not fast; analyze stays high (API credits)",
+        BOOTSTRAP_PRESET_FABLE,
+        "Fable — high-thinking, highest cost",
     ),
     (
         "5",
-        BOOTSTRAP_PRESET_FABLE,
-        "Fable 5.2 — high-thinking preset for strong decomposition (API credits)",
+        BOOTSTRAP_PRESET_COMPOSER,
+        "Composer — included; fine for a short PRD",
     ),
+)
+
+_BOOTSTRAP_PRESETS: tuple[tuple[str, str, str], ...] = _PARSE_MENU + (
     (
         "6",
-        BOOTSTRAP_PRESET_OPUS,
-        "Opus 4.8 — deepest decomposition for large, technical PRDs (higher API credits)",
+        BOOTSTRAP_PRESET_AUTO,
+        "Auto — legacy alias; tries Sonnet, then Composer",
     ),
     (
         "7",
-        BOOTSTRAP_PRESET_SONNET_MAX,
-        "Sonnet Max — extended context for very long PRDs (premium API credits)",
+        BOOTSTRAP_PRESET_SONNET,
+        "Sonnet — kept for explicit --bootstrap-model sonnet",
     ),
     (
         "8",
+        BOOTSTRAP_PRESET_SONNET_MAX,
+        "Sonnet Max — kept for explicit --bootstrap-model sonnet-max",
+    ),
+    (
+        "9",
         BOOTSTRAP_PRESET_OPUS_MAX,
-        "Opus 4.8 Max — highest quality for the most complex PRDs (premium API credits)",
+        "Opus Max — kept for explicit --bootstrap-model opus-max",
     ),
 )
 
@@ -108,6 +119,11 @@ _PRESET_ALIASES: dict[str, str] = {
     "opus": BOOTSTRAP_PRESET_OPUS,
     "opus-high-thinking": BOOTSTRAP_PRESET_OPUS,
     "opus-4.8": BOOTSTRAP_PRESET_OPUS,
+    "opus-5.5": BOOTSTRAP_PRESET_OPUS,
+    "n": BOOTSTRAP_PRESET_NEON,
+    "neon": BOOTSTRAP_PRESET_NEON,
+    "gemini-neon": BOOTSTRAP_PRESET_NEON,
+    "gemini-4-neon": BOOTSTRAP_PRESET_NEON,
     "sonnet-max": BOOTSTRAP_PRESET_SONNET_MAX,
     "sonnet_max": BOOTSTRAP_PRESET_SONNET_MAX,
     "opus-max": BOOTSTRAP_PRESET_OPUS_MAX,
@@ -115,7 +131,7 @@ _PRESET_ALIASES: dict[str, str] = {
 }
 
 _MENU_KEY_TO_PRESET: dict[str, str] = {
-    key: preset for key, preset, _label in _BOOTSTRAP_PRESETS
+    key: preset for key, preset, _label in _PARSE_MENU
 }
 
 _LISTING_PRESETS = frozenset(
@@ -124,6 +140,7 @@ _LISTING_PRESETS = frozenset(
         BOOTSTRAP_PRESET_COMPOSER,
         BOOTSTRAP_PRESET_SONNET,
         BOOTSTRAP_PRESET_GROK,
+        BOOTSTRAP_PRESET_NEON,
         BOOTSTRAP_PRESET_FABLE,
         BOOTSTRAP_PRESET_OPUS,
         BOOTSTRAP_PRESET_SONNET_MAX,
@@ -152,19 +169,56 @@ def normalize_bootstrap_preset(value: str) -> str:
     if not stripped:
         return BOOTSTRAP_PRESET_AUTO
     lowered = stripped.lower()
-    return _PRESET_ALIASES.get(lowered, stripped)
+    if lowered in _PRESET_ALIASES:
+        return _PRESET_ALIASES[lowered]
+    if "carbon" not in lowered and "neon" in lowered:
+        return BOOTSTRAP_PRESET_NEON
+    if lowered.startswith("grok"):
+        return BOOTSTRAP_PRESET_GROK
+    if lowered.startswith("fable"):
+        return BOOTSTRAP_PRESET_FABLE
+    if lowered.startswith("opus") and "max" not in lowered:
+        return BOOTSTRAP_PRESET_OPUS
+    return stripped
 
 
-def format_bootstrap_model_menu() -> str:
-    """Render the interactive init bootstrap model menu."""
+def _menu_label(preset: str, fallback: str, models: Sequence[SDKModel] | None) -> str:
+    if not models:
+        return fallback
+    selection: ModelSelection | None
+    if preset == BOOTSTRAP_PRESET_GROK:
+        selection = detect_grok(models, grok_tier="standard", prefer_effort="xhigh")
+    elif preset == BOOTSTRAP_PRESET_NEON:
+        selection = detect_neon_high(models)
+    elif preset == BOOTSTRAP_PRESET_OPUS:
+        selection = detect_opus_high_thinking(models)
+    elif preset == BOOTSTRAP_PRESET_FABLE:
+        selection = detect_fable_high_thinking(models)
+    elif preset == BOOTSTRAP_PRESET_COMPOSER:
+        selection = detect_composer(models, composer_tier="standard")
+    else:
+        selection = None
+    if selection is None:
+        return fallback
+    for model in models:
+        if model.id == selection.id and model.display_name:
+            return f"{fallback} ({model.display_name})"
+    return f"{fallback} ({selection.id})"
+
+
+def format_bootstrap_model_menu(
+    models: Sequence[SDKModel] | None = None,
+) -> str:
+    """Render the interactive parse/analyze model menu."""
     lines = [
         "Choose the AI model for PRD parsing and complexity analysis:",
-        "(The same model is used for both steps.)",
+        "(The same family is used for both steps. A newer listed generation is picked automatically.)",
         "",
     ]
-    for key, _preset, label in _BOOTSTRAP_PRESETS:
+    for key, preset, label in _PARSE_MENU:
+        shown = _menu_label(preset, label, models)
         default = " [default]" if key == "1" else ""
-        lines.append(f"  {key}) {label}{default}")
+        lines.append(f"  {key}) {shown}{default}")
     lines.append("")
     return "\n".join(lines)
 
@@ -172,24 +226,36 @@ def format_bootstrap_model_menu() -> str:
 def prompt_bootstrap_model_choice(
     *,
     stdin_is_tty: bool | None = None,
+    models: Sequence[SDKModel] | None = None,
+    list_models: Callable[..., list[SDKModel]] | None = None,
 ) -> str:
-    """Prompt on a TTY for bootstrap model preset; default ``auto``."""
+    """Prompt on a TTY for the parse model. Default is Grok."""
     is_tty = stdin_is_tty if stdin_is_tty is not None else sys.stdin.isatty()
     if not is_tty:
-        return BOOTSTRAP_PRESET_AUTO
+        return BOOTSTRAP_PRESET_GROK
 
-    max_key = _BOOTSTRAP_PRESETS[-1][0]
-    print(format_bootstrap_model_menu(), file=sys.stderr, end="")
+    resolved_models = models
+    if resolved_models is None and os.environ.get("PYTEST_CURRENT_TEST") is None:
+        try:
+            resolved_models = _list_cursor_models(list_models=list_models)
+        except ModelListingError:
+            resolved_models = None
+
+    print(format_bootstrap_model_menu(resolved_models), file=sys.stderr, end="")
     try:
-        answer = input(f"Enter 1-{max_key} [1]: ").strip().lower()
+        answer = input("Enter 1-5 [1]: ").strip().lower()
     except EOFError:
-        return BOOTSTRAP_PRESET_AUTO
+        return BOOTSTRAP_PRESET_GROK
 
-    if not answer or answer in {"1", "a", "auto"}:
-        return BOOTSTRAP_PRESET_AUTO
+    if not answer or answer in {"1", "g", "grok"}:
+        return BOOTSTRAP_PRESET_GROK
     if answer in _MENU_KEY_TO_PRESET:
         return _MENU_KEY_TO_PRESET[answer]
-    return normalize_bootstrap_preset(answer)
+    normalized = normalize_bootstrap_preset(answer)
+    if normalized in _LISTING_PRESETS:
+        return normalized
+    print("Unrecognised choice; using Grok.", file=sys.stderr)
+    return BOOTSTRAP_PRESET_GROK
 
 
 def _resolve_composer_selection(
@@ -316,6 +382,15 @@ def bootstrap_model_attempt_chain(
         )
         return _credit_aware_fallback_chain(grok, sonnet, composer=composer)
 
+    if preset == BOOTSTRAP_PRESET_NEON:
+        neon = detect_neon_high(models) if models else None
+        grok = (
+            detect_grok(models, grok_tier="standard", prefer_effort=grok_effort)
+            if models
+            else None
+        )
+        return _credit_aware_fallback_chain(neon, grok, composer=composer)
+
     if preset == BOOTSTRAP_PRESET_FABLE:
         fable = detect_fable_high_thinking(models) if models else None
         return _credit_aware_fallback_chain(fable, sonnet, composer=composer)
@@ -428,8 +503,8 @@ def resolve_bootstrap_tasks_settings(
         )
 
     return BootstrapTasksSettings(
-        parse_model=BOOTSTRAP_PRESET_AUTO,
-        analyze_model=BOOTSTRAP_PRESET_AUTO,
+        parse_model=BOOTSTRAP_PRESET_GROK,
+        analyze_model=BOOTSTRAP_PRESET_GROK,
         max_tasks=max_tasks or tasks_cfg.max_tasks,
     )
 

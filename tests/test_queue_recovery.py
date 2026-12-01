@@ -848,9 +848,13 @@ def test_update_prompt_runs_tests_detects_checklist_item():
     assert any("update phase" in reason for reason in reasons)
 
     fresh = (
-        "# Update\n\n**Do not re-run the test suite in this phase**\n\n```bash\n"
-        "cyclopsctl tasks set-status --id=1 --status=done --project-root C:\\tmp\\pytest-of-me\\repo\n"
-        "```\n- [ ] `cargo test` was **not** re-run in this phase\n"
+        "# Update\n\n## Cyclopsctl owns status and commits\n"
+        "- **Do not** run `cyclopsctl tasks set-status`.\n"
+        "- **Do not** run `git commit`.\n\n"
+        "**Do not re-run the test suite in this phase**\n\n"
+        "Append one entry to `CHANGELOG.md`.\n"
+        "Update `README.md` only when user-facing behavior changed.\n"
+        "- [ ] `cargo test` was **not** re-run in this phase\n"
     )
     assert update_prompt_runs_tests(fresh) is False
     assert workflow_file_staleness_reasons(fresh, "update-handover-prompt.md") == ()

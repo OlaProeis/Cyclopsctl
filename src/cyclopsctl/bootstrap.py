@@ -155,6 +155,7 @@ class BootstrapConfig:
     test_cmd: str | None = None
     allow_phases: bool | None = None
     mark_cloud: bool | None = None
+    assume_yes: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,6 +186,7 @@ def resolve_bootstrap_config(
     test_cmd: str | None = None,
     allow_phases: bool | None = None,
     mark_cloud: bool | None = None,
+    assume_yes: bool = False,
 ) -> BootstrapConfig:
     root = (project_root or Path.cwd()).resolve()
     if not root.is_dir():
@@ -215,6 +217,7 @@ def resolve_bootstrap_config(
         test_cmd=test_cmd.strip() if test_cmd and test_cmd.strip() else None,
         allow_phases=allow_phases,
         mark_cloud=mark_cloud,
+        assume_yes=assume_yes,
     )
 
 
@@ -564,6 +567,8 @@ def run_bootstrap(
     """
     copied: tuple[str, ...] = ()
     resolved_backend = backend or resolve_bootstrap_backend(config)
+    from cyclopsctl.tasks.parse_prd import ParseCancelled
+
     try:
         if not config.sync_handover_only:
             if not config.append:
@@ -595,6 +600,7 @@ def run_bootstrap(
                 tag=config.tag,
                 allow_phases=capability.allow_phases,
                 mark_tasks=capability.mark_cloud,
+                assume_yes=config.assume_yes,
             )
             cloud_assessment = (
                 parse_result.cloud_assessment
@@ -627,7 +633,15 @@ def run_bootstrap(
                 force_paths=sorted(config.force_workflow_paths),
             )
             copied = workflow_result.generated_paths
-    except (TasksCliError, TaskStoreError, WorkflowGenError, ValueError, RuntimeError) as exc:
+    except ParseCancelled:
+        raise
+    except (
+        TasksCliError,
+        TaskStoreError,
+        WorkflowGenError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
         raise BootstrapError(str(exc)) from exc
 
     return BootstrapResult(

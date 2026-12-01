@@ -247,7 +247,7 @@ def test_generate_workflow_files_golden_update_handover(python_project: Path):
         python_project,
     )
     assert generated == expected
-    assert "cyclopsctl tasks set-status" in generated
+    assert "Cyclopsctl owns status and commits" in generated
 
 
 def test_generate_workflow_files_installs_cyclopsctl_cursor_rules(
@@ -477,7 +477,9 @@ def test_workflow_file_staleness_detects_missing_native_update_handover_markers(
     content = "# Update\n\nMark tasks done manually.\n"
     reasons = workflow_file_staleness_reasons(content, "update-handover-prompt.md")
     assert "missing cyclopsctl tasks CLI references" in reasons
-    assert "missing cyclopsctl tasks set-status command" in reasons
+    assert any("cyclopsctl ownership of status and commits" in reason for reason in reasons)
+    assert any("CHANGELOG.md" in reason for reason in reasons)
+    assert any("README.md" in reason for reason in reasons)
 
 
 def test_workflow_file_staleness_accepts_native_workflow_files(python_project: Path):
@@ -500,7 +502,10 @@ def test_detect_stale_workflow_files_reports_only_stale_paths(python_project: Pa
     stale = detect_stale_workflow_files(python_project)
     assert len(stale) == 1
     assert stale[0].relative_path == "update-handover-prompt.md"
-    assert "missing cyclopsctl tasks set-status command" in stale[0].reasons
+    assert any(
+        "cyclopsctl ownership of status and commits" in reason
+        for reason in stale[0].reasons
+    )
 
 
 def test_refresh_stale_workflow_files_updates_only_stale_paths(python_project: Path):
@@ -513,7 +518,7 @@ def test_refresh_stale_workflow_files_updates_only_stale_paths(python_project: P
     result = refresh_stale_workflow_files(WorkflowGenConfig(project_root=python_project))
 
     refreshed_update = update.read_text(encoding="utf-8")
-    assert "cyclopsctl tasks set-status" in refreshed_update
+    assert "Cyclopsctl owns status and commits" in refreshed_update
     assert ai_context.read_text(encoding="utf-8") == original_ai
     assert result.updated_paths == ("update-handover-prompt.md",)
     assert "ai-context.md" in result.skipped_paths
@@ -526,8 +531,15 @@ def test_refresh_stale_workflow_files_preserves_customized_non_stale_files(
     custom_ai += "## Implementation Phase Rules\n## Update Phase Rules\n"
     custom_ai += "Use cyclopsctl tasks set-status when needed.\n"
     (python_project / "ai-context.md").write_text(custom_ai, encoding="utf-8")
+    custom_update = (
+        "# Custom Update\n\n## Cyclopsctl owns status and commits\n"
+        "- **Do not** run `cyclopsctl tasks set-status`.\n"
+        "- **Do not** run `git commit`.\n\n"
+        "Append one entry to `CHANGELOG.md`.\n"
+        "Update `README.md` only when user-facing behavior changed.\n"
+    )
     (python_project / "update-handover-prompt.md").write_text(
-        "# Custom Update\n\ncyclopsctl tasks set-status --id=1 --status=done\n",
+        custom_update,
         encoding="utf-8",
     )
 
@@ -537,6 +549,9 @@ def test_refresh_stale_workflow_files_preserves_customized_non_stale_files(
     assert "ai-context.md" in result.skipped_paths
     assert "update-handover-prompt.md" in result.skipped_paths
     assert (python_project / "ai-context.md").read_text(encoding="utf-8") == custom_ai
+    assert (
+        python_project / "update-handover-prompt.md"
+    ).read_text(encoding="utf-8") == custom_update
 
 
 def test_refresh_stale_workflow_files_overwrites_stale_customized_content(

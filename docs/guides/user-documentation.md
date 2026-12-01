@@ -17,6 +17,10 @@ Scenario-first docs for operators and contributors.
 5. **How it works** — cycle diagram, task selection, handover verification
 6. **Development and testing** — link to `docs/guides/testing-guide.md`
 
+## When the README changes
+
+The update phase edits `README.md` only when a completed task changes something that file is for: a user-facing feature, command, flag, or workflow, behavior the README already describes, or other information that belongs in the quick start or command reference. Bug fixes, internal refactors, and test-only work stay out of the README. Those still get one entry in `CHANGELOG.md`, which the update phase appends after every task.
+
 ## Phased operator surfaces
 
 Phased tags are documented at three user-facing layers (kept in sync by cyclopsctl maintenance tasks):
@@ -47,7 +51,7 @@ Map and tests: `docs/guides/cloud-operator-surfaces.md`. Runtime hub: `docs/runt
 
 Phase gates and cloud marking stay off until the PRD asks. `README.md` (phase gates, cloud tasks, `init` / `bootstrap` / `launch` flags), `prd.example.md` (wording that raises the question; `init` copies `src/cyclopsctl/templates/prd.example.md`), and the operator skill document the prompt, the default no, and `--phases` / `--mark-cloud`. Yes on a cloud check sets `[cloud] enabled = true`. `--yes` does not answer. Technical detail: `docs/tasks/parse-prd.md`.
 
-Content tests: `tests/test_readme_docs.py`, `tests/test_cyclopsctl_toml_example.py` (including SKILL cloud section parity and `cloudAssessment` in `parse-prd.md`).
+Content tests: `tests/test_readme_docs.py`, `tests/test_cyclopsctl_toml_example.py` (including SKILL cloud section parity and `cloudAssessment` in `parse-prd.md`). Parallel phase surfaces (parse warnings, per-task commit, `max_agents`): `docs/guides/parallel-git-operator-surfaces.md`.
 
 ## Content checks
 

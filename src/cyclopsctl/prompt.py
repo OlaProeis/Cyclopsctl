@@ -328,13 +328,14 @@ def format_model_selection(complexity: int | None) -> str:
         )
     if complexity >= 9:
         return (
-            f"Complexity **{complexity}** → **Fable 5.2 high-thinking** "
-            f"(`fable-high-thinking`). Informational only; the cyclopsctl selects "
-            f"the runtime model from the complexity report when using automated runs."
+            f"Complexity **{complexity}** → configured advanced model "
+            f"(complexity 9-10: neon, opus, fable, or grok). "
+            f"Informational only; the cyclopsctl selects the runtime model from "
+            f"the complexity report when using automated runs."
         )
     if complexity >= 6:
         return (
-            f"Complexity **{complexity}** → **Grok 4.7** (`grok`). "
+            f"Complexity **{complexity}** → **Grok** (`grok`). "
             f"Informational only; the cyclopsctl selects the runtime model from "
             f"the complexity report when using automated runs."
         )
@@ -600,6 +601,21 @@ def render_synced_handover(
         f"| Status | {task.status or 'unknown'} |",
         "",
     ]
+
+    if task.paths:
+        lines.extend(
+            [
+                "### Paths",
+                "",
+                "Edit these paths. A lockfile owned by a manifest listed here may change "
+                "with it. Any other changed path is a breach. Cyclopsctl asks once for "
+                "that work to be moved back into this list. A file owned by a done "
+                "dependency is sent back to that task instead of being committed here.",
+                "",
+                *[f"- `{path}`" for path in task.paths],
+                "",
+            ]
+        )
 
     if task.description:
         lines.extend(["### Description", "", task.description.strip(), ""])

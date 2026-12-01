@@ -76,6 +76,7 @@ class TaskShowDetail:
     executor_reason: str | None = None
     needs_repo: bool = False
     result_path: str | None = None
+    paths: tuple[str, ...] | None = None
 
     @property
     def numeric_id(self) -> int:

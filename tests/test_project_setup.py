@@ -12,7 +12,6 @@ import pytest
 from cyclopsctl.project_setup import (
     LAST_PARSED_PRD_REL,
     PRD_CHANGED_MESSAGE,
-    PRD_CONTINUE_CONFIRM_MESSAGE,
     NewTagPipelineConfig,
     NewTagPipelineState,
     ProjectSetupError,
@@ -178,15 +177,19 @@ def test_resolve_project_setup_config_requires_directory(tmp_path: Path):
         resolve_project_setup_config(project_root=missing)
 
 
-def test_missing_prd_fails_before_mutations(greenfield_root: Path):
+def test_missing_prd_scaffolds_without_a_queue(greenfield_root: Path, capsys):
     (greenfield_root / "prd.md").unlink()
     config = resolve_project_setup_config(project_root=greenfield_root)
 
-    with pytest.raises(ProjectSetupError, match="PRD file not found"):
-        run_project_setup(config)
+    result = run_project_setup(config)
 
-    assert not (greenfield_root / "cyclopsctl.toml").exists()
-    assert not (greenfield_root / ".cyclopsctl" / "tasks").exists()
+    assert result.parsed_prd is False
+    assert "parse-prd" not in result.repairs
+    assert (greenfield_root / "cyclopsctl.toml").is_file()
+    assert not (greenfield_root / LAST_PARSED_PRD_REL).exists()
+    captured = capsys.readouterr()
+    assert "No PRD" in captured.err
+    assert "no tasks yet" in captured.err or "No PRD was parsed" in format_ready_message(result)
 
 
 def test_missing_env_fails_without_fix(greenfield_root: Path):
@@ -202,7 +205,11 @@ def test_missing_env_fix_writes_stub(
     monkeypatch: pytest.MonkeyPatch,
 ):
     (greenfield_root / ".env").unlink()
-    config = resolve_project_setup_config(project_root=greenfield_root, fix_env=True)
+    config = resolve_project_setup_config(
+        project_root=greenfield_root,
+        fix_env=True,
+        assume_yes=True,
+    )
     _mock_native_parse_analyze(monkeypatch)
 
     result = run_project_setup(config, env={})
@@ -220,7 +227,10 @@ def test_native_init_does_not_require_extra_api_keys(
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("PERPLEXITY_API_KEY", raising=False)
     _mock_native_parse_analyze(monkeypatch)
-    config = resolve_project_setup_config(project_root=greenfield_root)
+    config = resolve_project_setup_config(
+        project_root=greenfield_root,
+        assume_yes=True,
+    )
 
     result = run_project_setup(config, env={})
 
@@ -233,7 +243,10 @@ def test_fresh_repo_runs_full_setup_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ):
     _mock_native_parse_analyze(monkeypatch)
-    config = resolve_project_setup_config(project_root=greenfield_root)
+    config = resolve_project_setup_config(
+        project_root=greenfield_root,
+        assume_yes=True,
+    )
 
     result = run_project_setup(config)
 
@@ -248,6 +261,9 @@ def test_fresh_repo_runs_full_setup_pipeline(
     assert "analyze-complexity" in result.repairs
     assert "handover sync" in result.repairs
     assert (greenfield_root / "cyclopsctl.toml").is_file()
+    assert 'advanced_model = "neon"' in (
+        greenfield_root / "cyclopsctl.toml"
+    ).read_text(encoding="utf-8")
     assert (greenfield_root / "ai-context.md").is_file()
     assert (greenfield_root / "current-handover-prompt.md").is_file()
     assert "# Task ID: 1" in (
@@ -268,7 +284,7 @@ def test_fresh_repo_runs_full_setup_pipeline(
         greenfield_root / "update-handover-prompt.md"
     ).read_text(encoding="utf-8")
     ai_context = (greenfield_root / "ai-context.md").read_text(encoding="utf-8")
-    assert "cyclopsctl tasks set-status" in update_handover
+    assert "Cyclopsctl owns status and commits" in update_handover
     assert "cyclopsctl tasks" in ai_context
     assert (
         greenfield_root / ".cursor" / "rules" / "cyclopsctl" / "agent-workflow.mdc"
@@ -281,7 +297,10 @@ def test_partially_initialized_repo_repairs_missing_pieces(
 ):
     (greenfield_root / ".cyclopsctl" / "tasks").mkdir(parents=True)
     _mock_native_parse_analyze(monkeypatch)
-    config = resolve_project_setup_config(project_root=greenfield_root)
+    config = resolve_project_setup_config(
+        project_root=greenfield_root,
+        assume_yes=True,
+    )
 
     result = run_project_setup(config)
 
@@ -300,6 +319,9 @@ def test_healthy_repo_is_idempotent(greenfield_root: Path):
     assert result.already_ready is True
     assert result.repairs == ()
     assert result.parsed_prd is False
+    assert "advanced_model" not in (
+        greenfield_root / "cyclopsctl.toml"
+    ).read_text(encoding="utf-8")
     assert (greenfield_root / LAST_PARSED_PRD_REL).is_file()
 
 
@@ -327,7 +349,7 @@ def test_refresh_workflow_updates_only_stale_files(
     refreshed_update = (
         greenfield_root / "update-handover-prompt.md"
     ).read_text(encoding="utf-8")
-    assert "cyclopsctl tasks set-status" in refreshed_update
+    assert "Cyclopsctl owns status and commits" in refreshed_update
     assert any(
         repair.startswith("workflow refresh: update-handover-prompt.md")
         for repair in result.repairs
@@ -405,7 +427,10 @@ def test_last_parsed_written_only_after_successful_parse(
     monkeypatch: pytest.MonkeyPatch,
 ):
     _mock_native_parse_analyze(monkeypatch, parse_error="parse-prd failed")
-    config = resolve_project_setup_config(project_root=greenfield_root)
+    config = resolve_project_setup_config(
+        project_root=greenfield_root,
+        assume_yes=True,
+    )
 
     with pytest.raises(ProjectSetupError, match="parse-prd failed"):
         run_project_setup(config)
@@ -579,6 +604,24 @@ def prd_continue_root(tmp_path: Path) -> Path:
     return root.resolve()
 
 
+def test_tty_decline_skips_parse_but_keeps_prd_for_workflow(
+    greenfield_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    config = resolve_project_setup_config(project_root=greenfield_root)
+
+    result = run_project_setup(config, stdin_is_tty=True)
+
+    assert result.parsed_prd is False
+    assert "parse-prd" not in result.repairs
+    assert not (greenfield_root / LAST_PARSED_PRD_REL).exists()
+    assert (greenfield_root / "ai-context.md").is_file()
+    assert 'advanced_model = "neon"' in (
+        greenfield_root / "cyclopsctl.toml"
+    ).read_text(encoding="utf-8")
+
+
 def test_repo_has_existing_content_detects_src_and_readme(tmp_path: Path):
     root = tmp_path / "repo"
     root.mkdir()
@@ -627,13 +670,18 @@ def test_prd_continue_mode_parses_and_preserves_custom_ai_context(
     assert "Cursor SDK" in captured.err
 
 
-def test_prd_continue_mode_non_tty_requires_yes(prd_continue_root: Path):
+def test_prd_continue_mode_non_tty_skips_parse(prd_continue_root: Path, capsys):
     config = resolve_project_setup_config(project_root=prd_continue_root)
 
-    with pytest.raises(ProjectSetupError, match=PRD_CONTINUE_CONFIRM_MESSAGE):
-        run_project_setup(config, stdin_is_tty=False)
+    result = run_project_setup(config, stdin_is_tty=False)
 
-    assert not (prd_continue_root / "cyclopsctl.toml").exists()
+    assert result.parsed_prd is False
+    assert result.continue_mode is True
+    assert "parse-prd" not in result.repairs
+    assert (prd_continue_root / "cyclopsctl.toml").is_file()
+    assert not (prd_continue_root / LAST_PARSED_PRD_REL).exists()
+    captured = capsys.readouterr()
+    assert "Not parsing" in captured.err
 
 
 def test_prd_continue_mode_yes_non_tty(
@@ -664,15 +712,19 @@ def test_prd_continue_mode_skipped_when_tasks_exist(greenfield_root: Path):
     assert "parse-prd" not in result.repairs
 
 
-def test_missing_prd_existing_repo_suggests_attach_remediation(tmp_path: Path):
+def test_missing_prd_existing_repo_scaffolds(tmp_path: Path, capsys):
     root = tmp_path / "no-prd-existing"
     root.mkdir()
     (root / "src").mkdir()
     (root / ".env").write_text("CURSOR_API_KEY=test-key\n", encoding="utf-8")
     config = resolve_project_setup_config(project_root=root)
 
-    with pytest.raises(ProjectSetupError, match="--attach --yes"):
-        run_project_setup(config)
+    result = run_project_setup(config)
+
+    assert result.parsed_prd is False
+    assert (root / "cyclopsctl.toml").is_file()
+    captured = capsys.readouterr()
+    assert "No PRD" in captured.err
 
 
 def test_prd_continue_from_custom_prd_path(

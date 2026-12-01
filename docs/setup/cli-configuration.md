@@ -70,8 +70,12 @@ Implementation: `src/cyclopsctl/console.py`, `cli._run_in_new_console`, `cli._pa
 | Phase replan limits | `[phases]` table | — | see **Phased tags** below and `docs/tasks/phases-config.md` |
 | Cloud executor | `[cloud]` table | — | see **Cloud executor (`[cloud]`)** below and `docs/runtime/cloud-executor.md` |
 | Pipeline desk | `[desk]` table | — | see `docs/setup/desk-config.md` and `docs/archive/prd-pipeline-desk.md` |
+| Per-task git commit | `[git]` table | — | see **Git automation (`[git]`)** below |
+| Parallel local agents | `[parallel]` table | — | see **Parallel agents (`[parallel]`)** below |
 
 Relative paths in TOML or CLI resolve against `project_root`. Missing or non-absolute `project_root` fails fast with `ConfigError`.
+
+When `cyclopsctl.toml` sits in the checkout you are running from and its `project_root` points somewhere else, `launch`, `run`, `doctor`, and `status` ask before rewriting that value to the folder that contains the file. Answer `y` to update it. A recorded directory that no longer exists is updated without the question when you pass `launch --yes` or `doctor --fix`. A non-interactive run without those flags stops and names both paths. An explicit `--project-root` is used as given and does not rewrite the file. A config file stored outside the checkout is left alone while the recorded directory still exists.
 
 Boolean keys (`plain`, `strict_handover`, `fresh`, `resume`, `dry_run`, `git_summary`, `require_ai_context`, `opus_enabled`, `fable_enabled`, `fix`) are parsed strictly: TOML `true`/`false`, or the strings `true/yes/on/1` and `false/no/off/0`. Anything else (`"maybe"`) raises `ConfigError` instead of silently becoming `True`. `task_backend` (or `[tasks] backend`) must be `native`; other values raise `ConfigError`.
 
@@ -138,6 +142,30 @@ Optional keys in `cyclopsctl.toml.example`:
 **Environment:** set `CYCLOPSCTL_NO_DESK=1` to disable desk integration for scripts and CI (pytest sets this in `conftest.py`). Desk-spawned children receive `CYCLOPSCTL_DESK_RUN_ID` and `CYCLOPSCTL_DESK_DIR`; those override the TTY requirement only, not platform, `dry_run`, or `auto_start`.
 
 Integration is on only when **all** hold: `win32`, not `--dry-run`, `CYCLOPSCTL_NO_DESK` unset, `desk.auto_start` true, interactive TTY (unless `CYCLOPSCTL_DESK_RUN_ID` is set). See `desk_run.is_desk_integration_on`.
+
+## Git automation (`[git]`)
+
+Per-task commits on the **main checkout** after a successful local cycle (verification, update, then commit before `done` and handover advance). Optional keys in `cyclopsctl.toml.example`:
+
+| Key | Default | Role |
+|-----|---------|------|
+| `commit_per_task` | `true` | When `false`, cyclopsctl will not create a commit after each finished local task |
+
+When `true`, cyclopsctl stages only each task's allowed `paths`, commits once, then marks the task done and advances the handover when the commit succeeds. Missing git `user.name` / `user.email`, an empty stage, or a still-red suite with `on_failure = continue` skips the commit and still finishes the task. A path breach or failed `git commit` exits **1** and leaves the task `in-progress`. Agent prompts still forbid `git commit`; cyclopsctl is the committer. Cloud cycles use a separate publish commit before a `needsRepo` agent (see [Cloud executor (`[cloud]`)](#cloud-executor-cloud) below); that path is unchanged by `commit_per_task`.
+
+`parse_git_config()` exposes `GitConfig` on `CyclopsctlConfig.git`. Unknown `[git]` keys or non-boolean `commit_per_task` values raise `ConfigError`. Detail: `docs/tasks/local-task-commit.md`, `docs/setup/git-parallel-config.md`.
+
+## Parallel agents (`[parallel]`)
+
+Multiple **non-overlapping** local implement agents in one cyclopsctl run (worktree batch). Optional keys in `cyclopsctl.toml.example`:
+
+| Key | Default | Role |
+|-----|---------|------|
+| `max_agents` | `1` | Upper bound on concurrent local agents per run |
+
+Config load accepts **`max_agents` `1`, `2`, or `3`** (default `1`). Other integers (`0`, `4`, …) raise `ConfigError`. Non-integer values and unknown `[parallel]` keys also fail config load. `parse_parallel_config()` exposes `ParallelConfig` on `CyclopsctlConfig.parallel`.
+
+With `2` or `3`, `loop.py` batches the anchor task with pending partners whose path lists do not overlap, up to `min(max_agents, cycles remaining)`. Implementation runs in per-task git worktrees; **verification, update, per-task commit, and handover advancement stay serial on the main checkout**. Cloud tasks and overlapping paths stop batch growth. Detail: `docs/tasks/local-task-batch.md`, `docs/setup/git-parallel-config.md`.
 
 ## Phased tags (`[phases]` and exit codes)
 

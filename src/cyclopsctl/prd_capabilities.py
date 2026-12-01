@@ -32,6 +32,18 @@ _PHASE_NUMBER_HEADING_RE = re.compile(
 _PHASE_NUMBER_ITEM_RE = re.compile(
     r"(?im)^[ \t]*(?:[-*+]|\d+[.)])[ \t]+phase[ \t]+\d+\b[^\n]*"
 )
+_ITERATION_HEADING_RE = re.compile(
+    r"(?im)^[ \t]{0,3}#{1,3}[ \t]+(?:Iteration|Score loop)[ \t]*$"
+)
+_ITERATION_LINE_RES = (
+    re.compile(r"(?i)\bleaderboard\b"),
+    re.compile(r"(?i)\bbest score\b"),
+    re.compile(r"(?i)\bscore loop\b"),
+    re.compile(r"(?i)until the (?:score|metric)\b"),
+    re.compile(
+        r"(?i)\b(?:maximize|maximise|minimize|minimise) the (?:score|metric)\b"
+    ),
+)
 _CLOUD_LINE_RES = (
     re.compile(r"(?i)click(?:ing)? through"),
     re.compile(r"(?i)browser (?:pass|qa|session|test|walk-?through|walkthrough)"),
@@ -56,6 +68,8 @@ class PrdCapabilityScan:
     phase_evidence: str
     cloud: bool
     cloud_evidence: str
+    iteration: bool
+    iteration_evidence: str
 
 
 @dataclass(frozen=True)
@@ -65,6 +79,7 @@ class CapabilityChoice:
     allow_phases: bool
     mark_cloud: bool
     prd_sha256: str
+    allow_iteration: bool = False
 
 
 def scan_prd_text(text: str) -> PrdCapabilityScan:
@@ -72,11 +87,14 @@ def scan_prd_text(text: str) -> PrdCapabilityScan:
     visible = _FENCE_RE.sub("", text)
     phase_evidence = _phase_evidence(visible)
     cloud_evidence = _cloud_evidence(visible)
+    iteration_evidence = _iteration_evidence(visible)
     return PrdCapabilityScan(
         phases=bool(phase_evidence),
         phase_evidence=phase_evidence,
         cloud=bool(cloud_evidence),
         cloud_evidence=cloud_evidence,
+        iteration=bool(iteration_evidence),
+        iteration_evidence=iteration_evidence,
     )
 
 
@@ -100,6 +118,21 @@ def load_capability_choice(project_root: Path, tag: str) -> CapabilityChoice | N
     return _choice_from_entry(entry, tag=tag)
 
 
+def refresh_capability_prd_hash(project_root: Path, tag: str, prd_path: Path) -> None:
+    """Point a stored choice at the PRD bytes on disk, keeping the same answers.
+
+    A warning choice rewrites one sentence after the choice was saved. The next
+    parse should not ask the phase and cloud questions again for that edit.
+    """
+    choice = load_capability_choice(project_root, tag)
+    if choice is None:
+        return
+    digest = prd_content_sha256(prd_path)
+    if choice.prd_sha256 == digest:
+        return
+    save_capability_choice(project_root, tag, replace(choice, prd_sha256=digest))
+
+
 def save_capability_choice(
     project_root: Path,
     tag: str,
@@ -115,6 +148,7 @@ def save_capability_choice(
         tags[tag] = {
             "allowPhases": choice.allow_phases,
             "markCloud": choice.mark_cloud,
+            "allowIteration": choice.allow_iteration,
             "prdSha256": choice.prd_sha256,
         }
         document["version"] = _CHOICES_VERSION
@@ -147,17 +181,18 @@ def resolve_prd_capabilities(
     tag: str,
     allow_phases: bool | None = None,
     mark_cloud: bool | None = None,
+    allow_iteration: bool | None = None,
     stdin_is_tty: bool | None = None,
     input_fn: Callable[[str], str] | None = None,
     console: Callable[[str], None] | None = None,
 ) -> CapabilityChoice:
     """Scan ``prd_path``, ask when needed, and store the choice for ``tag``.
 
-    ``allow_phases`` and ``mark_cloud`` are explicit flags. ``None`` means the
-    flag was omitted. ``--yes`` is not an input: a script never accepts a
-    detected capability unless the matching flag is set.
+    ``allow_phases``, ``mark_cloud``, and ``allow_iteration`` are explicit flags.
+    ``None`` means the flag was omitted. ``--yes`` is not an input: a script
+    never accepts a detected capability unless the matching flag is set.
 
-    A stored choice whose PRD hash still matches is reused when both flags are
+    A stored choice whose PRD hash still matches is reused when every flag is
     omitted, so a desk setup child does not ask again.
     """
     resolved = prd_path if prd_path.is_absolute() else (project_root / prd_path)
@@ -174,6 +209,7 @@ def resolve_prd_capabilities(
         and stored is not None
         and allow_phases is None
         and mark_cloud is None
+        and allow_iteration is None
     ):
         return stored
 
@@ -182,13 +218,18 @@ def resolve_prd_capabilities(
     emit = console or _default_console
     stored_phases = stored.allow_phases if stored_matches and stored is not None else None
     stored_cloud = stored.mark_cloud if stored_matches and stored is not None else None
+    stored_iteration = (
+        stored.allow_iteration if stored_matches and stored is not None else None
+    )
     if not is_tty:
         blocked = _noninteractive_blocks(
             scan,
             allow_phases=allow_phases,
             mark_cloud=mark_cloud,
+            allow_iteration=allow_iteration,
             stored_phases=stored_phases,
             stored_cloud=stored_cloud,
+            stored_iteration=stored_iteration,
         )
         if blocked:
             raise PrdCapabilityError(" ".join(blocked))
@@ -211,10 +252,20 @@ def resolve_prd_capabilities(
         kind="cloud",
         ask=ask,
     )
+    iteration_on = _decide(
+        detected=scan.iteration,
+        explicit=allow_iteration,
+        stored=stored_iteration,
+        is_tty=is_tty,
+        evidence=scan.iteration_evidence,
+        kind="iteration",
+        ask=ask,
+    )
     choice = CapabilityChoice(
         allow_phases=phases_on,
         mark_cloud=cloud_on,
         prd_sha256=digest,
+        allow_iteration=iteration_on,
     )
     save_capability_choice(project_root, tag, choice)
     if cloud_on:
@@ -226,7 +277,8 @@ def resolve_prd_capabilities(
     emit(
         "PRD capabilities: "
         f"phases {'on' if phases_on else 'off'}, "
-        f"cloud marking {marking}{execution}."
+        f"cloud marking {marking}{execution}, "
+        f"iteration {'on' if iteration_on else 'off'}."
     )
     if cloud_on:
         from cyclopsctl.cloud_executor import CLOUD_PUBLISH_WARNING
@@ -240,14 +292,18 @@ def _noninteractive_blocks(
     *,
     allow_phases: bool | None,
     mark_cloud: bool | None,
+    allow_iteration: bool | None,
     stored_phases: bool | None,
     stored_cloud: bool | None,
+    stored_iteration: bool | None,
 ) -> list[str]:
     blocked: list[str] = []
     if scan.phases and allow_phases is None and stored_phases is None:
         blocked.append(_noninteractive_message("phases", scan.phase_evidence))
     if scan.cloud and mark_cloud is None and stored_cloud is None:
         blocked.append(_noninteractive_message("cloud", scan.cloud_evidence))
+    if scan.iteration and allow_iteration is None and stored_iteration is None:
+        blocked.append(_noninteractive_message("iteration", scan.iteration_evidence))
     return blocked
 
 
@@ -282,6 +338,12 @@ def _question(kind: str, evidence: str) -> str:
             f"This PRD names phases ({evidence}). "
             "Create phase gates for this tag? [y/N]: "
         )
+    if kind == "iteration":
+        return (
+            f"This PRD describes a scored loop ({evidence}). "
+            "After the scaffold tasks, measure a command and add further tasks "
+            "from the number? [y/N]: "
+        )
     from cyclopsctl.cloud_executor import CLOUD_PUBLISH_WARNING
 
     return (
@@ -297,6 +359,11 @@ def _noninteractive_message(kind: str, evidence: str) -> str:
         return (
             f"This PRD names phases ({evidence}). "
             "Re-run with --phases to create gates, or --no-phases to parse without them."
+        )
+    if kind == "iteration":
+        return (
+            f"This PRD describes a scored loop ({evidence}). "
+            "Re-run with --iterate to create the loop, or --no-iterate to parse without it."
         )
     from cyclopsctl.cloud_executor import CLOUD_PUBLISH_WARNING
 
@@ -327,6 +394,14 @@ def _phase_evidence(text: str) -> str:
 def _cloud_evidence(text: str) -> str:
     for line in text.splitlines():
         if any(pattern.search(line) for pattern in _CLOUD_LINE_RES):
+            return _clip(line)
+    return ""
+
+
+def _iteration_evidence(text: str) -> str:
+    patterns = (_ITERATION_HEADING_RE, *_ITERATION_LINE_RES)
+    for line in text.splitlines():
+        if any(pattern.search(line) for pattern in patterns):
             return _clip(line)
     return ""
 
@@ -374,6 +449,11 @@ def _choice_from_entry(entry: dict, *, tag: str) -> CapabilityChoice:
         raise PrdCapabilityError(
             f"capability choice for tag {tag!r} has a non-boolean flag"
         )
+    raw_iteration = entry.get("allowIteration", False)
+    if not isinstance(raw_iteration, bool):
+        raise PrdCapabilityError(
+            f"capability choice for tag {tag!r} has a non-boolean flag"
+        )
     if not isinstance(digest, str) or not digest:
         raise PrdCapabilityError(
             f"capability choice for tag {tag!r} has an invalid prdSha256"
@@ -382,4 +462,5 @@ def _choice_from_entry(entry: dict, *, tag: str) -> CapabilityChoice:
         allow_phases=allow_phases,
         mark_cloud=mark_cloud,
         prd_sha256=digest,
+        allow_iteration=raw_iteration,
     )

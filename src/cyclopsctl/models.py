@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from cursor_sdk import (
@@ -73,6 +76,8 @@ class ModelCapabilities:
     grok_fast: ModelSelection | None = None
     fable_available: bool = False
     fable: ModelSelection | None = None
+    neon_available: bool = False
+    neon: ModelSelection | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +141,108 @@ def _is_disqualified_tier(*parts: str) -> bool:
     return False
 
 
+_DOTTED_VERSION_RE = re.compile(r"\d+\.\d+")
+_UNSTABLE_MARKERS = ("preview", "experimental", "beta", "alpha")
+_VERSION_MULTIPLIERS = (1_000_000, 1_000, 1)
+MODEL_GENERATIONS_REL = Path(".cyclopsctl") / "model-generations.json"
+_FAMILY_NOTICE_LABELS = {
+    "composer": "Composer",
+    "grok": "Grok",
+    "neon": "Gemini Neon",
+    "opus": "Opus",
+    "fable": "Fable",
+}
+
+
+def extract_version_tuple(text: str) -> tuple[int, ...]:
+    """Pull the highest version from a model id or display name.
+
+    ``grok-4.7`` and ``grok-4-7`` both become ``(4, 7)``. ``claude-opus-5-5``
+    becomes ``(5, 5)``. ``gemini-4-neon`` becomes ``(4,)``. Description text
+    is not a reliable source; callers should pass the id, then the display name.
+    """
+    lowered = text.lower().replace("_", "-")
+    dotted = _DOTTED_VERSION_RE.findall(lowered)
+    if dotted:
+        versions = [
+            tuple(int(part) for part in item.split("."))
+            for item in dotted
+        ]
+        return max(versions)
+
+    tokens = re.split(r"[-.\s/]+", lowered)
+    best: tuple[int, ...] = ()
+    current: list[int] = []
+
+    def consider(run: list[int]) -> None:
+        nonlocal best
+        if not run:
+            return
+        candidate = tuple(run)
+        if len(candidate) > len(best) or (
+            len(candidate) == len(best) and candidate > best
+        ):
+            best = candidate
+
+    for token in tokens:
+        if token.isdigit():
+            current.append(int(token))
+        else:
+            consider(current)
+            current = []
+    consider(current)
+    return best
+
+
+def version_rank(version: tuple[int, ...]) -> int:
+    """Encode a version so a newer generation outranks any effort bonus."""
+    if not version:
+        return 0
+    rank = 0
+    for index, part in enumerate(version[:3]):
+        rank += part * _VERSION_MULTIPLIERS[index]
+    return rank
+
+
+def generation_rank(*parts: str) -> int:
+    """Rank the first part that contains a version, then the next."""
+    for part in parts:
+        if not part:
+            continue
+        version = extract_version_tuple(part)
+        if version:
+            return version_rank(version)
+    return 0
+
+
+def format_version(version: tuple[int, ...]) -> str:
+    return ".".join(str(part) for part in version)
+
+
+def _is_unstable_name(*parts: str) -> bool:
+    blob = _normalized_text(*parts)
+    return any(marker in blob for marker in _UNSTABLE_MARKERS)
+
+
+def _prefer_stable_models(
+    models: Sequence[SDKModel],
+    matches: Callable[[SDKModel], bool],
+) -> list[SDKModel]:
+    """Drop preview/beta rows of one family when a stable row is listed."""
+    matched = [model for model in models if matches(model)]
+    stable = [
+        model
+        for model in matched
+        if not _is_unstable_name(model.id, model.display_name or "")
+    ]
+    chosen = {id(model) for model in (stable or matched)}
+    return [
+        model
+        for model in models
+        if not matches(model) or id(model) in chosen
+    ]
+
+
 def _variant_rank(model_id: str, variant: ModelVariant) -> int:
     if _params_indicate_fast(variant.params) or _context_is_max_mode(variant.params):
         return -1
@@ -154,9 +261,7 @@ def _variant_rank(model_id: str, variant: ModelVariant) -> int:
         return -1
 
     params = _param_map(variant.params)
-    score = 0
-    if "4-8" in blob or "4.8" in blob or "opus-5" in blob or "opus 5" in blob:
-        score += 20
+    score = generation_rank(model_id, variant.display_name or "")
     if params.get("thinking") in _TRUTHY_PARAM_VALUES:
         score += 30
     elif "thinking" in blob and "thinking false" not in blob:
@@ -177,9 +282,7 @@ def _model_rank(model: SDKModel) -> int:
     blob = _normalized_text(model.id, model.display_name, model.description)
     if _is_disqualified_tier(blob) or "opus" not in blob:
         return -1
-    score = 0
-    if "4-8" in blob or "4.8" in blob:
-        score += 20
+    score = generation_rank(model.id, model.display_name or "")
     if "thinking" in blob:
         score += 30
     if "high" in blob:
@@ -197,6 +300,21 @@ def _is_opus_model_blob(blob: str) -> bool:
 
 def _is_fable_model_blob(blob: str) -> bool:
     return "fable" in blob
+
+
+def _is_fable_model(model: SDKModel) -> bool:
+    return _is_fable_model_blob(
+        _normalized_text(model.id, model.display_name or "")
+    )
+
+
+def _is_opus_family_model(model: SDKModel) -> bool:
+    return "opus" in _normalized_text(model.id, model.display_name or "")
+
+
+def _is_neon_model(model: SDKModel) -> bool:
+    blob = _normalized_text(model.id, model.display_name or "")
+    return "neon" in blob and "carbon" not in blob
 
 
 _MAX_MODE_PARAM_IDS = frozenset({"max", "max_mode", "maxmode"})
@@ -360,35 +478,13 @@ def detect_opus_max(models: Sequence[SDKModel]) -> ModelSelection | None:
 
 
 def _fable_generation_score(model_id: str, blob: str) -> int:
-    """Prefer Fable 5.2, then 5.1, then Fable 5.
+    """Prefer the newest Fable generation over any older thinking bonus.
 
-    The 5.2 gap is larger than the thinking-parameter bonus so a 5.2
-    high-effort listing wins even when 5.1 is the one marked thinking.
+    Version rank is larger than the thinking-parameter bonus, so Fable 5.3
+    wins even when 5.2 is the row marked thinking. ``blob`` may include a
+    display name; the id is preferred when it already carries a version.
     """
-    model_id_l = model_id.lower()
-    if (
-        "5.2" in blob
-        or "fable 5.2" in blob
-        or "fable-5.2" in blob
-        or "fable-5-2" in blob
-        or "-5-2-" in model_id_l
-        or model_id_l.endswith("-5-2")
-        or model_id_l.endswith("-5.2")
-    ):
-        return 100
-    if (
-        "5.1" in blob
-        or "fable 5.1" in blob
-        or "fable-5.1" in blob
-        or "fable-5-1" in blob
-        or "-5-1-" in model_id_l
-        or model_id_l.endswith("-5-1")
-        or model_id_l.endswith("-5.1")
-    ):
-        return 40
-    if "5" in model_id or "fable-5" in blob or "fable 5" in blob:
-        return 20
-    return 0
+    return generation_rank(model_id) or generation_rank(blob)
 
 
 def _fable_model_rank(model: SDKModel) -> int:
@@ -443,11 +539,12 @@ def _fable_variant_rank(model_id: str, variant: ModelVariant) -> int:
 
 def detect_fable_high_thinking(models: Sequence[SDKModel]) -> ModelSelection | None:
     """
-    Pick a Fable 5.2 high-thinking preset from account model listings.
+    Pick a Fable high-thinking preset from account model listings.
 
-    Prefers 5.2, then 5.1, then Fable 5. Within a generation, prefers
+    Prefers the newest generation. Within a generation, prefers
     ``thinking=true`` + ``effort=high`` on non-Max context; excludes fast.
     """
+    models = _prefer_stable_models(models, _is_fable_model)
     best: tuple[int, ModelSelection] | None = None
 
     for model in models:
@@ -482,10 +579,12 @@ def detect_fable_high_thinking(models: Sequence[SDKModel]) -> ModelSelection | N
 
 def detect_opus_high_thinking(models: Sequence[SDKModel]) -> ModelSelection | None:
     """
-    Pick an Opus 4.8 high-thinking preset from account model listings.
+    Pick an Opus high-thinking preset from account model listings.
 
-    Prefers variant params over hardcoded ids; excludes Max Mode and fast tiers.
+    Prefers the newest Opus generation. Variant params win over hardcoded
+    ids; Max Mode and fast tiers are excluded.
     """
+    models = _prefer_stable_models(models, _is_opus_family_model)
     best: tuple[int, ModelSelection] | None = None
 
     for model in models:
@@ -525,13 +624,13 @@ def _pick_composer_variant(
     want_fast: bool,
 ) -> ModelSelection | None:
     """Pick Composer with explicit ``fast`` variant params when listed."""
+    models = _prefer_stable_models(models, _is_composer_model)
     best: tuple[int, ModelSelection] | None = None
     for model in models:
         if not _is_composer_model(model):
             continue
         model_id = model.id.lower()
-        # Prefer composer-2.5 over composer-2.
-        base = 20 if "2.5" in model_id or "2-5" in model_id else 10
+        base = generation_rank(model.id, model.display_name or "") or 10
         if model.variants:
             for variant in model.variants:
                 is_fast = _params_indicate_fast(variant.params)
@@ -602,17 +701,12 @@ def detect_composer(
 
 
 def _grok_version_rank(*parts: str) -> int:
-    """Prefer Grok 4.7, then 4.6, then 4.5."""
-    blob = _normalized_text(*parts)
-    # Version gap stays larger than the high-effort bonus so 4.7 wins
-    # even when an older Grok lists an explicit high-effort variant.
-    if "4.7" in blob or "4-7" in blob:
-        return 100
-    if "4.6" in blob or "4-6" in blob:
-        return 40
-    if "4.5" in blob or "4-5" in blob:
-        return 20
-    return 10
+    """Prefer the newest Grok generation.
+
+    The version gap stays larger than the high-effort bonus, so Grok 4.8
+    wins even when 4.7 lists an explicit high-effort variant.
+    """
+    return generation_rank(*parts)
 
 
 def _is_grok_model(model: SDKModel) -> bool:
@@ -638,6 +732,7 @@ def _pick_grok_variant(
     prefer_effort: Literal["high", "xhigh"] = "high",
 ) -> ModelSelection | None:
     """Pick Grok at the requested effort and ``fast`` flag."""
+    models = _prefer_stable_models(models, _is_grok_model)
     best: tuple[int, ModelSelection] | None = None
     for model in models:
         if not _is_grok_model(model):
@@ -729,6 +824,53 @@ def _list_cursor_models(
         raise ModelListingError(f"Cursor.models.list() failed: {exc}") from exc
 
 
+def _neon_variant_rank(model_id: str, variant: ModelVariant) -> int:
+    if _params_indicate_fast(variant.params) or _context_is_max_mode(variant.params):
+        return -1
+    blob = _normalized_text(model_id, variant.display_name or "", variant.description or "")
+    if "carbon" in blob or "neon" not in blob:
+        return -1
+    if _is_disqualified_tier(model_id, variant.display_name or "", variant.description or ""):
+        return -1
+    score = generation_rank(model_id, variant.display_name or "")
+    effort = _effort_rank(variant.params)
+    # Prefer high, the coding default. xhigh is available but spends the savings.
+    if effort == 3:
+        score += 35
+    elif effort == 2:
+        score += 15
+    elif effort >= 4:
+        score += 10
+    return score
+
+
+def detect_neon_high(models: Sequence[SDKModel]) -> ModelSelection | None:
+    """Pick the newest Gemini Neon high-effort preset. Carbon is never selected."""
+    models = _prefer_stable_models(models, _is_neon_model)
+    best: tuple[int, ModelSelection] | None = None
+    for model in models:
+        if not _is_neon_model(model):
+            continue
+        if _is_disqualified_tier(model.id, model.display_name or "", model.description or ""):
+            continue
+        base = generation_rank(model.id, model.display_name or "")
+        candidates: list[tuple[int, ModelSelection]] = []
+        for variant in model.variants:
+            rank = _neon_variant_rank(model.id, variant)
+            if rank < 0:
+                continue
+            candidates.append(
+                (rank, ModelSelection(id=model.id, params=tuple(variant.params)))
+            )
+        if not candidates:
+            candidates.append((base, ModelSelection(id=model.id)))
+        for rank, selection in candidates:
+            combined = rank + base
+            if best is None or combined > best[0]:
+                best = (combined, selection)
+    return best[1] if best else None
+
+
 def discover_model_capabilities(
     models: Sequence[SDKModel] | None = None,
     *,
@@ -737,12 +879,13 @@ def discover_model_capabilities(
     list_models: Callable[..., list[SDKModel]] | None = None,
     api_key: str | None = None,
 ) -> ModelCapabilities:
-    """Inspect Cursor models and expose Composer / Grok / Fable / Opus presets."""
+    """Inspect Cursor models and expose Composer / Grok / Neon / Fable / Opus presets."""
     if models is None:
         models = _list_cursor_models(list_models=list_models, api_key=api_key)
 
     opus = detect_opus_high_thinking(models)
     fable = detect_fable_high_thinking(models)
+    neon = detect_neon_high(models)
     composer_standard = _detect_composer_standard(models)
     composer_fast = _detect_composer_fast(models)
     grok_standard = detect_grok_standard(models)
@@ -762,6 +905,8 @@ def discover_model_capabilities(
         opus=opus,
         fable_available=fable is not None,
         fable=fable,
+        neon_available=neon is not None,
+        neon=neon,
     )
 
 
@@ -854,6 +999,18 @@ def format_models_diagnostic(inventory: ModelInventory) -> str:
         )
         lines.append("Fable route available: no")
 
+    if caps.neon_available and caps.neon is not None:
+        lines.append(
+            f"Gemini Neon high (complexity {FABLE_COMPLEXITY_MIN}-10 option): "
+            f"{_format_selection(caps.neon)}"
+        )
+        lines.append("Neon route available: yes")
+    else:
+        lines.append(
+            f"Gemini Neon high (complexity {FABLE_COMPLEXITY_MIN}-10 option): unavailable"
+        )
+        lines.append("Neon route available: no")
+
     if caps.opus_available and caps.opus is not None:
         lines.append(
             f"Opus high-thinking (optional custom rules): {_format_selection(caps.opus)}"
@@ -872,8 +1029,98 @@ def format_models_diagnostic(inventory: ModelInventory) -> str:
     lines.extend(
         [
             "",
-            "Default bands: Composer 1-5, Grok 6-8, Fable 9-10.",
+            "Default bands: Composer 1-5, Grok 6-8, advanced model 9-10.",
+            "advanced_model in [routing] is neon, opus, fable, or grok.",
+            "When advanced_model is unset, scores 9-10 stay on Fable.",
             "Set composer_tier / grok_tier (standard|fast) in [routing] or at launch.",
         ]
     )
     return "\n".join(lines)
+
+
+def _selection_version(selection: ModelSelection | None) -> tuple[int, ...] | None:
+    if selection is None:
+        return None
+    version = extract_version_tuple(selection.id)
+    return version or None
+
+
+def listed_family_versions(models: Sequence[SDKModel]) -> dict[str, tuple[int, ...]]:
+    """Newest stable version currently listed for each routing family."""
+    selections = {
+        "composer": detect_composer(models, composer_tier="standard"),
+        "grok": detect_grok(models, grok_tier="standard"),
+        "neon": detect_neon_high(models),
+        "opus": detect_opus_high_thinking(models),
+        "fable": detect_fable_high_thinking(models),
+    }
+    found: dict[str, tuple[int, ...]] = {}
+    for family, selection in selections.items():
+        version = _selection_version(selection)
+        if version is not None:
+            found[family] = version
+    return found
+
+
+def sync_model_generations(
+    project_root: Path,
+    models: Sequence[SDKModel],
+) -> list[str]:
+    """Record listed generations and return notices for versions that moved forward.
+
+    The first write is silent. A later Grok 4.8, Fable 5.3, Opus 5.6, Composer 3,
+    or Gemini Neon generation produces one line. Families the user did not pick
+    are not switched; this only reports that a newer build of a known family
+    is listed.
+    """
+    current = listed_family_versions(models)
+    path = project_root.resolve() / MODEL_GENERATIONS_REL
+    previous: dict[str, tuple[int, ...]] = {}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if isinstance(key, str) and isinstance(value, str):
+                    version = extract_version_tuple(value)
+                    if version:
+                        previous[key] = version
+
+    notices: list[str] = []
+    if previous:
+        for family, version in current.items():
+            label = _FAMILY_NOTICE_LABELS.get(family, family)
+            old = previous.get(family)
+            if old is None:
+                notices.append(f"{label} {format_version(version)} is now listed.")
+            elif version > old:
+                notices.append(
+                    f"{label} {format_version(version)} is available "
+                    f"(was {format_version(old)})."
+                )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {family: format_version(version) for family, version in current.items()}
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return notices
+
+
+def announce_model_generations(
+    project_root: Path,
+    *,
+    list_models: Callable[..., list[SDKModel]] | None = None,
+    api_key: str | None = None,
+) -> list[str]:
+    """List account models and report newer generations. Failures stay quiet."""
+    try:
+        models = _list_cursor_models(list_models=list_models, api_key=api_key)
+    except Exception:
+        logger.debug("model generation check skipped; listing failed", exc_info=True)
+        return []
+    try:
+        return sync_model_generations(project_root, models)
+    except Exception:
+        logger.debug("model generation check skipped; state write failed", exc_info=True)
+        return []

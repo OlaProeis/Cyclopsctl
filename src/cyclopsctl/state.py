@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -13,8 +15,19 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger("cyclopsctl.state")
+
 DEFAULT_STATE_FILE = Path(".cyclopsctl/state.json")
 STATE_VERSION = 1
+
+# WinError 5 ERROR_ACCESS_DENIED, WinError 32 ERROR_SHARING_VIOLATION.
+# Both show up when Defender, the indexer, or another reader holds a file
+# across the atomic rename. They are not "this path is forbidden".
+_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
+# One immediate attempt, then these delays. About two seconds total.
+_REPLACE_RETRY_DELAYS_SECONDS = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
+
+_replace_retry_sleep = time.sleep
 
 
 class RunStateStatus(str, Enum):
@@ -111,12 +124,67 @@ def resolve_state_path(value: Path | None, project_root: Path) -> Path | None:
     return candidate
 
 
-def write_atomic(path: Path, content: str) -> None:
+def is_transient_replace_lock(exc: BaseException) -> bool:
+    """True when ``exc`` is a Windows sharing lock on an atomic replace.
+
+    Every ``PermissionError`` counts: ``Path.replace`` raises that for
+    ``ERROR_ACCESS_DENIED``. An ``OSError`` counts only when its ``winerror``
+    is 5 or 32. A generic ``OSError("replace failed")`` does not.
+    """
+    if not isinstance(exc, OSError):
+        return False
+    if isinstance(exc, PermissionError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    return winerror in _TRANSIENT_REPLACE_WINERRORS
+
+
+def _replace_with_sharing_retries(
+    tmp_path: Path,
+    path: Path,
+    sleep: Callable[[float], None],
+) -> None:
+    """Rename ``tmp_path`` onto ``path``, retrying a transient sharing lock.
+
+    The temp file is already written. Retries call ``replace`` again; they
+    do not rewrite it. The original error is raised when the budget runs out
+    or the error is not a sharing lock.
+    """
+    attempts = len(_REPLACE_RETRY_DELAYS_SECONDS) + 1
+    for attempt in range(attempts):
+        try:
+            tmp_path.replace(path)
+            return
+        except OSError as exc:
+            if not is_transient_replace_lock(exc) or attempt == attempts - 1:
+                raise
+            delay = _REPLACE_RETRY_DELAYS_SECONDS[attempt]
+            logger.warning(
+                "transient file lock replacing %s: %s; retrying in %.2fs",
+                path,
+                exc,
+                delay,
+            )
+            sleep(delay)
+
+
+def write_atomic(
+    path: Path,
+    content: str,
+    *,
+    sleeper: Callable[[float], None] | None = None,
+    newline: str | None = None,
+) -> None:
     """Write ``content`` to ``path`` via a unique temp file and atomic replace.
 
     The destination is replaced in place. A failed replace leaves the previous
-    file intact and removes only the temp file.
+    file intact and removes only the temp file. A Windows sharing lock retries
+    the same temp file over a short backoff; any other error fails immediately.
+
+    ``newline`` is passed to ``open``. ``None`` keeps the platform default.
+    ``""`` writes the newlines already in ``content``.
     """
+    sleep = sleeper if sleeper is not None else _replace_retry_sleep
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -126,12 +194,15 @@ def write_atomic(path: Path, content: str) -> None:
     tmp_path = Path(tmp_name)
     owned_fd: int | None = fd
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        open_kwargs: dict[str, Any] = {"encoding": "utf-8"}
+        if newline is not None:
+            open_kwargs["newline"] = newline
+        with os.fdopen(fd, "w", **open_kwargs) as handle:
             owned_fd = None
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        tmp_path.replace(path)
+        _replace_with_sharing_retries(tmp_path, path, sleep)
     except Exception:
         if owned_fd is not None:
             os.close(owned_fd)
@@ -414,7 +485,19 @@ class RunStateTracker:
             gate_id=_optional_str(gate_id),
             replan_kind=_optional_str(replan_kind),
         )
-        write_state(self.path, state)
+        try:
+            write_state(self.path, state)
+        except OSError as exc:
+            if not is_transient_replace_lock(exc):
+                raise
+            # state.json is crash-recovery bookkeeping. The next persist
+            # writes a full snapshot, so a skipped one must not abort the run.
+            logger.warning(
+                "skipped run-state snapshot for %s after a sharing lock: %s",
+                self.path,
+                exc,
+            )
+            return
         self._current = state
 
     def mark_completed(self) -> None:
@@ -474,6 +557,7 @@ __all__ = [
     "clear_state",
     "default_state_path",
     "format_state_summary",
+    "is_transient_replace_lock",
     "process_is_alive",
     "read_state",
     "recover_stale_running_state",

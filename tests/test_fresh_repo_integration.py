@@ -148,7 +148,7 @@ def test_fresh_repo_init_launch_chain_mocked(
         "cyclopsctl.cli._run_command",
         side_effect=fake_run_command,
     ):
-        init_code = main(["init", "--project-root", str(smoke_repo)])
+        init_code = main(["init", "--yes", "--project-root", str(smoke_repo)])
         assert init_code == 0
 
         launch_code = main(

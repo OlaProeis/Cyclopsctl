@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from cyclopsctl.config import CyclopsctlConfig
-from cyclopsctl.state import write_atomic
+from cyclopsctl.state import is_transient_replace_lock, write_atomic
 from cyclopsctl.tasks.lock import release_lock, task_store_lock, try_lock
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,7 @@ ResultOutcome = Literal[
     "stopped",
     "failed",
     "host_pressure",
+    "sharing_lock",
 ]
 
 _OPERATOR_EXIT_CODES = frozenset({3, 4, 5, 6})
@@ -249,6 +250,12 @@ def map_run_command_result(
                 type(exception).__name__,
                 str(exception),
             )
+        if is_transient_replace_lock(exception):
+            return (
+                "sharing_lock",
+                type(exception).__name__,
+                str(exception),
+            )
     if exit_code == _INTERRUPT_EXIT_CODE:
         return "stopped", "", ""
     if exit_code == 0:
@@ -283,6 +290,7 @@ def run_with_result(
     try:
         exit_code = fn(**kwargs)
     except BaseException as exc:
+        logger.exception("cyclopsctl run ended with an exception")
         caught = exc
         exit_code = _exit_code_for_exception(exc)
 

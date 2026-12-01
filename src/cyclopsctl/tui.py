@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import textwrap
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TextIO
 
 from rich.console import Console, Group, RenderableType
-from rich.live import Live
+from rich.control import Control
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn
+from rich.segment import ControlType, Segment, Segments
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
@@ -1033,6 +1037,426 @@ def use_rich_display(*, plain: bool = False) -> bool:
     return not plain and sys.stderr.isatty()
 
 
+def _line_signature(
+    line: list[Segment],
+) -> tuple[tuple[str, Style | None, tuple[Any, ...] | None], ...]:
+    """Identity of one rendered line, ignoring object identity."""
+    signature: list[tuple[str, Style | None, tuple[Any, ...] | None]] = []
+    for text, style, control in line:
+        if text == "\n":
+            continue
+        control_key = None if not control else tuple(control)
+        signature.append((text, style, control_key))
+    return tuple(signature)
+
+
+def _frames_equal(previous: list[list[Segment]], current: list[list[Segment]]) -> bool:
+    if len(previous) != len(current):
+        return False
+    return all(
+        _line_signature(before) == _line_signature(after)
+        for before, after in zip(previous, current)
+    )
+
+
+def _rows_to_update(
+    previous: list[list[Segment]] | None,
+    current: list[list[Segment]],
+) -> list[tuple[int, list[Segment]]]:
+    """Line indexes whose text changed, plus rows to blank when the panel shrinks."""
+    old = previous or []
+    rows: list[tuple[int, list[Segment]]] = []
+    for index in range(max(len(old), len(current))):
+        if index >= len(current):
+            rows.append((index, []))
+        elif index >= len(old) or _line_signature(old[index]) != _line_signature(
+            current[index]
+        ):
+            rows.append((index, current[index]))
+    return rows
+
+
+def _visible_segments(line: list[Segment]) -> list[Segment]:
+    return [segment for segment in line if segment.text != "\n"]
+
+
+def _ansi_place_line(row: int, line: list[Segment]) -> list[Segment]:
+    """Jump to a screen row, clear that row, and write it.
+
+    Relative cursor-up is not usable here. The legacy Windows console treats
+    "move up N" as a single cell, so a refresh walked off the panel and left
+    the middle blank while the same text was painted at the top and bottom.
+    """
+    placed = [
+        Control((ControlType.CURSOR_MOVE_TO, 0, row)).segment,
+        Control((ControlType.ERASE_IN_LINE, 2)).segment,
+    ]
+    placed.extend(_visible_segments(line))
+    return placed
+
+
+def _enable_windows_vt(console: Console) -> None:
+    """Turn on VT processing so absolute cursor moves reach the console.
+
+    A stock ``python.exe`` console leaves VT off. Rich then uses its legacy
+    cursor API, which moves up only one cell no matter the requested count.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetConsoleMode.restype = wintypes.BOOL
+        kernel.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.SetConsoleMode.restype = wintypes.BOOL
+        kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel.GetStdHandle.restype = wintypes.HANDLE
+        handles: list[int] = []
+        try:
+            handles.append(msvcrt.get_osfhandle(console.file.fileno()))
+        except (OSError, AttributeError, ValueError):
+            pass
+        for standard in (-11, -12):
+            handle = kernel.GetStdHandle(standard)
+            if handle:
+                handles.append(int(handle))
+        enabled = False
+        for handle in handles:
+            mode = wintypes.DWORD()
+            if not kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                continue
+            if kernel.SetConsoleMode(handle, mode.value | 0x0004):
+                enabled = True
+        if enabled:
+            console.legacy_windows = False
+    except (OSError, AttributeError, ValueError):
+        return
+
+
+def _crop_plain(text: str, width: int) -> str:
+    cropped = Text(text)
+    cropped.truncate(max(1, width), overflow="crop")
+    return cropped.plain
+
+
+class _LineRedirect(io.TextIOBase):
+    """Buffer stdout/stderr and keep the latest line on the dashboard."""
+
+    def __init__(self, display: "DashboardDisplay", underlying: TextIO) -> None:
+        self._display = display
+        self._underlying = underlying
+        self._buffer: list[str] = []
+
+    @property
+    def rich_proxied_file(self) -> TextIO:
+        return self._underlying
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        if not isinstance(text, str):
+            raise TypeError(f"write() argument must be str, not {type(text).__name__}")
+        written = len(text)
+        if not text:
+            return 0
+        buffer = self._buffer
+        lines: list[str] = []
+        while text:
+            line, newline, text = text.partition("\n")
+            if newline:
+                lines.append("".join(buffer) + line)
+                buffer.clear()
+            else:
+                buffer.append(line)
+                break
+        if lines:
+            self._display.inject_above("\n".join(lines))
+        return written
+
+    def flush(self) -> None:
+        if not self._buffer:
+            return
+        pending = "".join(self._buffer)
+        self._buffer.clear()
+        self._display.inject_above(pending)
+
+    def fileno(self) -> int:
+        return self._underlying.fileno()
+
+    def isatty(self) -> bool:
+        return self._underlying.isatty()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._underlying, name)
+
+
+class _DashboardRefreshThread(threading.Thread):
+    """Tick the dashboard so seconds counters move while the agent is quiet."""
+
+    def __init__(self, display: "DashboardDisplay", refresh_per_second: float) -> None:
+        super().__init__(name="cyclopsctl-dashboard", daemon=True)
+        self._display = display
+        self._interval = 1.0 / refresh_per_second
+        self._done = threading.Event()
+
+    def request_stop(self) -> None:
+        self._done.set()
+
+    def run(self) -> None:
+        while not self._done.wait(self._interval):
+            try:
+                self._display.refresh()
+            except Exception:
+                self._done.set()
+                return
+
+
+class DashboardDisplay:
+    """In-place dashboard that rewrites a line only when that line changed.
+
+    ``rich.live.Live`` erases the whole region on every refresh. The seconds
+    counters need a tick, but the rest of the panel does not, and an identical
+    frame does not need to be written at all.
+    """
+
+    def __init__(
+        self,
+        *,
+        console: Console,
+        get_renderable: Callable[[], RenderableType],
+        refresh_per_second: float = HEARTBEAT_REFRESH_PER_SECOND,
+        redirect_stdio: bool = True,
+    ) -> None:
+        self._console = console
+        self._get_renderable = get_renderable
+        self._refresh_per_second = refresh_per_second
+        self._redirect_stdio = redirect_stdio
+        self._lock = threading.RLock()
+        self._lines: list[list[Segment]] | None = None
+        self._started = False
+        self._thread: _DashboardRefreshThread | None = None
+        self._saved_stdout: TextIO | None = None
+        self._saved_stderr: TextIO | None = None
+        self._note = ""
+
+    def __enter__(self) -> "DashboardDisplay":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            if self._redirect_stdio:
+                self._install_proxies()
+        try:
+            _enable_windows_vt(self._console)
+            self._console.show_cursor(False)
+            self.refresh()
+            if self._refresh_per_second > 0:
+                thread = _DashboardRefreshThread(self, self._refresh_per_second)
+                self._thread = thread
+                thread.start()
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        with self._lock:
+            if not self._started:
+                return
+            self._started = False
+            thread = self._thread
+            self._thread = None
+        try:
+            if thread is not None:
+                thread.request_stop()
+                if thread is not threading.current_thread():
+                    thread.join(timeout=2)
+        finally:
+            try:
+                self._flush_proxies()
+            finally:
+                with self._lock:
+                    self._restore_proxies()
+                self._console.show_cursor(True)
+
+    def refresh(self) -> None:
+        """Redraw changed lines. No terminal write when the frame is unchanged."""
+        with self._lock:
+            if not self._started:
+                return
+            self._repaint()
+
+    def inject_above(self, text: str) -> None:
+        """Keep the latest external print as the last dashboard row."""
+        with self._lock:
+            message_lines = _message_lines(text)
+            if not message_lines:
+                return
+            if not self._started:
+                payload = text if text.endswith("\n") else text + "\n"
+                self._console.file.write(payload)
+                self._console.file.flush()
+                return
+            width = max(1, self._console.width - 1)
+            self._note = _crop_plain(message_lines[-1], width)
+            self._repaint()
+
+    def _repaint(self) -> None:
+        lines = self._render_lines()
+        previous = self._lines
+        if previous is not None and _frames_equal(previous, lines):
+            return
+        rows = _rows_to_update(previous, lines)
+        if self._console.legacy_windows:
+            self._repaint_legacy(previous is None, rows)
+        else:
+            self._repaint_ansi(previous is None, rows)
+        self._lines = lines
+
+    def _repaint_ansi(self, first: bool, rows: list[tuple[int, list[Segment]]]) -> None:
+        segments: list[Segment] = []
+        if first:
+            segments.append(Control(ControlType.CLEAR).segment)
+            segments.append(Control(ControlType.HOME).segment)
+        for row, line in rows:
+            segments.extend(_ansi_place_line(row, line))
+        self._write(segments)
+
+    def _repaint_legacy(self, first: bool, rows: list[tuple[int, list[Segment]]]) -> None:
+        """Place rows with the console API when VT cursor codes are unavailable."""
+        try:
+            from rich._win32_console import (
+                GetConsoleScreenBufferInfo,
+                GetStdHandle,
+                LegacyWindowsTerm,
+                WindowsCoordinates,
+            )
+        except (ImportError, OSError):
+            self._repaint_ansi(first, rows)
+            return
+        try:
+            term = LegacyWindowsTerm(self._console.file)
+            handle = GetStdHandle()
+            info = GetConsoleScreenBufferInfo(handle)
+        except (OSError, ValueError):
+            self._repaint_ansi(first, rows)
+            return
+        top = int(info.srWindow.Top)
+        if first:
+            height = int(info.srWindow.Bottom) - top + 1
+            width = int(info.dwSize.X)
+            from rich._win32_console import FillConsoleOutputAttribute, FillConsoleOutputCharacter
+
+            origin = WindowsCoordinates(row=top, col=0)
+            FillConsoleOutputCharacter(handle, " ", width * height, origin)
+            FillConsoleOutputAttribute(handle, int(info.wAttributes), width * height, origin)
+        for row, line in rows:
+            term.move_cursor_to(WindowsCoordinates(row=top + row, col=0))
+            term.erase_line()
+            term.move_cursor_to(WindowsCoordinates(row=top + row, col=0))
+            self._write(_visible_segments(line))
+
+    def _render_lines(self) -> list[list[Segment]]:
+        # One column short of the terminal so a full line cannot wrap and
+        # push the cursor onto the next row.
+        width = max(1, self._console.width - 1)
+        options = self._console.options.update(width=width)
+        renderable: RenderableType = self._get_renderable()
+        if self._note:
+            renderable = Group(renderable, Text(self._note, style="dim"))
+        lines = self._console.render_lines(
+            renderable,
+            options,
+            pad=False,
+            new_lines=False,
+        )
+        max_height = max(1, self._console.height - 1)
+        if len(lines) > max_height:
+            lines = lines[: max_height - 1]
+            lines.append([Segment("…", Style(dim=True))])
+        return lines
+
+    def _insert_messages(self, message_lines: list[str]) -> None:
+        height = len(self._lines or [])
+        segments = _cursor_to_first_line(height)
+        segments.append(Segment(f"\x1b[{len(message_lines)}L"))
+        for line in message_lines:
+            segments.append(Segment(line))
+            segments.append(Segment.line())
+        if height > 1:
+            segments.append(Control((ControlType.CURSOR_DOWN, height - 1)).segment)
+        self._write(segments)
+
+    def _rewrite_below_messages(self, message_lines: list[str]) -> None:
+        """Legacy consoles have no insert-line. Rewrite once, then track again."""
+        height = len(self._lines or [])
+        segments = _cursor_to_first_line(height)
+        for index in range(height):
+            segments.extend(_paint_line_segments([]))
+            if index + 1 < height:
+                segments.append(Control((ControlType.CURSOR_DOWN, 1)).segment)
+        if height > 1:
+            segments.append(Control((ControlType.CURSOR_UP, height - 1)).segment)
+        for line in message_lines:
+            segments.append(Segment(line))
+            segments.append(Segment.line())
+        if self._lines:
+            segments.extend(_initial_segments(self._lines))
+        self._write(segments)
+
+    def _write(self, segments: list[Segment]) -> None:
+        if not segments:
+            return
+        self._console.print(
+            Segments(segments),
+            end="",
+            crop=False,
+            soft_wrap=True,
+            overflow="ignore",
+        )
+
+    def _flush_proxies(self) -> None:
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, _LineRedirect) and stream._display is self:
+                stream.flush()
+
+    def _install_proxies(self) -> None:
+        if self._saved_stdout is not None or self._saved_stderr is not None:
+            return
+        self._saved_stdout = sys.stdout
+        self._saved_stderr = sys.stderr
+        sys.stdout = _LineRedirect(self, sys.stdout)  # type: ignore[assignment]
+        sys.stderr = _LineRedirect(self, sys.stderr)  # type: ignore[assignment]
+
+    def _restore_proxies(self) -> None:
+        if self._saved_stdout is not None:
+            sys.stdout = self._saved_stdout
+            self._saved_stdout = None
+        if self._saved_stderr is not None:
+            sys.stderr = self._saved_stderr
+            self._saved_stderr = None
+
+
+def _message_lines(text: str) -> list[str]:
+    if text == "":
+        return []
+    lines = text.splitlines()
+    if not lines:
+        return [""]
+    return lines
+
+
 @contextmanager
 def managed_cycle_display(
     *,
@@ -1040,7 +1464,7 @@ def managed_cycle_display(
     jsonl_path: Path | None = None,
     interrupt: RunInterruptController | None = None,
 ) -> Iterator[CycleLogger]:
-    """Yield a cycle logger, optionally wrapped in a Rich Live display."""
+    """Yield a cycle logger, optionally wrapped in the live dashboard."""
     if plain or not sys.stderr.isatty():
         yield CycleLogger(jsonl_path=jsonl_path)
         return
@@ -1048,7 +1472,7 @@ def managed_cycle_display(
     state = RunDashboardState()
     console = Console(stderr=True)
     rich_logger = RichCycleLogger(state=state, jsonl_path=jsonl_path)
-    live: Live | None = None
+    live: DashboardDisplay | None = None
     live_stopped = False
 
     def stop_live() -> None:
@@ -1065,18 +1489,19 @@ def managed_cycle_display(
         interrupt.add_callback(stop_live)
 
     def dashboard_renderable() -> RenderableType:
+        # Match DashboardDisplay, which renders one column short of the
+        # terminal so a full-width line cannot wrap the cursor down.
+        width = max(1, console.width - 1)
         return render_dashboard(
             state,
-            console_width=console.size.width,
+            console_width=width,
             now=time.monotonic(),
         )
 
-    with Live(
+    with DashboardDisplay(
         console=console,
         get_renderable=dashboard_renderable,
-        auto_refresh=True,
         refresh_per_second=HEARTBEAT_REFRESH_PER_SECOND,
-        transient=False,
     ) as live_ctx:
         live = live_ctx
         rich_logger.on_update = live_ctx.refresh
@@ -1310,10 +1735,14 @@ def render_launch_overview(status: object) -> RenderableType:
         overview.add_row("Profiles", ", ".join(status.profile_names))
     overview.add_row("Composer tier", getattr(status, "default_composer_tier", "standard"))
     overview.add_row("Grok tier", getattr(status, "default_grok_tier", "standard"))
-    overview.add_row(
-        "Fable enabled",
-        "yes" if getattr(status, "default_fable_enabled", True) else "no",
-    )
+    advanced = getattr(status, "default_advanced_model", "") or ""
+    if advanced:
+        overview.add_row("Advanced model", advanced)
+    else:
+        overview.add_row(
+            "Fable enabled",
+            "yes" if getattr(status, "default_fable_enabled", True) else "no",
+        )
     if status.handover_task_id is not None:
         overview.add_row("Handover task", str(status.handover_task_id))
     else:
@@ -1360,8 +1789,12 @@ def format_launch_overview_plain(status: object) -> str:
         lines.append(f"Profiles: {', '.join(profile_names)}")
     lines.append(f"Composer tier: {getattr(status, 'default_composer_tier', 'standard')}")
     lines.append(f"Grok tier: {getattr(status, 'default_grok_tier', 'standard')}")
-    fable_enabled = getattr(status, "default_fable_enabled", True)
-    lines.append(f"Fable enabled: {'yes' if fable_enabled else 'no'}")
+    advanced = getattr(status, "default_advanced_model", "") or ""
+    if advanced:
+        lines.append(f"Advanced model: {advanced}")
+    else:
+        fable_enabled = getattr(status, "default_fable_enabled", True)
+        lines.append(f"Fable enabled: {'yes' if fable_enabled else 'no'}")
     if status.handover_task_id is not None:
         lines.append(f"Handover task ID: {status.handover_task_id}")
     if status.next_task is not None and status.next_task.found and status.next_task.task is not None:

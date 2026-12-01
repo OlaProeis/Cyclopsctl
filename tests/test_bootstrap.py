@@ -196,6 +196,32 @@ def test_render_synced_handover_contains_required_sections():
     assert "Composer 2.5" in text
     assert "Context7 MCP" in text
     assert "cyclopsctl tasks" in text
+    assert "### Paths" not in text
+
+
+def test_render_synced_handover_lists_task_paths():
+    task = TaskShowDetail(
+        task_id="4",
+        title="Publish tracks",
+        description="Collector HTTP.",
+        details="Add the service.",
+        test_strategy="cargo test -p radar-collector",
+        priority="high",
+        dependencies=("3",),
+        status="pending",
+        complexity=7,
+        paths=("services/radar-collector/src/lib.rs",),
+    )
+    text = render_synced_handover(
+        task=task,
+        project_name="Sample Project",
+        project_root=Path("G:/repo"),
+        tech_stack="Rust",
+        branch="main",
+    )
+    assert "### Paths" in text
+    assert "`services/radar-collector/src/lib.rs`" in text
+    assert "sent back to that task" in text
 
 
 def test_render_synced_handover_empty_queue_uses_task_id_zero():

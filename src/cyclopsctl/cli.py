@@ -39,7 +39,12 @@ from cyclopsctl.console import (
 from cyclopsctl.doctor import run_doctor
 from cyclopsctl.launcher import LaunchAction, run_launch
 from cyclopsctl.env import EnvLoadError, load_project_env
-from cyclopsctl.errors import INTERRUPT_EXIT_CODE, KNOWN_RUN_ERRORS, exit_code_for
+from cyclopsctl.errors import (
+    INTERRUPT_EXIT_CODE,
+    KNOWN_RUN_ERRORS,
+    PARSE_CANCELLED_EXIT_CODE,
+    exit_code_for,
+)
 from cyclopsctl.interrupt import RunInterruptController, RunInterruptedError
 from cyclopsctl.logging import CycleLogger, log_error
 from cyclopsctl.loop import RunLoopResult, run_cycles
@@ -533,8 +538,8 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="MODEL",
         help=(
             "Bootstrap AI preset when launch parses a changed PRD: "
-            "auto, composer, sonnet, grok, fable-high-thinking, opus-high-thinking, "
-            "sonnet-max, opus-max, or explicit Cursor model id"
+            "grok (default), neon, opus-high-thinking, fable-high-thinking, "
+            "composer, or an explicit Cursor model id"
         ),
     )
     launch_parser.add_argument(
@@ -561,7 +566,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--yes",
         "-y",
         action="store_true",
-        help="Skip confirmation when launching with explicit flags",
+        help=(
+            "Skip confirmation when launching with explicit flags. "
+            "Also updates project_root when that directory no longer exists"
+        ),
     )
     _add_prd_capability_arguments(launch_parser)
 
@@ -576,7 +584,10 @@ def _build_parser() -> argparse.ArgumentParser:
         doctor_parser.add_argument(
             "--fix",
             action="store_true",
-            help="Apply safe auto-fixes (e.g. stub .env) for fixable failures",
+            help=(
+                "Apply safe auto-fixes (e.g. stub .env, a project_root whose "
+                "directory is gone) for fixable failures"
+            ),
         )
 
     status_parser = subparsers.add_parser(
@@ -662,6 +673,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="AI context file path used for handover environment defaults",
     )
+    bootstrap_parser.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Leave vagueness warnings as written without asking, and skip other confirmations",
+    )
     _add_prd_capability_arguments(bootstrap_parser)
 
     analyze_parser = subparsers.add_parser(
@@ -733,7 +750,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--from-prd",
         type=Path,
         metavar="PATH",
-        help="PRD file path when prd.md is absent or non-default (default: prd.md)",
+        help="PRD file to parse (default: prd.md). Same as --prd.",
+    )
+    init_parser.add_argument(
+        "--prd",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Alias of --from-prd.",
     )
     init_parser.add_argument(
         "--attach",
@@ -751,8 +775,8 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="MODEL",
         help=(
             "Bootstrap AI preset for PRD parse and complexity analysis: "
-            "auto, composer, sonnet, grok, fable-high-thinking, opus-high-thinking, "
-            "sonnet-max, opus-max, or explicit Cursor model id"
+            "grok (default), neon, opus-high-thinking, fable-high-thinking, "
+            "composer, or an explicit Cursor model id"
         ),
     )
     init_parser.add_argument(
@@ -798,6 +822,13 @@ def _parse_args(
         if isinstance(code, int):
             return None, code
         return None, 2
+
+
+def _exit_parse_cancelled() -> int:
+    from cyclopsctl.tasks.parse_prd import PARSE_CANCELLED_USER_MESSAGE
+
+    print(PARSE_CANCELLED_USER_MESSAGE, file=sys.stderr)
+    return PARSE_CANCELLED_EXIT_CODE
 
 
 def _log_and_exit(exc: BaseException, *, message: str, **context: object) -> int:
@@ -1485,6 +1516,7 @@ def _launch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             plain=True if args.plain else None,
             state_file=args.state_file,
             history_file=args.history_file,
+            assume_yes=bool(args.yes),
         )
     except ConfigError as exc:
         return _log_and_exit(exc, message="Configuration failed")
@@ -1601,6 +1633,7 @@ def _doctor_command(args: argparse.Namespace) -> int:
             tag=args.tag,
             plain=True if args.plain else None,
             fix=True if args.fix else None,
+            assume_yes=bool(args.fix),
         )
     except ConfigError as exc:
         return _log_and_exit(exc, message="Configuration failed")
@@ -1647,6 +1680,8 @@ def _analyze_complexity_command(args: argparse.Namespace) -> int:
 
 
 def _bootstrap_command(args: argparse.Namespace) -> int:
+    from cyclopsctl.tasks.parse_prd import ParseCancelled
+
     try:
         config = resolve_bootstrap_config(
             project_root=args.project_root,
@@ -1666,6 +1701,7 @@ def _bootstrap_command(args: argparse.Namespace) -> int:
             test_cmd=args.test_cmd,
             allow_phases=args.allow_phases,
             mark_cloud=args.mark_cloud,
+            assume_yes=bool(args.yes),
         )
     except BootstrapError as exc:
         return _log_and_exit(exc, message="Bootstrap configuration failed")
@@ -1681,6 +1717,8 @@ def _bootstrap_command(args: argparse.Namespace) -> int:
             result = run_bootstrap(config)
     except SdkBridgeError as exc:
         return _log_and_exit(exc, message="Cursor SDK bridge startup failed")
+    except ParseCancelled:
+        return _exit_parse_cancelled()
     except BootstrapError as exc:
         return _log_and_exit(exc, message="Bootstrap pipeline failed")
 
@@ -1711,11 +1749,12 @@ def _init_command(args: argparse.Namespace) -> int:
         resolve_project_setup_config,
         run_project_setup,
     )
+    from cyclopsctl.tasks.parse_prd import ParseCancelled
 
     try:
         config = resolve_project_setup_config(
             project_root=args.project_root,
-            prd_path=args.from_prd,
+            prd_path=args.from_prd if args.from_prd is not None else getattr(args, "prd", None),
             config_path=args.config,
             profile=args.profile,
             skip_templates=args.skip_templates,
@@ -1750,6 +1789,8 @@ def _init_command(args: argparse.Namespace) -> int:
             result = run_project_setup(config)
     except SdkBridgeError as exc:
         return _log_and_exit(exc, message="Cursor SDK bridge startup failed")
+    except ParseCancelled:
+        return _exit_parse_cancelled()
     except ProjectSetupError as exc:
         return _log_and_exit(exc, message="Init setup failed")
 

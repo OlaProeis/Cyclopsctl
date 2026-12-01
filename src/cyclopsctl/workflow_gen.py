@@ -37,6 +37,14 @@ CYCLOPSCTL_SET_STATUS_RE = re.compile(
     r"\bcyclopsctl\s+tasks\s+set-status\b",
     re.IGNORECASE,
 )
+_UPDATE_PROHIBITION_RE = re.compile(
+    r"\b(do not|must not|don't|did not)\b",
+    re.IGNORECASE,
+)
+_UPDATE_OWNERSHIP_HEADING_RE = re.compile(
+    r"cyclopsctl owns status and commits",
+    re.IGNORECASE,
+)
 
 GENERIC_STUB_MAP: dict[str, str] = {
     "ai-context.md": "ai-context.md",
@@ -541,6 +549,44 @@ def _line_mentions_test_command(line: str) -> bool:
     return False
 
 
+def update_prompt_release_note_gaps(content: str) -> tuple[str, ...]:
+    """Reasons an update prompt predates changelog and README bookkeeping.
+
+    The update phase appends ``CHANGELOG.md`` after every task and edits
+    ``README.md`` only when user-facing behavior changed. Older prompts omit
+    both, so launch refresh replaces them from the current template.
+    """
+    reasons: list[str] = []
+    if "CHANGELOG.md" not in content:
+        reasons.append(
+            "does not tell the update phase to append CHANGELOG.md after each task"
+        )
+    if "README.md" not in content:
+        reasons.append(
+            "does not tell the update phase when to update README.md"
+        )
+    return tuple(reasons)
+
+
+def _update_line_is_prohibition(line: str) -> bool:
+    """True when a line mentioning set-status is telling the agent not to run it."""
+    plain = re.sub(r"[*_`]", "", line)
+    return bool(_UPDATE_PROHIBITION_RE.search(plain))
+
+
+def update_prompt_tells_agent_set_status(content: str) -> bool:
+    """True when the update prompt instructs the agent to run ``tasks set-status``."""
+    if not CYCLOPSCTL_SET_STATUS_RE.search(content):
+        return False
+    for raw_line in content.splitlines():
+        if not CYCLOPSCTL_SET_STATUS_RE.search(raw_line):
+            continue
+        if _update_line_is_prohibition(raw_line):
+            continue
+        return True
+    return False
+
+
 def update_prompt_runs_tests(content: str) -> bool:
     """Return True when an update prompt tells the agent to run a test command.
 
@@ -646,8 +692,16 @@ def workflow_file_staleness_reasons(content: str, relative_path: str) -> tuple[s
     elif relative_path == "update-handover-prompt.md":
         if not CYCLOPSCTL_TASKS_RE.search(content):
             reasons.append("missing cyclopsctl tasks CLI references")
-        if not CYCLOPSCTL_SET_STATUS_RE.search(content):
-            reasons.append("missing cyclopsctl tasks set-status command")
+        if update_prompt_tells_agent_set_status(content):
+            reasons.append(
+                "tells the agent to run cyclopsctl tasks set-status "
+                "(cyclopsctl sets status after the commit step)"
+            )
+        if not _UPDATE_OWNERSHIP_HEADING_RE.search(content):
+            reasons.append(
+                "missing cyclopsctl ownership of status and commits "
+                "(update agents must not run set-status or git commit)"
+            )
         if "lowest numeric" in content.lower():
             reasons.append(
                 "selects the lowest numeric task id instead of cyclopsctl tasks next"
@@ -657,6 +711,7 @@ def workflow_file_staleness_reasons(content: str, relative_path: str) -> tuple[s
                 "runs the test suite in the update phase (tests belong to "
                 "implementation only; the update phase has a short time budget)"
             )
+        reasons.extend(update_prompt_release_note_gaps(content))
     elif relative_path == "current-handover-prompt.md":
         return tuple(reasons)
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import sys
+import threading
 import re
 from pathlib import Path
 
@@ -10,7 +13,8 @@ from unittest.mock import MagicMock
 
 from rich.console import Console
 
-from cyclopsctl.desk_queue import QueueFile, Row, load_queue, save_queue
+from cyclopsctl import desk_tui as desk_tui_mod
+from cyclopsctl.desk_queue import ManualRun, QueueFile, Row, load_queue, save_queue
 from cyclopsctl.desk_tui import (
     CURSOR_ROW_STYLE,
     DeskSupervisorCallbacks,
@@ -131,6 +135,43 @@ def test_footer_key_hints(tmp_path: Path) -> None:
         "close phase window",
     ):
         assert hint in flat
+
+
+def test_reprint_loop_draws_the_queue_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, QueueFile())
+
+    leaked = io.StringIO()
+    shown = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", leaked)
+    monkeypatch.setattr(desk_tui_mod, "_clear_console", lambda: None)
+    monkeypatch.setattr(desk_tui_mod, "_hide_console_cursor", lambda: None)
+
+    console = Console(file=shown, width=80, force_terminal=True, highlight=False)
+    tui = DeskTUI(
+        desk_dir,
+        tmp_path,
+        supervisor_callbacks={},
+        console=console,
+        sleep_fn=lambda _seconds: None,
+        read_key=lambda: None,
+    )
+    stop = threading.Event()
+    paints = {"n": 0}
+    original = tui._picture
+
+    def picture(renderable: object) -> str:
+        paints["n"] += 1
+        if paints["n"] >= 3:
+            stop.set()
+        return original(renderable)
+
+    tui._picture = picture
+    tui._run_reprint_loop(stop)
+
+    assert leaked.getvalue() == ""
+    assert shown.getvalue().count("pipeline desk") == 1
 
 
 def test_redraw_picks_up_queue_change(tmp_path: Path) -> None:
@@ -411,7 +452,6 @@ def test_add_row_valid_sequence_calls_callback(tmp_path: Path) -> None:
             "phase-nine",
             "standard",
             "fast",
-            "y",
             "5",
         ]
     )
@@ -445,7 +485,6 @@ def test_add_row_invalid_prd_reprompts(tmp_path: Path) -> None:
             "missing.md",
             "docs/sample-prd.md",
             "phase-nine",
-            "",
             "",
             "",
             "5",
@@ -567,7 +606,6 @@ def test_add_row_cycles_rejects_invalid_accepts_all_and_five(tmp_path: Path) -> 
             "phase-nine",
             "",
             "",
-            "",
             "abc",
             "0",
             "all",
@@ -591,7 +629,6 @@ def test_add_row_cycles_rejects_invalid_accepts_all_and_five(tmp_path: Path) -> 
         [
             "docs/sample-prd.md",
             "phase-nine-b",
-            "",
             "",
             "",
             "5",
@@ -628,3 +665,75 @@ def test_add_row_ctrl_c_does_not_call_add_row(tmp_path: Path) -> None:
     live.stop.assert_called_once()
     live.start.assert_called_once()
     assert tui.last_renderable is not None
+
+
+def _manual(run_id: str, status: str = "running") -> ManualRun:
+    return ManualRun(
+        run_id=run_id,
+        argv=["run", "--cycles", "3"],
+        cwd=".",
+        tag="phase-9",
+        cycles_requested=3,
+        done_at_start=0,
+        restarts_used=0,
+        status=status,  # type: ignore[arg-type]
+        last_event="cycle 1/3 · implementation",
+    )
+
+
+def test_empty_queue_shows_the_running_launch(tmp_path: Path) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    run_id = "ab" * 16
+    save_queue(desk_dir, QueueFile(manual_runs=[_manual(run_id)]))
+
+    _tui, console = _desk_tui(desk_dir, tmp_path)
+    _tui.redraw()
+    text = console.export_text()
+    assert "phase-9" in text
+    assert "running" in text
+    assert "cycle 1/3" in text
+    assert "The launch in progress is listed below." in text
+    assert "Press a to add one." not in text
+
+
+def test_stop_key_stops_a_launch_when_no_phase_is_live(tmp_path: Path) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    run_id = "cd" * 16
+    save_queue(
+        desk_dir,
+        QueueFile(
+            rows=[_row(row_id="row-a", title="alpha", status="queued")],
+            manual_runs=[_manual(run_id)],
+        ),
+    )
+    stop_current = MagicMock()
+    tui = _tui_with_keys(
+        desk_dir,
+        tmp_path,
+        ["x", None],
+        callbacks=DeskSupervisorCallbacks(stop_current=stop_current),
+    )
+    tui.tick()
+    stop_current.assert_called_once_with(run_id)
+
+
+def test_busy_message_names_the_live_run(tmp_path: Path) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, _two_row_queue())
+    start_all = MagicMock()
+    tui = _tui_with_keys(
+        desk_dir,
+        tmp_path,
+        ["s", None],
+        callbacks=DeskSupervisorCallbacks(
+            start_all_queued=start_all,
+            is_busy=lambda: True,
+            busy_message=lambda: "checkout is busy: phase-9 (abcd1234)",
+        ),
+    )
+    tui.tick()
+    start_all.assert_not_called()
+    assert tui.inline_error == "checkout is busy: phase-9 (abcd1234)"

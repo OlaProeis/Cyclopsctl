@@ -130,6 +130,7 @@ class TaskBackend(Protocol):
         max_tasks: int | None = None,
         allow_phases: bool = False,
         mark_tasks: bool = False,
+        assume_yes: bool = False,
     ) -> "ParsePrdResult | None": ...
 
     def analyze_complexity(

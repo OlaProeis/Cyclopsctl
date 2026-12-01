@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -71,21 +72,142 @@ def test_write_atomic_replaces_existing_file(project_root: Path):
     assert list(path.parent.glob("*.tmp")) == []
 
 
+def _sharing_denied() -> PermissionError:
+    return PermissionError(13, "Access is denied", None, 5)
+
+
 def test_write_atomic_keeps_destination_when_replace_fails(
     project_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     path = project_root / ".cyclopsctl" / "state.json"
     write_atomic(path, "original")
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def fail_replace(self: Path, target: Path) -> Path:
+        calls["n"] += 1
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        write_atomic(path, "new", sleeper=sleeps.append)
+    assert calls["n"] == 1
+    assert sleeps == []
+    assert path.read_text(encoding="utf-8") == "original"
+    assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_write_atomic_retries_sharing_lock_then_succeeds(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    path = project_root / ".cyclopsctl" / "state.json"
+    write_atomic(path, "original")
+    original_replace = Path.replace
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def flaky_replace(self: Path, target: Path) -> Path:
+        calls["n"] += 1
+        if calls["n"] < 4:
+            raise _sharing_denied()
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    write_atomic(path, "replaced", sleeper=sleeps.append)
+    assert path.read_text(encoding="utf-8") == "replaced"
+    assert calls["n"] == 4
+    assert sleeps == [0.05, 0.1, 0.2]
+    assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_write_atomic_raises_when_sharing_lock_persists(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    path = project_root / ".cyclopsctl" / "state.json"
+    write_atomic(path, "original")
+    sleeps: list[float] = []
+
+    def fail_replace(self: Path, target: Path) -> Path:
+        raise _sharing_denied()
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(PermissionError) as exc_info:
+        write_atomic(path, "new", sleeper=sleeps.append)
+    assert exc_info.value.winerror == 5
+    assert sleeps == [0.05, 0.1, 0.2, 0.4, 0.8, 1.0]
+    assert path.read_text(encoding="utf-8") == "original"
+    assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_tracker_persist_skips_snapshot_when_sharing_lock_persists(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    path = project_root / ".cyclopsctl" / "state.json"
+    tracker = RunStateTracker(path, project_root=project_root)
+    tracker.persist(
+        cycle_number=2,
+        total_cycles=4,
+        phase="implementation",
+        last_event="cycle started",
+        task_id=21,
+        task_title="Build MainMenu",
+    )
+    original = path.read_bytes()
+    previous = tracker._current
+
+    def fail_replace(self: Path, target: Path) -> Path:
+        raise _sharing_denied()
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    monkeypatch.setattr("cyclopsctl.state._replace_retry_sleep", lambda _delay: None)
+    with caplog.at_level(logging.WARNING, logger="cyclopsctl.state"):
+        tracker.persist(
+            cycle_number=2,
+            total_cycles=4,
+            phase="snapshot",
+            last_event="implementation finished",
+            task_id=21,
+            task_title="Build MainMenu",
+        )
+    assert path.read_bytes() == original
+    assert tracker._current == previous
+    assert "skipped run-state snapshot" in caplog.text
+
+
+def test_tracker_persist_propagates_non_transient_oserror(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    path = project_root / ".cyclopsctl" / "state.json"
+    tracker = RunStateTracker(path, project_root=project_root)
+    tracker.persist(
+        cycle_number=1,
+        total_cycles=2,
+        phase="idle",
+        last_event="waiting to start cycle",
+    )
+    original = path.read_bytes()
+    sleeps: list[float] = []
 
     def fail_replace(self: Path, target: Path) -> Path:
         raise OSError("replace failed")
 
     monkeypatch.setattr(Path, "replace", fail_replace)
+    monkeypatch.setattr("cyclopsctl.state._replace_retry_sleep", sleeps.append)
     with pytest.raises(OSError, match="replace failed"):
-        write_atomic(path, "new")
-    assert path.read_text(encoding="utf-8") == "original"
-    assert list(path.parent.glob("*.tmp")) == []
+        tracker.persist(
+            cycle_number=1,
+            total_cycles=2,
+            phase="resolve",
+            last_event="resolving next task",
+        )
+    assert sleeps == []
+    assert path.read_bytes() == original
 
 
 def test_write_read_clear_lifecycle(project_root: Path):

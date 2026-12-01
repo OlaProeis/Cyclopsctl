@@ -6,13 +6,12 @@ This prompt runs only in the **update phase** (same agent session after implemen
 
 **Project root for all `cyclopsctl tasks` commands:** use the path from `## Environment` in `current-handover-prompt.md` (`--project-root <path>`). Use **CLI only**.
 
-## 1. Mark current task done
+## Cyclopsctl owns status and commits
 
-```bash
-cyclopsctl tasks set-status --id=<current-task-id> --status=done --project-root <project-root>
-```
+- **Do not** run `cyclopsctl tasks set-status`. Cyclopsctl marks the task `done` after the commit step.
+- **Do not** run `git commit` or otherwise create commits. Cyclopsctl is the only committer for per-task git commits when that feature is enabled.
 
-## 2. Documentation and project memory
+## 1. Documentation and project memory
 
 Create feature-based documentation for what was implemented and update `docs/index.md`.
 
@@ -24,7 +23,39 @@ cyclopsctl memory add --text "<durable fact>" --tag <area> --task-id <current-ta
 
 - Add at most a few facts (new modules, patterns, gotchas).
 - Use tag `always` only for facts every task needs.
+- Facts are not the changelog. `CHANGELOG.md` is the next step.
 - Never edit Rules (DO NOT UPDATE), Implementation Phase Rules, or Update Phase Rules.
+
+## 2. Changelog and README
+
+Reader-facing bookkeeping. Still no tests or builds.
+
+### `CHANGELOG.md` — every task
+
+Append one entry for the task you just finished. If `CHANGELOG.md` does not exist, create it at the project root like this (newest entries first):
+
+```markdown
+# Changelog
+
+Newest entries first. One entry per completed task.
+
+## Unreleased
+
+### Task <id> — <short title>
+- <what changed, including bug fixes, in one or two sentences>
+```
+
+Read `# Task ID:` and the task title from `current-handover-prompt.md`. Insert the new `### Task …` block directly under `## Unreleased`. Add that heading when it is missing. Keep the entry to one or two sentences. Bug fixes belong here.
+
+### `README.md` — only when the README would be wrong or incomplete
+
+Update `README.md` only when this task changes something a reader of that file needs:
+
+- a new or changed user-facing feature, command, flag, or workflow
+- behavior the README already describes
+- information that belongs in the quick start, the command reference, or "how it works"
+
+Leave `README.md` unchanged for bug fixes, internal refactors, tests, and other work that does not change what the README tells the reader. If the README would still be accurate and complete, do not add a line for this task.
 
 ## 3. Leave the handover to cyclopsctl
 
@@ -32,8 +63,10 @@ Do not rewrite `current-handover-prompt.md`. After this phase, cyclopsctl writes
 
 ## 4. Final checks
 
-- [ ] `cyclopsctl tasks set-status` succeeded
+- [ ] You did **not** run `cyclopsctl tasks set-status` or `git commit`
 - [ ] `docs/index.md` updated
 - [ ] New facts, if any, were appended with `cyclopsctl memory add`
+- [ ] `CHANGELOG.md` has an entry for this task
+- [ ] `README.md` was updated only if user-facing behavior or README-worthy information changed; otherwise it was left unchanged
 - [ ] `current-handover-prompt.md` was not rewritten
 - [ ] No test or build command was run in this phase

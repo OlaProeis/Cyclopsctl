@@ -23,15 +23,19 @@ from cyclopsctl.desk import (
     apply_outcome,
     checkout_busy,
     compute_remaining_cycles,
+    describe_checkout,
     desk_json_path,
     desk_lock_anchor,
     handle_restart_request,
+    ingest_operator_runs,
     pump_waiting_actions,
+    refresh_running_events,
     replace_argv_for_restart,
     run_desk,
     start_all_queued,
     start_selection,
     start_supervision_thread,
+    sweep_finished_run_files,
     write_desk_json,
 )
 from cyclopsctl.host import MemoryStatus
@@ -891,6 +895,32 @@ def test_apply_outcome_terminal_stops_pipeline(
     assert f"outcome={outcome}" in _log_text(tmp_path)
 
 
+def test_apply_outcome_sharing_lock_enqueues_restart(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "a" * 32
+    queue = QueueFile(
+        pipeline=["row-a"],
+        rows=[_queue_row("row-a", "running", run_id)],
+    )
+    setup, run_child = MagicMock(), MagicMock()
+    updated = _apply(
+        desk_dir,
+        queue,
+        run_id,
+        {"outcome": "sharing_lock", "reason": "[WinError 5] Access is denied"},
+        _tasks("pending", "in-progress"),
+        setup,
+        run_child,
+    )
+    assert updated.rows[0].status == "waiting"
+    assert "Access is denied" in updated.rows[0].last_event
+    assert updated.pipeline == ["row-a"]
+    assert updated.restart_requests == [{"run_id": run_id}]
+    setup.assert_not_called()
+    run_child.assert_not_called()
+    assert "outcome=sharing_lock" in _log_text(tmp_path)
+
+
 def test_apply_outcome_host_pressure_enqueues_restart(tmp_path: Path) -> None:
     desk_dir = _desk_layout(tmp_path)
     run_id = "1" * 32
@@ -1221,3 +1251,225 @@ def test_remaining_zero_does_not_spawn_partial(tmp_path: Path) -> None:
     _restart(desk_dir, row, _tasks("done", "done", "pending"), spawn, [0.0])
     assert row.status == "partial"
     spawn.assert_not_called()
+
+
+def _write_operator_registration(
+    desk_dir: Path,
+    run_id: str,
+    *,
+    tag: str = "phase-9",
+    pid: int | None = None,
+    state_file: str | None = None,
+    cycles: int = 3,
+) -> None:
+    runs = desk_dir / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "run_id": run_id,
+        "argv": ["run", "--cycles", str(cycles), "--tag", tag, "--fresh"],
+        "cwd": str(desk_dir),
+        "project_root": str(desk_dir),
+        "tag": tag,
+        "cycles_requested": cycles,
+        "done_at_start": 1,
+        "state_file": state_file,
+        "pid": pid,
+    }
+    (runs / f"{run_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _operator_manual(run_id: str, desk_dir: Path, *, status: str = "running") -> ManualRun:
+    return ManualRun(
+        run_id=run_id,
+        argv=["run", "--cycles", "3"],
+        cwd=str(desk_dir),
+        tag="phase-9",
+        cycles_requested=3,
+        done_at_start=1,
+        restarts_used=0,
+        status=status,  # type: ignore[arg-type]
+        last_event="started from launch",
+    )
+
+
+def test_adopt_shows_live_operator_launch(tmp_path: Path) -> None:
+    desk_dir = tmp_path / "desk"
+    desk_dir.mkdir()
+    run_id = "e" * 32
+    _write_operator_registration(desk_dir, run_id)
+    stop, holder = _hold_run_lock_thread(desk_dir, run_id)
+    try:
+        updated, live_runs = adopt_runs(desk_dir, QueueFile())
+    finally:
+        _release_thread_holder(stop, holder)
+
+    assert run_id in live_runs
+    assert updated.rows == []
+    assert len(updated.manual_runs) == 1
+    manual = updated.manual_runs[0]
+    assert manual.run_id == run_id
+    assert manual.tag == "phase-9"
+    assert manual.status == "running"
+    assert manual.cycles_requested == 3
+    assert manual.done_at_start == 1
+    assert "--fresh" in manual.argv
+    assert manual.last_event == "started from launch"
+    assert load_queue(desk_dir).manual_runs[0].status == "running"
+
+
+def test_second_operator_launch_warns_about_the_live_run(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "b" * 32
+    _write_operator_registration(desk_dir, run_id)
+    queue = QueueFile(manual_runs=[_operator_manual("a" * 32, desk_dir)])
+    stop, holder = _hold_run_lock_thread(desk_dir, run_id)
+    try:
+        changed, live_ids = ingest_operator_runs(desk_dir, queue)
+    finally:
+        _release_thread_holder(stop, holder)
+
+    assert changed is True
+    assert live_ids == [run_id]
+    assert "another run is already live" in queue.manual_runs[1].last_event
+
+
+def test_refresh_running_event_reads_state_file(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "c" * 32
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "cycle_number": 2,
+                "total_cycles": 5,
+                "phase": "implementation",
+                "task_title": "Show the launch",
+                "last_event": "task selected",
+                "status": "running",
+                "pid": 4242,
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_operator_registration(
+        desk_dir,
+        run_id,
+        pid=4242,
+        state_file=str(state_path),
+    )
+    manual = _operator_manual(run_id, desk_dir)
+    manual.last_event = "started from launch; another run is already live"
+    queue = QueueFile(manual_runs=[manual])
+
+    assert refresh_running_events(desk_dir, queue) is True
+    event = queue.manual_runs[0].last_event
+    assert "cycle 2/5" in event
+    assert "implementation" in event
+    assert "Show the launch" in event
+    assert "another run is already live" in event
+    assert refresh_running_events(desk_dir, queue) is False
+
+
+def test_refresh_ignores_state_from_another_process(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "d" * 32
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "cycle_number": 1,
+                "total_cycles": 1,
+                "phase": "implementation",
+                "status": "running",
+                "pid": 7,
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_operator_registration(desk_dir, run_id, pid=4242, state_file=str(state_path))
+    queue = QueueFile(manual_runs=[_operator_manual(run_id, desk_dir)])
+
+    assert refresh_running_events(desk_dir, queue) is False
+    assert queue.manual_runs[0].last_event == "started from launch"
+
+
+def test_refresh_updates_a_running_row_from_state(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "f" * 32
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "cycle_number": 1,
+                "total_cycles": 4,
+                "phase": "update",
+                "status": "running",
+                "pid": 50,
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_operator_registration(desk_dir, run_id, pid=50, state_file=str(state_path))
+    queue = QueueFile(rows=[_queue_row("row-a", "running", run_id)])
+
+    assert refresh_running_events(desk_dir, queue) is True
+    assert queue.rows[0].last_event.startswith("cycle 1/4 · update")
+
+
+def test_orphan_registration_is_removed_without_a_queue_entry(tmp_path: Path) -> None:
+    desk_dir = tmp_path / "desk"
+    desk_dir.mkdir()
+    run_id = "9" * 32
+    _write_operator_registration(desk_dir, run_id, pid=None)
+    updated, live_runs = adopt_runs(desk_dir, QueueFile())
+
+    assert live_runs == {}
+    assert updated.manual_runs == []
+    assert not (desk_dir / "runs" / f"{run_id}.json").exists()
+
+
+def test_sweep_finished_keeps_result_while_process_is_alive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "8" * 32
+    monkeypatch.setattr("cyclopsctl.desk._pid_is_alive", lambda pid: pid == 4242)
+    _write_operator_registration(desk_dir, run_id, pid=4242)
+    write_result_once(desk_dir, run_id, "completed", 0, 1, 3, "phase-9", None, "", "")
+    queue = QueueFile(manual_runs=[_operator_manual(run_id, desk_dir, status="completed")])
+
+    sweep_finished_run_files(desk_dir, queue)
+
+    assert (desk_dir / "runs" / f"{run_id}.json").is_file()
+    assert (desk_dir / "results" / f"{run_id}.json").is_file()
+
+
+def test_sweep_finished_removes_files_after_the_process_exits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "7" * 32
+    monkeypatch.setattr("cyclopsctl.desk._pid_is_alive", lambda _pid: False)
+    _write_operator_registration(desk_dir, run_id, pid=4242)
+    write_result_once(desk_dir, run_id, "completed", 0, 1, 3, "phase-9", None, "", "")
+    (desk_dir / "stop").mkdir(parents=True, exist_ok=True)
+    (desk_dir / "stop" / run_id).write_bytes(b"")
+    queue = QueueFile(manual_runs=[_operator_manual(run_id, desk_dir, status="completed")])
+
+    sweep_finished_run_files(desk_dir, queue)
+
+    assert not (desk_dir / "runs" / f"{run_id}.json").exists()
+    assert not (desk_dir / "runs" / f"{run_id}.lock").exists()
+    assert not (desk_dir / "results" / f"{run_id}.json").exists()
+    assert not (desk_dir / "stop" / run_id).exists()
+
+
+def test_describe_checkout_names_the_live_launch(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "e" * 32
+    queue = QueueFile(manual_runs=[_operator_manual(run_id, desk_dir)])
+
+    assert describe_checkout(desk_dir, queue) == f"checkout is busy: phase-9 ({run_id[:8]})"
+    assert describe_checkout(desk_dir, QueueFile()) is None

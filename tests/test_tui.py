@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 from cyclopsctl.logging import CycleLogRecord, CycleLogger
 from cyclopsctl.tasks.types import NextTaskResult
@@ -29,7 +30,9 @@ from cyclopsctl.tui import (
     activity_callback_for_logger,
     activity_panel_content_width,
     build_task_queue_snapshot,
+    DashboardDisplay,
     HEARTBEAT_IDLE_THRESHOLD_SECONDS,
+    HEARTBEAT_REFRESH_PER_SECOND,
     format_activity_for_display,
     format_elapsed_short,
     format_launch_menu_plain,
@@ -74,13 +77,12 @@ def test_managed_cycle_display_tty_yields_rich_logger():
     mock_live.__exit__ = MagicMock(return_value=False)
 
     with patch.object(sys.stderr, "isatty", return_value=True):
-        with patch("cyclopsctl.tui.Live", return_value=mock_live) as live_ctor:
+        with patch("cyclopsctl.tui.DashboardDisplay", return_value=mock_live) as live_ctor:
             with managed_cycle_display(plain=False) as logger:
                 assert isinstance(logger, RichCycleLogger)
                 mock_live.refresh.assert_not_called()
             live_ctor.assert_called_once()
-            assert live_ctor.call_args.kwargs["auto_refresh"] is True
-            assert live_ctor.call_args.kwargs["refresh_per_second"] >= 1
+            assert live_ctor.call_args.kwargs["refresh_per_second"] == HEARTBEAT_REFRESH_PER_SECOND
             assert live_ctor.call_args.kwargs["get_renderable"] is not None
 
 
@@ -93,7 +95,7 @@ def test_managed_cycle_display_interrupt_stops_live_without_leaving_running_step
     interrupt = RunInterruptController()
 
     with patch.object(sys.stderr, "isatty", return_value=True):
-        with patch("cyclopsctl.tui.Live", return_value=mock_live):
+        with patch("cyclopsctl.tui.DashboardDisplay", return_value=mock_live):
             with managed_cycle_display(plain=False, interrupt=interrupt) as logger:
                 logger.log_cycle_start(
                     cycle_number=1,
@@ -108,6 +110,123 @@ def test_managed_cycle_display_interrupt_stops_live_without_leaving_running_step
     mock_live.stop.assert_called_once()
     assert logger.state.phase == "interrupted"  # type: ignore[attr-defined]
     assert logger.state.step_status["implementation"] is StepStatus.PENDING  # type: ignore[attr-defined]
+
+
+def _recording_console(*, width: int = 80, height: int = 24) -> tuple[io.StringIO, Console]:
+    buffer = io.StringIO()
+    console = Console(
+        file=buffer,
+        force_terminal=True,
+        width=width,
+        height=height,
+        color_system="truecolor",
+        legacy_windows=False,
+        highlight=False,
+    )
+    return buffer, console
+
+
+def _clear_buffer(buffer: io.StringIO) -> None:
+    buffer.seek(0)
+    buffer.truncate(0)
+
+
+def test_dashboard_display_skips_unchanged_frames_and_rewrites_one_line():
+    buffer, console = _recording_console()
+    frames = [Text("alpha\nbeta\ngamma")]
+    display = DashboardDisplay(
+        console=console,
+        get_renderable=lambda: frames[0],
+        refresh_per_second=0,
+        redirect_stdio=False,
+    )
+    display.start()
+    try:
+        _clear_buffer(buffer)
+        display.refresh()
+        assert buffer.getvalue() == ""
+
+        frames[0] = Text("alpha\nBETA\ngamma")
+        display.refresh()
+        output = buffer.getvalue()
+        assert output.count("\x1b[2K") == 1
+        assert "\x1b[2;1H" in output
+        assert "\x1b[1A" not in output
+        assert "BETA" in output
+        assert "alpha" not in output
+        assert "gamma" not in output
+
+        frames[0] = Text("alpha\nBETA\ngamma\ndelta")
+        _clear_buffer(buffer)
+        display.refresh()
+        grown = buffer.getvalue()
+        assert "delta" in grown
+        assert "alpha" not in grown
+        assert "BETA" not in grown
+
+        frames[0] = Text("alpha\nBETA")
+        _clear_buffer(buffer)
+        display.refresh()
+        shrunk = buffer.getvalue()
+        assert "alpha" not in shrunk
+        assert "BETA" not in shrunk
+        assert "gamma" not in shrunk
+        assert shrunk.count("\x1b[2K") == 2
+    finally:
+        display.stop()
+
+
+def test_dashboard_display_second_tick_does_not_reprint_the_panel():
+    buffer, console = _recording_console(width=120, height=40)
+    state = RunDashboardState(cycle_number=1, total_cycles=2, phase="verification")
+    state.begin_suite(command="pytest", log_name="verify.log", attempt=0, now=1000.0)
+    state.set_step("suite", StepStatus.RUNNING)
+    now = {"t": 1000.0}
+
+    def render() -> object:
+        return render_dashboard(state, console_width=console.width - 1, now=now["t"])
+
+    display = DashboardDisplay(
+        console=console,
+        get_renderable=render,
+        refresh_per_second=0,
+        redirect_stdio=False,
+    )
+    display.start()
+    try:
+        _clear_buffer(buffer)
+        display.refresh()
+        assert buffer.getvalue() == ""
+
+        now["t"] = 1001.0
+        display.refresh()
+        output = buffer.getvalue()
+        assert "running 1s" in output
+        assert "Cursor Cyclopsctl" not in output
+        assert output.count("\x1b[2K") == 1
+    finally:
+        display.stop()
+
+
+def test_dashboard_display_inserts_external_output_without_erasing():
+    buffer, console = _recording_console()
+    display = DashboardDisplay(
+        console=console,
+        get_renderable=lambda: Text("alpha\nbeta"),
+        refresh_per_second=0,
+        redirect_stdio=False,
+    )
+    display.start()
+    try:
+        _clear_buffer(buffer)
+        display.inject_above("queue needs a cloud agent")
+        output = buffer.getvalue()
+        assert "\x1b[1L" not in output
+        assert "\x1b[1A" not in output
+        assert "queue needs a cloud agent" in output
+        assert "alpha" not in output
+    finally:
+        display.stop()
 
 
 def test_rich_logger_updates_state_on_cycle_start():

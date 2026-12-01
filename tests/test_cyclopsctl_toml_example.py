@@ -146,3 +146,12 @@ def test_readme_cloud_tasks_section():
     assert "[cloud]" in text
     assert "exit" in text and "6" in text
     assert "usage" in text.lower()
+
+
+def test_operator_skill_copies_document_per_task_commits():
+    for path in (SKILL_COMMITTED, SKILL_TEMPLATE):
+        text = path.read_text(encoding="utf-8").lower()
+        assert "commit_per_task" in text
+        assert "is the committer" in text
+        assert "git commit" in text
+        assert "missing identity" in text or "user.name" in text

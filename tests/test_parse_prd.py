@@ -53,6 +53,7 @@ def _sample_task(task_id: int, *, status: str = "pending") -> dict:
         "priority": "high",
         "dependencies": [] if task_id == 1 else [str(task_id - 1)],
         "status": status,
+        "paths": [f"src/task_{task_id}.py"],
     }
 
 
@@ -290,8 +291,10 @@ def test_validate_parsed_tasks_rejects_invalid_status():
 
 def test_parse_tasks_payload_accepts_array_or_object():
     tasks = [_sample_task(1), _sample_task(2)]
-    assert parse_tasks_payload({"tasks": tasks}) == validate_parsed_tasks(tasks)
-    assert parse_tasks_payload(tasks) == validate_parsed_tasks(tasks)
+    assert parse_tasks_payload({"tasks": tasks}) == validate_parsed_tasks(
+        tasks, require_paths=True
+    )
+    assert parse_tasks_payload(tasks) == validate_parsed_tasks(tasks, require_paths=True)
 
 
 def _cloud_task(task_id: int = 1, **overrides) -> dict:

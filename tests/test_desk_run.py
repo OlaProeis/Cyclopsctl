@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 import threading
@@ -445,6 +446,21 @@ def test_map_run_command_result_failed_config_error() -> None:
     assert reason == "bad config"
 
 
+def test_map_run_command_result_sharing_lock() -> None:
+    exc = PermissionError(13, "Access is denied", None, 5)
+    outcome, error_type, reason = map_run_command_result(2, exc)
+    assert outcome == "sharing_lock"
+    assert error_type == "PermissionError"
+    assert "Access is denied" in reason
+
+
+def test_map_run_command_result_generic_oserror_stays_failed() -> None:
+    outcome, error_type, reason = map_run_command_result(2, OSError("replace failed"))
+    assert outcome == "failed"
+    assert error_type == "OSError"
+    assert reason == "replace failed"
+
+
 def test_run_with_result_completed(tmp_path: Path) -> None:
     desk_dir = tmp_path / "desk"
     run_id = "ccc333"
@@ -477,18 +493,21 @@ def test_run_with_result_stopped(tmp_path: Path) -> None:
     assert data["outcome"] == "stopped"
 
 
-def test_run_with_result_failed(tmp_path: Path) -> None:
+def test_run_with_result_failed(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     desk_dir = tmp_path / "desk"
     run_id = "eee555"
 
     def boom() -> int:
         raise ConfigError("nope")
 
-    code = run_with_result(desk_dir, run_id, boom)
+    with caplog.at_level(logging.ERROR, logger="cyclopsctl.desk_run"):
+        code = run_with_result(desk_dir, run_id, boom)
     assert code != 0
     data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
     assert data["outcome"] == "failed"
     assert data["error_type"] == "ConfigError"
+    assert "nope" in caplog.text
+    assert any(record.exc_info for record in caplog.records)
 
 
 def test_start_stop_watcher_signals_when_stop_file_exists(tmp_path: Path) -> None:

@@ -109,3 +109,12 @@ def test_technical_brief_references_testing_approach() -> None:
     text = TECHNICAL_BRIEF.read_text(encoding="utf-8").lower()
     assert "pytest" in text or "python -m pytest" in text
     assert "testing-guide" in text
+
+
+def test_readme_documents_commit_per_task_and_parallel_agents() -> None:
+    text = README.read_text(encoding="utf-8")
+    assert "commit_per_task" in text
+    assert "path-repair.jsonl" in text
+    assert "Cargo.lock" in text
+    assert "[parallel]" in text and "max_agents" in text
+    assert "parse" in text.lower() and "stderr" in text.lower()

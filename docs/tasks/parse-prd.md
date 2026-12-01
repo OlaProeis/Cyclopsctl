@@ -9,7 +9,7 @@ Turn a `prd.md` into native task JSON using only `CURSOR_API_KEY`.
 | Backend API | `NativeTaskBackend.parse_prd()` → `parse_prd_with_cursor()` → `ParsePrdResult` (optional `cloud_assessment`) |
 | Core module | `src/cyclopsctl/tasks/parse_prd.py` |
 | Prompt template | `src/cyclopsctl/templates/parse-prd-prompt.md` |
-| Tests | `tests/test_parse_prd.py` |
+| Tests | `tests/test_parse_prd.py`, `tests/test_parse_prd_prompt.py`, `tests/test_parse_warnings.py` |
 
 ## Decomposition prompt
 
@@ -20,6 +20,8 @@ anything that would score 7+) plus explicit split heuristics and a worked exampl
 There is **no subtask concept** — every task is a flat unit implemented in one
 cycle. The prompt also forbids the agent from writing or editing any files (it must
 return JSON only); the cyclopsctl owns persistence.
+
+The prompt also asks the model for a top-level `warnings` array (`prdExcerpt`, `reason`, `choices`, `taskIds`) and a `paths` list on every task. Prompt rules: `docs/tasks/parse-prd-warnings-paths.md`. Runtime validation (repair on bad schema, PRD substring filter, path normalizer): `docs/tasks/parse-prd-warnings-validation.md`. The operator question and the sentence rewrite are in `docs/tasks/parse-prd-accepted-warnings.md`.
 
 ## Flow
 
@@ -34,7 +36,7 @@ return JSON only); the cyclopsctl owns persistence.
 
 ## Pre-parse phases and cloud marking
 
-Before `init`, `bootstrap`, `launch` (PRD change), or a desk row parse calls the model, `resolve_prd_capabilities` in `prd_capabilities.py` reads the PRD locally. A normal PRD does not ask: phase gates and cloud marking stay off, and stderr prints `PRD capabilities: phases off, cloud marking off.`
+Before `init`, `bootstrap`, `launch` (PRD change), or a desk row parse calls the model, `resolve_prd_capabilities` in `prd_capabilities.py` reads the PRD locally. Local scan patterns (phases, cloud, and iteration) are documented in `docs/tasks/prd-capability-scan.md`. The scored-loop question is in `docs/tasks/iteration-capability-prompt.md`. A normal PRD does not ask: phase gates, cloud marking, and iteration stay off, and stderr prints `PRD capabilities: phases off, cloud marking off, iteration off.`
 
 The read asks only when it finds a real phase list (a `Phases` heading, or at least two `Phase N` headings or list items) or a check a local checkout cannot do (a browser pass, a GUI walk-through, a clean Ubuntu machine). Fenced code blocks are ignored. A single use of the word "phase" or "browser" does not ask.
 

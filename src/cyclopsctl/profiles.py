@@ -16,6 +16,7 @@ ROUTING_TOP_LEVEL_KEYS = frozenset(
         "grok_tier",
         "opus_enabled",
         "fable_enabled",
+        "advanced_model",
         "rules_file",
     }
 )

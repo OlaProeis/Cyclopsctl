@@ -38,7 +38,7 @@ def test_cli_init_fresh_repo_prepares_for_launch(
     mocked_native_init,
     capsys,
 ):
-    code = main(["init", "--project-root", str(greenfield_root)])
+    code = main(["init", "--yes", "--project-root", str(greenfield_root)])
     assert code == 0
     captured = capsys.readouterr()
     assert "cyclopsctl launch" in captured.err
@@ -104,13 +104,14 @@ def test_cli_init_never_dispatches_run_or_launch_cycles(
     assert dispatched == []
 
 
-def test_cli_init_missing_prd_fails_early(greenfield_root: Path, capsys):
+def test_cli_init_missing_prd_scaffolds(greenfield_root: Path, capsys):
     (greenfield_root / "prd.md").unlink()
     code = main(["init", "--project-root", str(greenfield_root)])
-    assert code != 0
+    assert code == 0
     captured = capsys.readouterr()
-    assert "PRD file not found" in captured.err
-    assert not (greenfield_root / "cyclopsctl.toml").exists()
+    assert "No PRD" in captured.err
+    assert (greenfield_root / "cyclopsctl.toml").is_file()
+    assert "no tasks yet" in captured.err
 
 
 def test_cli_init_missing_api_key_fails_early(greenfield_root: Path, capsys, monkeypatch):

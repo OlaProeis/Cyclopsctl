@@ -15,6 +15,12 @@ from cyclopsctl.tasks.cli import TasksCliError
 from cyclopsctl.alignment import HandoverAlignmentError
 from cyclopsctl.verification import VerificationFailedError
 from cyclopsctl.phases.definitions import PhasesDefinitionError
+from cyclopsctl.parallel_schedule import (
+    DirtyMainCheckoutError,
+    ParallelBatchIncompleteError,
+    ParallelWorktreeError,
+)
+from cyclopsctl.task_commit import TaskCommitError
 from cyclopsctl.verify import (
     AiContextVerificationError,
     HandoverVerificationError,
@@ -22,6 +28,7 @@ from cyclopsctl.verify import (
 )
 
 GENERAL_EXIT_CODE = RUN_FAILURE_EXIT_CODE
+PARSE_CANCELLED_EXIT_CODE = 1
 
 from cyclopsctl.phase_exit import (  # noqa: E402
     PHASE_EXIT_ERROR,
@@ -33,6 +40,9 @@ from cyclopsctl.phase_exit import (  # noqa: E402
 
 KNOWN_RUN_ERRORS = (
     AgentRunError,
+    DirtyMainCheckoutError,
+    ParallelBatchIncompleteError,
+    ParallelWorktreeError,
     AiContextVerificationError,
     BootstrapError,
     ConfigError,
@@ -48,12 +58,14 @@ KNOWN_RUN_ERRORS = (
     TaskQueueBlockedError,
     TaskSelectionError,
     TasksCliError,
+    TaskCommitError,
     VerificationFailedError,
 )
 
 __all__ = [
     "GENERAL_EXIT_CODE",
     "INTERRUPT_EXIT_CODE",
+    "PARSE_CANCELLED_EXIT_CODE",
     "KNOWN_RUN_ERRORS",
     "PHASE_EXIT_ERROR",
     "PHASE_EXIT_FAILED",
@@ -67,8 +79,20 @@ __all__ = [
 
 def exit_code_for(exc: BaseException) -> int:
     """Map a known cyclopsctl failure to a process exit code."""
+    from cyclopsctl.tasks.parse_prd import ParseCancelled
+
+    if isinstance(exc, ParseCancelled):
+        return PARSE_CANCELLED_EXIT_CODE
     if isinstance(exc, AgentRunError):
         return exc.exit_code
     if isinstance(exc, RunInterruptedError):
+        return exc.exit_code
+    if isinstance(exc, TaskCommitError):
+        return exc.exit_code
+    if isinstance(exc, DirtyMainCheckoutError):
+        return exc.exit_code
+    if isinstance(exc, ParallelWorktreeError):
+        return exc.exit_code
+    if isinstance(exc, ParallelBatchIncompleteError):
         return exc.exit_code
     return GENERAL_EXIT_CODE

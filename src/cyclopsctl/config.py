@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Mapping
@@ -14,6 +16,11 @@ from cyclopsctl.resources import (
     ResourcesConfig,
     ResourcesConfigError,
     parse_resources_config,
+)
+from cyclopsctl.iteration_config import (
+    IterationConfig,
+    IterationConfigError,
+    parse_iteration_config,
 )
 from cyclopsctl.verification import (
     VerificationConfig,
@@ -371,6 +378,97 @@ def parse_desk_config(
     return DeskConfig(auto_start=auto_start)
 
 
+_GIT_KEYS: frozenset[str] = frozenset({"commit_per_task"})
+
+
+@dataclass(frozen=True)
+class GitConfig:
+    """Per-task git automation from ``[git]`` in cyclopsctl.toml."""
+
+    commit_per_task: bool = True
+
+
+def parse_git_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> GitConfig:
+    """Parse ``[git]`` with CLI overrides."""
+    section_raw = file_cfg.get("git")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("git section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    unknown = sorted(set(section) - _GIT_KEYS)
+    if unknown:
+        raise ConfigError(
+            "unknown git key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(_GIT_KEYS))
+        )
+
+    def _pick_key(key: str) -> Any:
+        if cli.get(key) is not None:
+            return cli[key]
+        return section.get(key)
+
+    defaults = GitConfig()
+    commit_per_task_raw = _pick_key("commit_per_task")
+    commit_per_task = (
+        defaults.commit_per_task
+        if commit_per_task_raw is None
+        else _parse_strict_bool("git.commit_per_task", commit_per_task_raw)
+    )
+    return GitConfig(commit_per_task=commit_per_task)
+
+
+_PARALLEL_KEYS: frozenset[str] = frozenset({"max_agents"})
+
+
+@dataclass(frozen=True)
+class ParallelConfig:
+    """Local parallel agent settings from ``[parallel]`` in cyclopsctl.toml."""
+
+    max_agents: int = 1
+
+
+def parse_parallel_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> ParallelConfig:
+    """Parse ``[parallel]`` with CLI overrides."""
+    section_raw = file_cfg.get("parallel")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("parallel section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    unknown = sorted(set(section) - _PARALLEL_KEYS)
+    if unknown:
+        raise ConfigError(
+            "unknown parallel key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(_PARALLEL_KEYS))
+        )
+
+    def _pick_key(key: str) -> Any:
+        if cli.get(key) is not None:
+            return cli[key]
+        return section.get(key)
+
+    defaults = ParallelConfig()
+    max_agents_raw = _pick_key("max_agents")
+    if max_agents_raw is None:
+        max_agents = defaults.max_agents
+    else:
+        try:
+            max_agents = int(max_agents_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"parallel.max_agents must be an integer (got: {max_agents_raw!r})"
+            ) from exc
+        if max_agents not in (1, 2, 3):
+            raise ConfigError(
+                "parallel.max_agents must be 1, 2, or 3 "
+                f"(got: {max_agents})"
+            )
+    return ParallelConfig(max_agents=max_agents)
+
+
 _CLOUD_KEYS: frozenset[str] = frozenset(
     {"enabled", "mark_tasks", "max_tasks", "model", "timeout_seconds", "poll_seconds"}
 )
@@ -629,9 +727,12 @@ class CyclopsctlConfig:
     resources: ResourcesConfig = ResourcesConfig()
     memory: MemoryConfig = MemoryConfig()
     verification: VerificationConfig = VerificationConfig()
+    iteration: IterationConfig = IterationConfig()
     phases: PhasesRunConfig = PhasesRunConfig()
     cloud: CloudConfig = CloudConfig()
     desk: DeskConfig = field(default_factory=DeskConfig)
+    git: GitConfig = field(default_factory=GitConfig)
+    parallel: ParallelConfig = field(default_factory=ParallelConfig)
     # The TOML file the settings came from (explicit --config or discovered
     # ``<project-root>/cyclopsctl.toml``); ``None`` when defaults only.
     config_path: Path | None = None
@@ -726,6 +827,146 @@ def resolve_project_root(value: Path | None) -> Path:
     if value is None:
         return Path.cwd().resolve()
     return Path(value).expanduser().resolve()
+
+
+def _same_directory(left: Path, right: Path) -> bool:
+    return os.path.normcase(str(left.resolve())) == os.path.normcase(str(right.resolve()))
+
+
+_TOP_LEVEL_PROJECT_ROOT = re.compile(r"^project_root\s*=\s*\S")
+
+
+def _relocated_project_root(
+    config_path: Path | None,
+    file_cfg: Mapping[str, Any],
+    cli_project_root: Path | None,
+) -> tuple[Path, Path] | None:
+    """Return ``(recorded, config_dir)`` when ``project_root`` no longer matches the file.
+
+    An explicit ``--project-root`` is left alone. A config file that lives outside
+    the working directory and still points at a real directory is left alone too:
+    that is a toml stored somewhere other than the checkout it describes.
+    """
+    if cli_project_root is not None or config_path is None:
+        return None
+    path = config_path.expanduser().resolve()
+    if path.name != DEFAULT_CONFIG_FILENAME or not path.is_file():
+        return None
+    raw = file_cfg.get("project_root")
+    if raw is None or not str(raw).strip():
+        return None
+    recorded = resolve_project_root(Path(str(raw)))
+    config_dir = path.parent
+    if _same_directory(recorded, config_dir):
+        return None
+    cwd = Path.cwd().resolve()
+    if recorded.is_dir() and not _same_directory(config_dir, cwd):
+        return None
+    return recorded, config_dir
+
+
+def _format_toml_string(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _rewrite_top_level_project_root(path: Path, project_root: Path) -> None:
+    """Replace the root-table ``project_root`` assignment, preserving the rest of the file."""
+    text = path.read_text(encoding="utf-8")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    replacement = f"project_root = {_format_toml_string(project_root.as_posix())}"
+    in_root = True
+    replaced = False
+    rewritten: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if in_root and stripped.startswith("[") and not stripped.startswith("#"):
+            in_root = False
+        if in_root and not replaced and _TOP_LEVEL_PROJECT_ROOT.match(stripped):
+            rewritten.append(replacement)
+            replaced = True
+            continue
+        rewritten.append(line)
+    if not replaced:
+        raise ConfigError(
+            f"{path.name} has no single top-level project_root assignment to update. "
+            f"Set project_root to {project_root}."
+        )
+    body = newline.join(rewritten)
+    if text.endswith(("\n", "\r\n")):
+        body += newline
+    path.write_text(body, encoding="utf-8")
+
+
+def _confirm_project_root_update(prompt: str) -> bool:
+    try:
+        answer = input(prompt).strip().lower()
+    except EOFError:
+        return False
+    return answer in {"y", "yes"}
+
+
+def reconcile_relocated_project_root(
+    config_path: Path | None,
+    file_cfg: dict[str, Any],
+    cli_project_root: Path | None,
+    *,
+    assume_yes: bool = False,
+    stdin_is_tty: bool | None = None,
+    confirm: Callable[[str], bool] | None = None,
+) -> None:
+    """Ask to retarget ``project_root`` after the project directory is moved or renamed.
+
+    The recorded path is updated to the directory that contains ``cyclopsctl.toml``.
+    ``--yes`` and ``doctor --fix`` apply that update without asking when the recorded
+    directory is gone. Declining leaves the recorded path in place. A non-interactive
+    run whose recorded directory is gone raises ``ConfigError`` and names both paths.
+    A recorded directory that still exists is rewritten only when the operator
+    answers yes from the directory that contains the file.
+    """
+    found = _relocated_project_root(config_path, file_cfg, cli_project_root)
+    if found is None or config_path is None:
+        return
+    recorded, config_dir = found
+    missing = not recorded.is_dir()
+    is_tty = sys.stdin.isatty() if stdin_is_tty is None else stdin_is_tty
+    if missing and assume_yes:
+        accepted = True
+    elif is_tty:
+        if missing:
+            print(
+                f"cyclopsctl: {config_path.name} records project_root as {recorded}, "
+                "which is not a directory.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"cyclopsctl: {config_path.name} records project_root as {recorded}, "
+                "which is not the folder this file is in.",
+                file=sys.stderr,
+            )
+        print(f"cyclopsctl: this config file is in {config_dir}.", file=sys.stderr)
+        question = f"Update project_root to {config_dir}? [y/N]: "
+        answer = (_confirm_project_root_update if confirm is None else confirm)(question)
+        accepted = bool(answer)
+    elif missing:
+        raise ConfigError(
+            f"project-root is not a directory: {recorded}. "
+            f"{config_path.name} is in {config_dir}. "
+            "Re-run in a terminal and answer yes, or pass --yes to launch "
+            "or --fix to doctor."
+        )
+    else:
+        return
+
+    if not accepted:
+        return
+    _rewrite_top_level_project_root(config_path, config_dir)
+    file_cfg["project_root"] = config_dir.as_posix()
+    print(
+        f"cyclopsctl: updated project_root in {config_path.name} to {config_dir}",
+        file=sys.stderr,
+    )
 
 
 def _resolve_project_path(value: Path, project_root: Path, label: str) -> Path:
@@ -1007,6 +1248,7 @@ def _parse_routing_section(
         merged.setdefault("grok_tier", file_rules.grok_tier)
         merged.setdefault("opus_enabled", file_rules.opus_enabled)
         merged.setdefault("fable_enabled", file_rules.fable_enabled)
+        merged.setdefault("advanced_model", file_rules.advanced_model)
 
     try:
         return parse_routing_config(merged)
@@ -1265,9 +1507,15 @@ def build_run_config(
         verification = parse_verification_config(cli, file_values)
     except VerificationConfigError as exc:
         raise ConfigError(str(exc)) from exc
+    try:
+        iteration = parse_iteration_config(cli, file_values)
+    except IterationConfigError as exc:
+        raise ConfigError(str(exc)) from exc
     phases = parse_phases_run_config(cli, file_values)
     cloud = parse_cloud_config(cli, file_values)
     desk = parse_desk_config(cli, file_values)
+    git = parse_git_config(cli, file_values)
+    parallel = parse_parallel_config(cli, file_values)
 
     return CyclopsctlConfig(
         project_root=project_root,
@@ -1302,9 +1550,12 @@ def build_run_config(
         resources=resources,
         memory=memory,
         verification=verification,
+        iteration=iteration,
         phases=phases,
         cloud=cloud,
         desk=desk,
+        git=git,
+        parallel=parallel,
     )
 
 
@@ -1482,6 +1733,28 @@ def build_status_config(
     )
 
 
+def _load_project_file_config(
+    config_path: Path | None,
+    profile: str | None,
+    project_root: Path | None,
+    *,
+    assume_yes: bool = False,
+    stdin_is_tty: bool | None = None,
+    confirm: Callable[[str], bool] | None = None,
+) -> tuple[Path | None, dict[str, Any]]:
+    resolved = discover_config_path(config_path, project_root)
+    file_cfg = load_effective_config(resolved, profile)
+    reconcile_relocated_project_root(
+        resolved,
+        file_cfg,
+        project_root,
+        assume_yes=assume_yes,
+        stdin_is_tty=stdin_is_tty,
+        confirm=confirm,
+    )
+    return resolved, file_cfg
+
+
 def load_launch_config(
     *,
     config_path: Path | None = None,
@@ -1497,10 +1770,19 @@ def load_launch_config(
     state_file: Path | None = None,
     history_file: Path | None = None,
     task_backend: str | None = None,
+    assume_yes: bool = False,
+    stdin_is_tty: bool | None = None,
+    confirm: Callable[[str], bool] | None = None,
 ) -> LaunchConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
-    config_path = discover_config_path(config_path, project_root)
-    file_cfg = load_effective_config(config_path, profile)
+    config_path, file_cfg = _load_project_file_config(
+        config_path,
+        profile,
+        project_root,
+        assume_yes=assume_yes,
+        stdin_is_tty=stdin_is_tty,
+        confirm=confirm,
+    )
     cli_values = {
         "config_path": config_path,
         "project_root": project_root,
@@ -1530,10 +1812,19 @@ def load_doctor_config(
     fix: bool | None = None,
     state_file: Path | None = None,
     task_backend: str | None = None,
+    assume_yes: bool = False,
+    stdin_is_tty: bool | None = None,
+    confirm: Callable[[str], bool] | None = None,
 ) -> DoctorConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
-    config_path = discover_config_path(config_path, project_root)
-    file_cfg = load_effective_config(config_path, profile)
+    _resolved, file_cfg = _load_project_file_config(
+        config_path,
+        profile,
+        project_root,
+        assume_yes=assume_yes,
+        stdin_is_tty=stdin_is_tty,
+        confirm=confirm,
+    )
     cli_values = {
         "project_root": project_root,
         "current_handover": current_handover,
@@ -1554,10 +1845,19 @@ def load_status_config(
     project_root: Path | None = None,
     state_file: Path | None = None,
     history_file: Path | None = None,
+    assume_yes: bool = False,
+    stdin_is_tty: bool | None = None,
+    confirm: Callable[[str], bool] | None = None,
 ) -> StatusConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
-    config_path = discover_config_path(config_path, project_root)
-    file_cfg = load_effective_config(config_path, profile)
+    _resolved, file_cfg = _load_project_file_config(
+        config_path,
+        profile,
+        project_root,
+        assume_yes=assume_yes,
+        stdin_is_tty=stdin_is_tty,
+        confirm=confirm,
+    )
     cli_values = {
         "project_root": project_root,
         "state_file": state_file,
@@ -1610,10 +1910,19 @@ def load_run_config(
     verification_run_by: str | None = None,
     verification_command: str | None = None,
     verification_timeout_minutes: int | None = None,
+    assume_yes: bool = False,
+    stdin_is_tty: bool | None = None,
+    confirm: Callable[[str], bool] | None = None,
 ) -> CyclopsctlConfig:
     """Load TOML (if any), merge with CLI values (CLI wins), validate."""
-    config_path = discover_config_path(config_path, project_root)
-    file_cfg = load_effective_config(config_path, profile)
+    config_path, file_cfg = _load_project_file_config(
+        config_path,
+        profile,
+        project_root,
+        assume_yes=assume_yes,
+        stdin_is_tty=stdin_is_tty,
+        confirm=confirm,
+    )
     cli_values = {
         "cycles": cycles,
         "project_root": project_root,

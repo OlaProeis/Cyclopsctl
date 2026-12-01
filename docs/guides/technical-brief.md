@@ -99,8 +99,10 @@ Cyclopsctl automates sequencing and **fails the run** when `current-handover-pro
 **Update phase** (`update-handover-prompt.md`, same agent session):
 
 - Mark tasks done with `cyclopsctl tasks set-status`
-- Update `docs/` and `ai-context.md` project memory every cycle (update handover step 2)
-- Rewrite `current-handover-prompt.md` for the **next** parent task
+- Update feature docs and `docs/index.md`; append durable facts with `cyclopsctl memory add` when something is worth keeping
+- Append one `CHANGELOG.md` entry for the task, including bug fixes
+- Update `README.md` only when user-facing behavior or README-worthy information changed
+- Leave `current-handover-prompt.md` for cyclopsctl to rewrite from `tasks next`
 
 ---
 
@@ -282,7 +284,7 @@ Fallback to `default_model` / Composer when report missing, task absent, or Grok
 ### `current-handover-prompt.md`
 
 - Must contain: `# Task ID: <integer>` (parent only)
-- **Only the update-phase agent may rewrite this file**
+- Cyclopsctl rewrites this file from `tasks next` after the update phase
 
 ### `update-handover-prompt.md`
 
@@ -329,9 +331,11 @@ Tests use injectable hooks (`get_next_task_fn`, `session_factory`, `router`, `cy
 | `prd.md` | Human | Product requirements |
 | `cyclopsctl.toml` | `init` / human | Run defaults, profiles, routing |
 | `ai-context.md` | Update agent / `workflow_gen` | Architecture + phase rules |
-| `current-handover-prompt.md` | Update agent / bootstrap | Next implementation task |
+| `current-handover-prompt.md` | Cyclopsctl / bootstrap | Next implementation task |
 | `update-handover-prompt.md` | Human/template / `workflow_gen` | Fixed update-phase rules |
 | `docs/index.md` | Update agent / `workflow_gen` | Doc map only |
+| `CHANGELOG.md` | Update agent | One entry per completed task, including bug fixes |
+| `README.md` | Update agent | User-facing overview; edited only when that overview changes |
 | `.cyclopsctl/tasks/tasks.json` | Native store | Task state |
 | `.cyclopsctl/reports/complexity-report.json` | Native analyze | Model routing input (read-only) |
 | `prompts/setup-ai-workflow.md` | Bootstrap only | Greenfield when no handover |

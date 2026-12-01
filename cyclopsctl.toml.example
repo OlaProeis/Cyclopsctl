@@ -48,12 +48,15 @@ default_model = "composer-2.5"
 
 # Optional model routing table (backward compatible when omitted).
 # Default bands when [routing] rules are absent:
-#   1-5 → Composer, 6-8 → Grok, 9-10 → Fable high-thinking
+#   1-5 → Composer, 6-8 → Grok, 9-10 → advanced_model
+# When advanced_model is omitted, 9-10 stays on Fable (older projects).
+# New `cyclopsctl init` writes advanced_model (default neon).
 # [routing]
 # composer_tier = "standard"   # "standard" | "fast" | explicit model id
 # grok_tier = "standard"       # "standard" | "fast" (catalog default is often fast)
-# fable_enabled = true         # false disables Fable for complexity 9-10
-# opus_enabled = true          # false disables Opus when custom rules select it
+# advanced_model = "neon"      # neon | opus | fable | grok
+# fable_enabled = true         # false forces Grok when advanced_model is fable or unset
+# opus_enabled = true          # false forces Grok when advanced_model is opus
 # rules_file = "routing.json"  # optional JSON file with rules/fallback keys
 #
 # [[routing.rules]]
@@ -169,6 +172,22 @@ strict_handover = false
 # max_fix_attempts = 1
 # on_failure = "continue"
 
+# Iteration loop: measure, plan, and caps (optional).
+# Measurements before the loop stops. The PRD may set a higher number on the objective.
+# [iteration]
+# max_attempts = 3
+# Measurements in a row with no strict improvement before the loop stops.
+# plateau = 2
+# Failed measurements in a row before the loop stops.
+# max_failures = 2
+# Tasks one planner reply may add.
+# max_new_tasks = 3
+# Wall clock for one check command, one measure command, and the planner agent.
+# measure_timeout_seconds = 600
+# plan_timeout_seconds = 900
+# auto uses resolve_replan_model (the Composer preset parse-prd uses).
+# model = "auto"
+
 # Project memory automation (optional).
 #   nudge:                after the update phase, if no fact was appended and the
 #                         task complexity >= nudge_min_complexity, send one short
@@ -233,6 +252,17 @@ strict_handover = false
 # the pipeline desk is running. Default: true. See docs/archive/prd-pipeline-desk.md.
 # [desk]
 # auto_start = true
+
+# Per-task git commits on the main checkout (optional; commit behavior lands in a
+# later task). When true, cyclopsctl becomes the committer after a successful local
+# cycle; agents are still told not to commit.
+# [git]
+# commit_per_task = true
+
+# Local parallel agents (optional). max_agents may be 1, 2, or 3; any other
+# integer fails config load. Default is 1.
+# [parallel]
+# max_agents = 1
 
 # Cursor cloud agent executor (optional). Tasks with executor: "cloud" run on
 # Cursor-hosted Ubuntu machines instead of the local agent. Cloud agents are

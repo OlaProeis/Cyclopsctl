@@ -41,6 +41,7 @@ def _task(task_id: int, status: str = "pending", deps: list[str] | None = None) 
         "priority": "medium",
         "dependencies": deps or [],
         "status": status,
+        "paths": [f"src/task_{task_id}.py"],
     }
 
 

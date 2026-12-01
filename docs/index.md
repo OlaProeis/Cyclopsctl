@@ -9,14 +9,17 @@
 
 ## User Guides
 - `guides/testing-guide.md` - Manual validation on a fresh repo and on an existing repo (greenfield, brownfield, resume); links to pytest regression.
-- `guides/user-documentation.md` - Scenario-first README and technical-brief layout, phased and cloud operator surfaces (README, TOML example, Cursor skill), and `test_readme_docs.py` content checks.
+- `guides/user-documentation.md` - Scenario-first README and technical-brief layout, when the update phase may edit the README, phased and cloud operator surfaces (README, TOML example, Cursor skill), and `test_readme_docs.py` content checks.
 - `guides/cloud-operator-surfaces.md` - User-facing map for cloud tasks: README cloud section, parse-prd/tasks-cli docs, identical SKILL cloud section, exit 6 playbook, and `test_cyclopsctl_toml_example.py` content checks.
+- `guides/parallel-git-operator-surfaces.md` - User-facing map for parse warnings, `[git] commit_per_task`, flake retry, and `[parallel] max_agents`: README, cli/git-parallel config, SKILL per-task commit subsection, and `test_readme_docs.py` / `test_cyclopsctl_toml_example.py` content checks.
 - `guides/technical-brief.md` - Agent-oriented module map, adoption flow (install → init → bootstrap → launch), and testing approach.
 
 ## Setup & Configuration
 - `setup/package-scaffold.md` - Python package layout, editable install, and `cyclopsctl` entrypoint.
 - `setup/package-distribution.md` - Global install scripts (`install.ps1` / `install.sh`), git/local `pip install`, version metadata, and wheel packaging.
-- `setup/cli-configuration.md` - `cyclopsctl run` flags, TOML config (`cyclopsctl.toml.example` template), path validation, `CyclopsctlConfig`, `[cloud]` and `[phases]` keys, and run exit codes 2–6.
+- `setup/cli-configuration.md` - `cyclopsctl run` flags, TOML config (`cyclopsctl.toml.example` template), path validation, `CyclopsctlConfig`, wired `[git]` / `[parallel]` behavior, `[cloud]` and `[phases]` keys, and run exit codes 2–6.
+- `setup/git-parallel-config.md` - `[git]` `commit_per_task` and `[parallel]` `max_agents` (`1`–`3` at config load; default `1`): `GitConfig` / `ParallelConfig` on `CyclopsctlConfig`, strict validation in `config.py`.
+- `setup/iteration-config.md` - `[iteration]` measure/plan caps and timeouts (`IterationConfig` on `CyclopsctlConfig.iteration`), strict validation in `iteration_config.py`; loaded at run start, runtime wiring in later iteration tasks.
 - `setup/desk-config.md` - `[desk]` TOML settings (`DeskConfig` on `CyclopsctlConfig.desk`): `auto_start` default `true`, strict boolean validation; consumed by `is_desk_integration_on` and `cli._run_command`.
 - `setup/config-profiles.md` - Named `[profile.*]` / `[routing_profile.*]` TOML presets, merge precedence, `--profile` on run/init, and built-in init seeding profiles.
 - `setup/project-scaffold.md` - `cyclopsctl init` as the single first-time setup command: delegates to `project_setup`, fail-fast prerequisites, power-user flags, and ready messaging for `launch`.
@@ -36,7 +39,8 @@
 - `workflow/handover-alignment.md` - Pre-agent handover Task ID vs selected task check, warn/strict modes, and `HandoverAlignmentError`.
 - `workflow/workflow-generation.md` - PRD-aware generation of `ai-context.md` (Context7, test cmd, phase rules), `update-handover-prompt.md`, and `docs/index.md` via `--with-workflow`.
 - `workflow/workflow-readme-fallback.md` - README and repo-metadata context when `prd.md` is absent: context-source preference, attach-init logging, and golden-test fixtures.
-- `workflow/workflow-refresh.md` - Staleness heuristics for outdated workflow files, doctor/launch upgrade signals, and selective `init --refresh-workflow` regeneration.
+- `workflow/workflow-refresh.md` - Staleness heuristics for outdated workflow files (including update prompts that omit changelog and README bookkeeping), doctor/launch upgrade signals, and selective `init --refresh-workflow` regeneration.
+- `workflow/update-handover-ownership.md` - Update agents must not run `tasks set-status` or `git commit`; template locations, workflow staleness for legacy set-status prompts, and `tests/test_update_prompt_ownership.py`.
 - `workflow/native-workflow-templates.md` - Native `cyclopsctl tasks` command references in bundled/generated workflow files and cyclopsctl Cursor rules (`.cursor/rules/cyclopsctl/`).
 
 ## Tasks
@@ -57,7 +61,14 @@
 - `tasks/desk-run-cli.md` - `_run_command` desk wiring: after config load, lock, registration, desk spawn, stop watcher, interrupt context, and `run_with_result`; lock or registration failure continues the run with integration off; `tests/test_cli.py`.
 - `tasks/tasks-cli.md` - `cyclopsctl tasks` native CRUD: `list` (optional **phase** and conditional **executor** columns), `list pending` / `done` / status filters, `show` (JSON record or plain with phase and cloud lines), `next`, `set-status`, JSON/plain output, and lazy-import pattern for `NativeTaskBackend`.
 - `tasks/cloud-cli-display.md` - `tasks list` Executor column and `tasks show` cloud lines (`executorReason`, needs-repo, result path with `default_result_path`); unchanged list layout when no cloud tasks.
+- `tasks/prd-capability-scan.md` - `scan_prd_text` / `PrdCapabilityScan`: fence stripping, phase/cloud/iteration line patterns; `tests/test_prd_capabilities.py`.
+- `tasks/iteration-capability-prompt.md` - `resolve_prd_capabilities(..., allow_iteration=)` scored-loop question (default no), stored-hash reuse, non-TTY `--iterate`/`--no-iterate` error, and the three-clause `PRD capabilities:` stderr line.
+- `tasks/capability-choices.md` - `.cyclopsctl/tasks/capability-choices.json` v1 schema, `CapabilityChoice` load/save (`allowPhases`, `markCloud`, `allowIteration`, `prdSha256`); missing `allowIteration` loads as false; tests in `test_prd_capabilities.py`.
 - `tasks/parse-prd.md` - Native PRD→tasks pipeline via Cursor SDK (`tasks/parse_prd.py`): pre-parse phases and cloud marking (`prd_capabilities.py`, `--phases` / `--mark-cloud`), joined replies, schema and phase validation, default `phases.json` gates, cloud marking (`cloudAssessment`, four fields, `mark_tasks`/`max_tasks`, post-parse report), repair retry, replace/append persistence, and `last-parsed-prd.json`.
+- `tasks/parse-prd-warnings-paths.md` - Parse prompt `warnings` + per-task `paths`: when to warn, do-not-warn cases, full-queue coverage rule, and `test_parse_prd_prompt.py` content checks.
+- `tasks/parse-prd-warnings-validation.md` - Parse runtime `warnings` schema + PRD excerpt filter and required per-task `paths` validation (`tasks/paths.py`, repair retry, `tests/test_parse_warnings.py`).
+- `tasks/parse-prd-accepted-warnings.md` - One question per vagueness warning before save (Enter leaves the sentence, a choice rewrites it, cancel raises `ParseCancelled`, `--yes` or non-TTY leaves them) and write `.cyclopsctl/tasks/parse-warnings/<tag>.json`.
+- `tasks/parse-prd-cancel-restore.md` - On `ParseCancelled`, `restore_task_store_after_parse_cancel` in the new-tag pipeline, caller exit **1**, and no `last-parsed-prd.json`; tests in `tests/test_parse_warnings.py`.
 - `tasks/agent-reply.md` - `joined_assistant_text` for multi-segment SDK replies and `extract_json_text` rules that prefer `tasks`/`complexityAnalysis` objects over leading dependency arrays.
 - `tasks/parse-prd-task-granularity.md` - Parse-prd task granularity design notes and implementation guidance.
 - `tasks/parse-prd-granularity-assessment.md` - Assessment of parse-prd granularity changes and rollout status.
@@ -105,11 +116,28 @@
 - `tasks/phase-predicates.md` - Pure phase/gate/task predicates (`phases/predicates.py`): cleared gate, current/open phases, settled/complete, and skipped task ids over definitions + `PhaseTagState` + task dicts (no I/O).
 - `tasks/phase-selection.md` - Unified eligibility (`phases/selection.py`), `get_next_task`/`tasks next`, `task_selection_eligibility_reason`, and handover/`--task-id` paths via `task_selection.py`; unphased tags skip `phases.json` reads.
 - `tasks/task-phase-field.md` - Optional task `phase` string: parse normalization (`_normalize_task_record`), `optional_task_phase_from_raw` / `validate_stored_task_optional_fields` on `tasks.json` load/save, and show JSON round-trip.
+- `tasks/task-paths-field.md` - Optional task `paths` string array: `validate_stored_task_paths` on `tasks.json` load/save (list of strings; missing key = exclusive), plain `tasks show` when non-empty; parse normalization in `parse-prd-warnings-validation.md`.
+- `tasks/task-paths-overlap.md` - Pure `paths_overlap`, `task_paths_overlap_any`, and `is_exclusive` in `tasks/paths.py` (prefix/equality rules, no I/O) for parallel scheduling and commit checks; `tests/test_task_paths.py`.
+- `tasks/local-task-batch.md` - `plan_local_batch` in `parallel_schedule.py` and `loop._plan_and_mark_local_batch`: non-overlapping pending partners up to `min(max_agents, cycles remaining)`, one memory read, and in-progress marks before any agent.
+- `tasks/parallel-batch-clean-main.md` - `ensure_clean_main_for_multi_task_batch` and `porcelain_paths_outside_denylist`: refuse a batch of two or more when main porcelain has paths outside the commit denylist (exit 1, no worktrees or in-progress marks); batches of one skip the check.
+- `tasks/parallel-batch-worktrees.md` - `ensure_parallel_worktrees_for_batch`: sibling detached worktrees, reuse when already registered, foreign-repo guard via `--git-common-dir`, and `.cyclopsctl/parallel/<tag>/<id>.json` records starting at `implementing`.
+- `tasks/parallel-worktree-prompts.md` - `render_parallel_worktree_handover` and `compose_parallel_worktree_implementation_prompt`: in-memory per-task handover + `compose_agent_prompt` for worktree agents (paths-only rules, facts from main); `loop._run_parallel_worktree_batch` sends those prompts.
+- `tasks/parallel-worktree-verification.md` - Concurrent worktree implementation, then one verification lock: worktree cwd and `PYTHONPATH`, logs `verify-task-<id>-cycle-<N>.log` on main, `ready-to-land` without update; `on_failure = stop` cancels siblings and leaves records `implementing`.
+- `tasks/parallel-batch-interrupt.md` - `run_parallel_worktree_batch` polls `stop_requested` during batch agents: cancel every handle, records stay `implementing`, no land/commit, `RunInterruptedError` exit 130; distinct from verification `on_failure = stop`.
+- `tasks/parallel-worktree-path-breach.md` - Before verification in a batch, diff each worktree from `baselineCommit`; only task `paths` plus companion lockfiles (no bookkeeping allowance); breach parks with `reason` `breach` and skips verify while other members continue.
+- `tasks/parallel-worktree-landing.md` - `land_ready_worktrees` after a batch: apply each ready worktree's path-limited diff onto main (`git apply` plus untracked copies); a conflict restores those paths to `HEAD` and parks with `reason` `conflict` and `conflictPaths`.
+- `tasks/parallel-main-bookkeeping.md` - `finish_landed_tasks` on the main checkout after landing: update prompt plus the bookkeeping-only line, one commit per ready task from the pre-apply baseline, then done, handover, worktree remove, and record/baseline delete; parked or failed commits finish the others and exit 1.
+- `tasks/parallel-record-resume.md` - `resume_parallel_record` before a new batch: an in-progress parallel record continues as a batch of one (`implementing` / breach reuse the worktree; `ready-to-land` applies with no agent; conflict retries apply once; a deleted worktree drops the record and uses main).
+- `tasks/commit-baseline.md` - `ensure_commit_baseline` in `task_commit.py` and `loop._ensure_commit_baseline_before_implementation`: idempotent porcelain under `.cyclopsctl/commit-baseline/<resolved-tag>/<task-id>.txt` (config tag, otherwise the store's current tag) before local implementation (skipped for cloud/dry-run/non-repo).
+- `tasks/local-task-stage-plan.md` - Pure `plan_task_commit` in `task_commit.py`: stage list, denylist, companion lockfiles, and path breaches from two porcelain snapshots plus the commit subject and `Cyclopsctl-Task` trailer; no git invocation.
+- `tasks/local-task-commit.md` - Local cycle commit after the update phase (`loop.py`, `commit_staged_plan`): one path-breach repair before verification and a second check before commit; skip without a commit when identity, the stage list, or a red suite (`on_failure = continue`) cannot finish one; a failed `git commit` exits 1 and keeps the baseline.
+- `tasks/path-breach-repair.md` - One repair after a local path breach: move stray files back into `paths`, or reopen the done dependency that owns the file and resume it next; a second breach aborts. Logged in `.cyclopsctl/logs/path-repair.jsonl`.
 
 ## Runtime
 - `runtime/model-routing.md` - Complexity report lookup, default Composer/Grok/Fable bands, optional `[routing]` TOML/JSON rules, tier flags, and `ModelRouter`.
 - `runtime/model-discovery.md` - `Cursor.models.list()` wrapper, Composer/Grok tier selection (standard/fast), Fable/Opus preset detection, and `ModelCapabilities`.
 - `runtime/agent-session.md` - SDK `create`/`send`/`wait` wrapper, error classification, per-cycle `CycleSession`, same-agent continue after empty-detail run errors, and the Windows SDK bridge bootstrap with its env-fallback default client (fixes `missing_api_key` on `run.wait()`).
+- `runtime/parallel-agent-spike.md` - `parallel_spike.py` gate: two local agents on one `managed_sdk_bridge`, workdirs outside the checkout, `CannotHostSecondAgentError` without a second bridge, and `python -m cyclopsctl.parallel_spike` for manual acceptance.
 - `runtime/cloud-executor.md` - Cloud executor hub: task fields, `[cloud]`, capability check, cloud cycle vs local cycle, brief/reattach, `.cyclopsctl/cloud/` layout, holds and exit 6, billing/Cursor Web, and non-goals.
 - `runtime/cycle-orchestration.md` - Main implement → update run loop, cloud cycle branch and holds, phased gate/replan steps without consuming `--cycles`, agent guard, verification gating, and CLI exit 2–6 wiring.
 - `runtime/structured-logging.md` - Per-cycle text/JSONL logging, `CycleLogger`, and error context helpers.
@@ -130,7 +158,7 @@
 - `runtime/run-budget.md` - `[budget]` per-phase wall-clock/idle deadlines enforced by a `run.wait()` watchdog with `run.cancel()`, non-retryable budget breaches, advisory test budget and the handover `Test & Resource Budget` block.
 - `runtime/host-headroom.md` - `host.py` memory-headroom constants, `wait_for_memory_headroom`, bridge-retry polling, and `AgentRunError.is_host_pressure` from `_host_pressure_error` (import boundary for desk).
 - `runtime/resource-caps.md` - `[resources]` env caps (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `MAKEFLAGS`, `NODE_OPTIONS`, …) applied before bridge launch, operator-value precedence, and the doctor heavy-build/WSL warning.
-- `runtime/orchestrator-verification.md` - `[verification]`: cyclopsctl runs the full suite once per cycle (low priority, memory-capped, own hidden console, logged with per-attempt unique log names, shown as a live dashboard step) with bounded same-agent fix follow-ups; host-aware resource defaults (`host.py`), orphan sweep after bridge death (`process_tree.py`), memory-headroom wait and two-deaths stop in the retry loop, stale template refresh at launch, and durable `.cyclopsctl/logs/`.
+- `runtime/orchestrator-verification.md` - `[verification]`: cyclopsctl runs the full suite once per cycle (low priority, memory-capped, own hidden console, logged with per-attempt unique log names, shown as a live dashboard step), repeats one ordinary non-zero exit before any fix agent (`verify-cycle-N-flake.log`), then bounded same-agent fix follow-ups; host-aware resource defaults (`host.py`), orphan sweep after bridge death (`process_tree.py`), memory-headroom wait and two-deaths stop in the retry loop, stale template refresh at launch, and durable `.cyclopsctl/logs/`.
 - `setup/cli-configuration.md` also covers config auto-discovery (`<project-root>/cyclopsctl.toml`) and console isolation on Windows (`launch --console`, IDE-terminal detection, `console.py`).
 
 ## CLI
@@ -163,6 +191,24 @@
 - `testing/phased-acceptance-human.md` - PRD scenario 3 pytest (`test_phase_acceptance_human.py`): human G0 exit 3 after orient, `phases decide continue`, calibrate run, discover blocked until G1 passes.
 - `testing/phased-acceptance-stuck-cap.md` - PRD scenario 4 pytest (`test_phase_acceptance_stuck_cap.py`): calibrate deadlock, three empty stuck replans, exit 5, counter persists across restart, CLI stderr names phase and blocked task.
 - `testing/phased-unit-coverage.md` - PRD Math **Tests** bullets in unit modules (`test_gate_evaluate.py`, `test_replan_gate.py`, `test_phases_cli.py`): drift reject on agent `tasks.json` write, operator note only in gate replan prompt, failed gate skips re-mechanical.
+
+## Phase PRDs
+- `prd-parallel.md` - Phase PRD: parse-time vagueness warnings, one git commit per finished local task, one flake retry before verify-fix, and optional parallel tasks with non-overlapping path lists.
+- `prd-audit.md` - Factory sequence 6. `cyclopsctl audit` writes a local security report from optional scanners and read-only agents. It does not change the repo or the task queue. Parse it when its tuning defaults are accepted.
+- `prd-iteration.md` - Phase PRD: a scored loop that stays off unless the operator says yes. Scaffold tasks run once; later tasks are added from a measure command's numeric result.
+
+## Factory sequence
+
+Launch one tag at a time, in this order. Sequence 6 does not wait for 3, 4, or 5. Sequence 7 waits for 2 and 6.
+
+- `prd-factory-01-listener.md` - 1. `cyclopsctl factory listen` polls GitHub with `gh`, stores a baseline registry, and ignores the factory's own issues and pull requests.
+- `prd-factory-02-floor.md` - 2. Setup checklist and Windows floor. An approved bug issue becomes a pull request. A green external bug-fix can land on the experimental branch.
+- `prd-factory-03-talk.md` - 3. After classification, comment on the issue or pull request. Ask up to three questions when the class is unclear, and wait for a reply before a job starts.
+- `prd-factory-04-plan.md` - 4. A checked module map, then one PRD per module, run in order on one factory branch. One-bug approval stays on sequence 2.
+- `prd-factory-05-studio.md` - 5. Describe an app or a game, confirm a Rust or web stack, then hand the brief to sequence 4.
+- `prd-audit.md` - 6. The audit command. Same file as the phase-PRD entry above.
+- `prd-factory-07-audit.md` - 7. `cyclopsctl factory audit` runs the sequence 6 command and prints the report path.
+- `prd-factory-08-docs.md` - 8. A read-only docs report, then an approved pull request that touches docs only.
 
 ## Archive
 Completed product and phase PRDs. Living behavior is in the module docs above.

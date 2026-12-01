@@ -9,7 +9,7 @@ Generated and bundled workflow files use **`cyclopsctl tasks`** commands for que
 | Output | Template source | Native CLI references |
 |--------|-----------------|------------------------|
 | `ai-context.md` | `workflow-ai-context.md` | Update phase: `cyclopsctl tasks list pending`, `show`, `set-status` with `--project-root` |
-| `update-handover-prompt.md` | `workflow-update-handover-prompt.md` | Step commands use `cyclopsctl tasks set-status`, `list pending`, `show` |
+| `update-handover-prompt.md` | `workflow-update-handover-prompt.md` | Step commands use `cyclopsctl tasks set-status`; every task appends `CHANGELOG.md`; `README.md` changes only for user-facing or README-worthy information |
 
 For queue inspection (humans and debugging), bare **`cyclopsctl tasks list`** shows all tasks in a table (ID, status, complexity, dependencies). Filters: `pending`, `done`, or an exact status. See `docs/tasks/tasks-cli.md`.
 | `docs/index.md` | `docs-index.md` | No task CLI (index stub only) |

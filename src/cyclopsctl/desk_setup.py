@@ -20,6 +20,7 @@ from cyclopsctl.config import (
     load_config_file,
     parse_tasks_config,
 )
+from cyclopsctl.tasks.parse_prd import ParseCancelled
 from cyclopsctl.project_setup import (
     NewTagPipelineConfig,
     NewTagPipelineState,
@@ -203,6 +204,11 @@ def main(argv: list[str] | None = None) -> int:
     with redirect_stdio(log_path):
         try:
             run_desk_setup(project_root, args.prd, args.tag.strip())
+        except ParseCancelled:
+            from cyclopsctl.tasks.parse_prd import PARSE_CANCELLED_USER_MESSAGE
+
+            print(PARSE_CANCELLED_USER_MESSAGE, file=sys.stderr)
+            return 1
         except Exception as exc:
             print(f"desk_setup failed: {exc}", file=sys.stderr)
             traceback.print_exc()

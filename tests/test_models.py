@@ -18,12 +18,15 @@ from cyclopsctl.models import (
     detect_composer,
     detect_fable_high_thinking,
     detect_grok,
+    detect_neon_high,
     detect_opus_high_thinking,
     detect_opus_max,
     detect_sonnet_max,
     discover_model_capabilities,
+    extract_version_tuple,
     fetch_model_inventory,
     format_models_diagnostic,
+    sync_model_generations,
 )
 
 
@@ -563,3 +566,93 @@ def test_discover_model_capabilities_graceful_when_preset_names_differ():
     assert caps.opus_available is True
     assert caps.opus is not None
     assert caps.opus.id == "claude-opus-4.8-thinking-high"
+
+
+def test_extract_version_tuple_reads_dotted_and_hyphen_runs():
+    assert extract_version_tuple("grok-4.7") == (4, 7)
+    assert extract_version_tuple("grok-4-8") == (4, 8)
+    assert extract_version_tuple("claude-opus-5-5") == (5, 5)
+    assert extract_version_tuple("gemini-4-neon") == (4,)
+    assert extract_version_tuple("composer-2.5") == (2, 5)
+
+
+def test_detect_grok_prefers_4_8_over_4_7():
+    standard_high = (
+        ModelVariant(
+            display_name="Standard high",
+            params=(
+                ModelParameterValue(id="effort", value="high"),
+                ModelParameterValue(id="fast", value="false"),
+            ),
+        ),
+    )
+    models = [
+        SDKModel(id="grok-4.7", display_name="Cursor Grok 4.7", variants=standard_high),
+        SDKModel(id="grok-4.8", display_name="Cursor Grok 4.8", variants=standard_high),
+    ]
+    selection = detect_grok(models, grok_tier="standard")
+    assert selection is not None
+    assert selection.id == "grok-4.8"
+
+
+def test_detect_grok_prefers_stable_over_newer_preview():
+    standard_high = (
+        ModelVariant(
+            display_name="Standard high",
+            params=(
+                ModelParameterValue(id="effort", value="high"),
+                ModelParameterValue(id="fast", value="false"),
+            ),
+        ),
+    )
+    models = [
+        SDKModel(id="grok-4.7", display_name="Cursor Grok 4.7", variants=standard_high),
+        SDKModel(
+            id="grok-4.9-preview",
+            display_name="Cursor Grok 4.9 Preview",
+            variants=standard_high,
+        ),
+    ]
+    selection = detect_grok(models, grok_tier="standard")
+    assert selection is not None
+    assert selection.id == "grok-4.7"
+
+
+def test_detect_fable_prefers_5_3_over_5_2():
+    high = (
+        ModelVariant(
+            display_name="High",
+            params=(ModelParameterValue(id="effort", value="high"),),
+        ),
+    )
+    models = [
+        SDKModel(id="claude-fable-5-2-high", display_name="Fable 5.2", variants=high),
+        SDKModel(id="claude-fable-5-3-high", display_name="Fable 5.3", variants=high),
+    ]
+    selection = detect_fable_high_thinking(models)
+    assert selection is not None
+    assert selection.id == "claude-fable-5-3-high"
+
+
+def test_detect_neon_ignores_carbon_even_when_newer():
+    high = (
+        ModelVariant(
+            display_name="High",
+            params=(ModelParameterValue(id="effort", value="high"),),
+        ),
+    )
+    models = [
+        SDKModel(id="gemini-5-carbon", display_name="Gemini 5 Carbon", variants=high),
+        SDKModel(id="gemini-4-neon", display_name="Gemini 4 Neon", variants=high),
+    ]
+    selection = detect_neon_high(models)
+    assert selection is not None
+    assert selection.id == "gemini-4-neon"
+
+
+def test_sync_model_generations_notices_a_newer_grok(tmp_path):
+    older = [SDKModel(id="grok-4.7", display_name="Grok 4.7")]
+    assert sync_model_generations(tmp_path, older) == []
+    newer = [SDKModel(id="grok-4.8", display_name="Grok 4.8")]
+    notices = sync_model_generations(tmp_path, newer)
+    assert any("Grok 4.8 is available (was 4.7)" in line for line in notices)

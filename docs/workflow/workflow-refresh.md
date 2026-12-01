@@ -13,7 +13,7 @@ Older adopted repos may still have `ai-context.md` or `update-handover-prompt.md
 | File | Stale when |
 |------|------------|
 | `ai-context.md` | Missing `cyclopsctl tasks`, `Implementation Phase Rules`, or `Update Phase Rules` |
-| `update-handover-prompt.md` | Missing `cyclopsctl tasks` or `cyclopsctl tasks set-status`; selects the "lowest numeric" id; or **tells the agent to run a test command** (`update_prompt_runs_tests`: a line with `pytest` / `cargo test` / `npm test` / … and no negation such as "was **not** re-run"). Older generated files carried `- [ ] cargo test passes`, which re-runs a 30–60 min suite inside the 20‑min update budget. Matches glued into path tokens (`pytest-of-user`) are ignored. |
+| `update-handover-prompt.md` | Missing `cyclopsctl tasks`; **still instructs** the agent to run `cyclopsctl tasks set-status` (`update_prompt_tells_agent_set_status` — prohibition lines and markdown emphasis are stripped before matching); missing **Cyclopsctl owns status and commits**; selects the "lowest numeric" id; **tells the agent to run a test command** (`update_prompt_runs_tests`: a line with `pytest` / `cargo test` / `npm test` / … and no negation such as "was **not** re-run"); or omits `CHANGELOG.md` / `README.md` bookkeeping (`update_prompt_release_note_gaps`). Older prompts that marked tasks done via `set-status` are stale. Older generated files carried `- [ ] cargo test passes`, which re-runs a 30–60 min suite inside the 20‑min update budget. Matches glued into path tokens (`pytest-of-user`) are ignored. See `update-handover-ownership.md`. |
 | `docs/index.md` | Missing expected native workflow doc references |
 | `current-handover-prompt.md` | Contains obsolete external task CLI references only (never auto-refreshed) |
 

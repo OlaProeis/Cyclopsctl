@@ -23,7 +23,7 @@ Launch keeps all PRD-change detection, tag proposal, `--no-new-tag`, and interac
 8. `sync_current_handover`
 9. `write_last_parsed_prd`
 
-Failures propagate as raised exceptions. Launch wraps `TasksCliError`, `BootstrapError`, and `ValueError` as `LaunchPrdChangeError`.
+Failures propagate as raised exceptions. Launch wraps `TasksCliError`, `BootstrapError`, and `ValueError` as `LaunchPrdChangeError`. `ParseCancelled` is not wrapped; the pipeline rolls back tag keys and `currentTag` then re-raises (see [parse-prd-cancel-restore.md](../tasks/parse-prd-cancel-restore.md)).
 
 ## API
 

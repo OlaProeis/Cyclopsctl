@@ -47,6 +47,7 @@ from cyclopsctl.runner import (
 )
 from cyclopsctl.tasks.cli import ALLOWED_STATUSES
 from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR, normalize_cloud_fields
+from cyclopsctl.tasks.paths import normalize_prd_text, normalize_task_paths
 from cyclopsctl.tasks.store import (
     DEFAULT_TAG,
     TaskStore,
@@ -71,6 +72,7 @@ KNOWN_OPTIONAL_FIELDS = (
     "needsRepo",
     "resultPath",
     "manualVerification",
+    "paths",
 )
 
 _CLOUD_OPTIONAL_KEYS = frozenset(
@@ -80,6 +82,13 @@ _CLOUD_OPTIONAL_KEYS = frozenset(
 
 class ParsePrdError(RuntimeError):
     """PRD parse pipeline failure."""
+
+
+PARSE_CANCELLED_USER_MESSAGE = "Parse cancelled; task store unchanged."
+
+
+class ParseCancelled(Exception):
+    """Operator declined to save a parse that still has vagueness warnings."""
 
 
 @dataclass(frozen=True)
@@ -107,6 +116,7 @@ class ParsePrdConfig:
     mark_tasks: bool = False
     cloud_max_tasks: int = 5
     allow_phases: bool = True
+    assume_yes: bool = False
 
 
 def _log_parse_progress(message: str) -> None:
@@ -238,6 +248,8 @@ def render_repair_prompt(
         f"{invalid_response.strip()}\n\n"
         "Return corrected JSON only — no markdown fences or commentary. "
         "Use the same schema: a JSON object with a `tasks` array. "
+        "Each warning may include `choices` (one to four replacement sentences) "
+        "and `taskIds` (positive task id numbers). "
         f"{phase_clause}"
         "Task ids must be sequential integers starting at 1. "
         'Every task `status` must be "pending". '
@@ -324,6 +336,7 @@ def _normalize_task_record(
     *,
     index: int,
     project_root: Path,
+    require_paths: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(task, dict):
         raise TaskStoreValidationError(f"task at index {index} must be a JSON object")
@@ -382,6 +395,15 @@ def _normalize_task_record(
             manual_verification = str(task.get("manualVerification") or "").strip()
             if manual_verification:
                 normalized["manualVerification"] = manual_verification
+        elif field == "paths":
+            if require_paths or "paths" in task:
+                paths = normalize_task_paths(
+                    task.get("paths"),
+                    task_id=numeric_id,
+                    required=require_paths,
+                )
+                if paths or require_paths or "paths" in task:
+                    normalized["paths"] = paths
         elif field in _CLOUD_OPTIONAL_KEYS and field in task:
             normalized[field] = task[field]
 
@@ -400,6 +422,7 @@ def validate_parsed_tasks(
     tasks: list[dict[str, Any]],
     *,
     project_root: Path | None = None,
+    require_paths: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate agent-produced tasks: sequential ids from 1 and allowed statuses."""
     if not tasks:
@@ -407,7 +430,12 @@ def validate_parsed_tasks(
 
     root = _resolve_parse_project_root(project_root)
     normalized = [
-        _normalize_task_record(task, index=index, project_root=root)
+        _normalize_task_record(
+            task,
+            index=index,
+            project_root=root,
+            require_paths=require_paths,
+        )
         for index, task in enumerate(tasks)
     ]
     ids = [task["id"] for task in normalized]
@@ -444,6 +472,7 @@ def parse_tasks_payload(
     payload: Any,
     *,
     project_root: Path | None = None,
+    require_paths: bool = True,
 ) -> list[dict[str, Any]]:
     """Parse and validate tasks from decoded JSON."""
     if isinstance(payload, list):
@@ -455,12 +484,16 @@ def parse_tasks_payload(
     else:
         raise TaskStoreValidationError("parsed JSON must be an object or array")
 
-    return validate_parsed_tasks(tasks_raw, project_root=project_root)
+    return validate_parsed_tasks(
+        tasks_raw,
+        project_root=project_root,
+        require_paths=require_paths,
+    )
 
 
 def parse_tasks_response(response_text: str) -> list[dict[str, Any]]:
     """Extract JSON from an agent response and validate task records."""
-    tasks, _phases, _assessment = interpret_parse_response(response_text)
+    tasks, _phases, _assessment, _warnings = interpret_parse_response(response_text)
     return tasks
 
 
@@ -535,6 +568,416 @@ def validate_cloud_marking(
         )
 
 
+_MAX_WARNING_CHOICES = 4
+_MAX_CHOICE_LENGTH = 500
+_TASK_TEXT_FIELDS = (
+    "title",
+    "description",
+    "details",
+    "testStrategy",
+    "manualVerification",
+)
+
+
+@dataclass(frozen=True)
+class ParseWarning:
+    """One PRD vagueness warning from the parse model."""
+
+    prd_excerpt: str
+    reason: str
+    choices: tuple[str, ...] = ()
+    task_ids: tuple[int, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "prdExcerpt": self.prd_excerpt,
+            "reason": self.reason,
+        }
+        if self.choices:
+            payload["choices"] = list(self.choices)
+        if self.task_ids:
+            payload["taskIds"] = list(self.task_ids)
+        return payload
+
+
+def _parse_warning_choices(
+    item: dict[str, Any],
+    index: int,
+    excerpt: str,
+) -> tuple[str, ...]:
+    if "choices" not in item or item.get("choices") is None:
+        return ()
+    raw = item.get("choices")
+    if not isinstance(raw, list):
+        raise TaskStoreValidationError(f"warnings[{index}].choices must be an array")
+    if not raw:
+        return ()
+    if len(raw) > _MAX_WARNING_CHOICES:
+        raise TaskStoreValidationError(
+            f"warnings[{index}].choices must have at most {_MAX_WARNING_CHOICES} sentences"
+        )
+    excerpt_collapsed = " ".join(excerpt.split())
+    choices: list[str] = []
+    for choice_index, choice in enumerate(raw):
+        if not isinstance(choice, str) or not choice.strip():
+            raise TaskStoreValidationError(
+                f"warnings[{index}].choices[{choice_index}] must be a non-empty string"
+            )
+        text = " ".join(choice.split())
+        if len(text) > _MAX_CHOICE_LENGTH:
+            raise TaskStoreValidationError(
+                f"warnings[{index}].choices[{choice_index}] is longer than {_MAX_CHOICE_LENGTH} characters"
+            )
+        if text == excerpt_collapsed:
+            raise TaskStoreValidationError(
+                f"warnings[{index}].choices[{choice_index}] repeats the PRD excerpt"
+            )
+        if text in choices:
+            raise TaskStoreValidationError(
+                f"warnings[{index}].choices repeats {text!r}"
+            )
+        choices.append(text)
+    return tuple(choices)
+
+
+def _parse_warning_task_ids(item: dict[str, Any], index: int) -> tuple[int, ...]:
+    if "taskIds" not in item or item.get("taskIds") is None:
+        return ()
+    raw = item.get("taskIds")
+    if not isinstance(raw, list):
+        raise TaskStoreValidationError(f"warnings[{index}].taskIds must be an array")
+    ids: list[int] = []
+    for task_index, value in enumerate(raw):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise TaskStoreValidationError(
+                f"warnings[{index}].taskIds[{task_index}] must be a positive integer"
+            )
+        if value in ids:
+            raise TaskStoreValidationError(
+                f"warnings[{index}].taskIds repeats {value}"
+            )
+        ids.append(value)
+    return tuple(ids)
+
+
+def parse_warnings_raw(raw: Any) -> list[ParseWarning]:
+    """Validate the top-level ``warnings`` array from decoded JSON."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise TaskStoreValidationError("warnings must be an array")
+    parsed: list[ParseWarning] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise TaskStoreValidationError(f"warnings[{index}] must be a JSON object")
+        excerpt_raw = item.get("prdExcerpt")
+        reason_raw = item.get("reason")
+        if not isinstance(excerpt_raw, str) or not excerpt_raw.strip():
+            raise TaskStoreValidationError(
+                f"warnings[{index}].prdExcerpt must be a non-empty string"
+            )
+        if not isinstance(reason_raw, str) or not reason_raw.strip():
+            raise TaskStoreValidationError(
+                f"warnings[{index}].reason must be a non-empty string"
+            )
+        excerpt = normalize_prd_text(excerpt_raw.strip())
+        parsed.append(
+            ParseWarning(
+                prd_excerpt=excerpt,
+                reason=reason_raw.strip(),
+                choices=_parse_warning_choices(item, index, excerpt),
+                task_ids=_parse_warning_task_ids(item, index),
+            )
+        )
+    return parsed
+
+
+def extract_warnings_from_payload(payload: Any) -> list[ParseWarning]:
+    """Return validated warnings; missing key is treated as ``[]``."""
+    if not isinstance(payload, dict):
+        return []
+    if "warnings" not in payload:
+        return []
+    return parse_warnings_raw(payload.get("warnings"))
+
+
+PARSE_WARNINGS_REL = Path(".cyclopsctl/tasks/parse-warnings")
+
+_UNATTENDED_WARNINGS = (
+    "accepted vagueness warnings because nobody was there to answer"
+)
+
+
+def _normalization_map(text: str) -> tuple[str, list[int]]:
+    """Return normalized text and the raw index of each normalized character."""
+    raw_of_newline: list[int] = []
+    newline_chars: list[str] = []
+    index = 0
+    while index < len(text):
+        if text.startswith("\r\n", index):
+            newline_chars.append("\n")
+            raw_of_newline.append(index)
+            index += 2
+        elif text[index] == "\r":
+            newline_chars.append("\n")
+            raw_of_newline.append(index)
+            index += 1
+        else:
+            newline_chars.append(text[index])
+            raw_of_newline.append(index)
+            index += 1
+    normalized = "".join(newline_chars)
+    out_chars: list[str] = []
+    out_raw: list[int] = []
+    cursor = 0
+    length = len(normalized)
+    while cursor < length:
+        line_start = cursor
+        while cursor < length and normalized[cursor] != "\n":
+            cursor += 1
+        line_end = cursor
+        kept = line_end
+        while kept > line_start and normalized[kept - 1] in " \t":
+            kept -= 1
+        for position in range(line_start, kept):
+            out_chars.append(normalized[position])
+            out_raw.append(raw_of_newline[position])
+        if cursor < length and normalized[cursor] == "\n":
+            out_chars.append("\n")
+            out_raw.append(raw_of_newline[cursor])
+            cursor += 1
+    return "".join(out_chars), out_raw
+
+
+def replace_prd_excerpt(text: str, excerpt: str, replacement: str) -> tuple[str, bool]:
+    """Replace every occurrence of ``excerpt`` in ``text``.
+
+    Matching ignores trailing spaces on a line and ``CRLF`` versus ``LF``.
+    Returns the new text and whether anything changed.
+    """
+    needle = normalize_prd_text(excerpt)
+    if not needle:
+        return text, False
+    normalized, raw_of = _normalization_map(text)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        found = normalized.find(needle, start)
+        if found < 0:
+            break
+        end = found + len(needle)
+        raw_start = raw_of[found]
+        raw_end = raw_of[end] if end < len(raw_of) else len(text)
+        spans.append((raw_start, raw_end))
+        start = end
+    if not spans:
+        return text, False
+    for raw_start, raw_end in reversed(spans):
+        text = text[:raw_start] + replacement + text[raw_end:]
+    return text, True
+
+
+def apply_warning_choice(
+    tasks: Sequence[dict[str, Any]],
+    warning: dict[str, Any],
+    choice: str,
+) -> list[dict[str, Any]]:
+    """Put ``choice`` into the tasks that quote the warning or are listed on it."""
+    excerpt = str(warning.get("prdExcerpt") or "")
+    listed = {int(task_id) for task_id in warning.get("taskIds") or []}
+    updated: list[dict[str, Any]] = []
+    for task in tasks:
+        copy = dict(task)
+        for field in _TASK_TEXT_FIELDS:
+            value = copy.get(field)
+            if isinstance(value, str):
+                replaced, _changed = replace_prd_excerpt(value, excerpt, choice)
+                copy[field] = replaced
+        task_id = copy.get("id")
+        if isinstance(task_id, int) and not isinstance(task_id, bool) and task_id in listed:
+            details = str(copy.get("details") or "")
+            if choice not in details:
+                details = details.rstrip()
+                copy["details"] = (
+                    f"{details}\n\nDecision: {choice}".strip()
+                    if details
+                    else f"Decision: {choice}"
+                )
+        updated.append(copy)
+    return updated
+
+
+def _read_warning_line(prompt: str) -> str:
+    print(prompt, file=sys.stderr, end="", flush=True)
+    return sys.stdin.readline()
+
+
+def _ask_warning_choice(
+    index: int,
+    total: int,
+    warning: dict[str, Any],
+    read_line: Callable[[str], str],
+) -> str | None:
+    """Return the replacement sentence, or None to leave the PRD sentence.
+
+    Raises ``ParseCancelled`` when the operator cancels or the stream ends.
+    """
+    choices = [str(choice) for choice in warning.get("choices") or []]
+    excerpt = str(warning.get("prdExcerpt") or "")
+    reason = str(warning.get("reason") or "")
+    print(f"{index}/{total}. {excerpt}", file=sys.stderr)
+    print(f"   {reason}", file=sys.stderr)
+    for number, choice in enumerate(choices, start=1):
+        print(f"   {number}) {choice}", file=sys.stderr)
+    leave_number = len(choices) + 1
+    cancel_number = len(choices) + 2
+    print(f"   {leave_number}) Leave it as written", file=sys.stderr)
+    print(f"   {cancel_number}) Cancel the parse", file=sys.stderr)
+    while True:
+        line = read_line(f"   Choice [{leave_number}]: ")
+        if line == "":
+            raise ParseCancelled(
+                "parse cancelled: vagueness warnings were not accepted"
+            )
+        picked = line.strip().lower()
+        if picked in {"", "y", "yes"}:
+            print("   Using: Leave it as written", file=sys.stderr)
+            return None
+        if picked in {"n", "no", "cancel"}:
+            raise ParseCancelled(
+                "parse cancelled: vagueness warnings were not accepted"
+            )
+        if picked.isdigit():
+            number = int(picked)
+            if 1 <= number <= len(choices):
+                chosen = choices[number - 1]
+                print(f"   Using: {chosen}", file=sys.stderr)
+                return chosen
+            if number == leave_number:
+                print("   Using: Leave it as written", file=sys.stderr)
+                return None
+            if number == cancel_number:
+                raise ParseCancelled(
+                    "parse cancelled: vagueness warnings were not accepted"
+                )
+        print(
+            f"   Enter a number from 1 to {cancel_number}.",
+            file=sys.stderr,
+        )
+
+
+def _leave_warning_records(
+    warnings: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    return [{**dict(warning), "decision": "leave"} for warning in warnings]
+
+
+def resolve_parse_warnings(
+    warnings: Sequence[dict[str, Any]],
+    tasks: list[dict[str, Any]],
+    *,
+    prd_text: str,
+    assume_yes: bool,
+    stdin_is_tty: bool | None = None,
+    read_line: Callable[[str], str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Ask one question per warning, then keep the parsed tasks.
+
+    A picked answer replaces that PRD sentence and the same words in the tasks
+    that quote it or list it in ``taskIds``. Leave-it-as-written saves the
+    queue without editing. Cancel raises ``ParseCancelled`` before any save.
+
+    ``--yes`` and a non-TTY leave every warning as written and do not ask.
+    Returns recorded warnings, tasks, and the new PRD text when it changed.
+    """
+    if not warnings:
+        return [], tasks, None
+    interactive = sys.stdin.isatty() if stdin_is_tty is None else stdin_is_tty
+    if assume_yes or not interactive:
+        for index, warning in enumerate(warnings, start=1):
+            print(f"{index}. {warning.get('prdExcerpt', '')}", file=sys.stderr)
+            print(f"   {warning.get('reason', '')}", file=sys.stderr)
+        _log_parse_progress(_UNATTENDED_WARNINGS)
+        return _leave_warning_records(warnings), tasks, None
+
+    reader = read_line or _read_warning_line
+    recorded: list[dict[str, Any]] = []
+    updated_tasks = tasks
+    updated_prd = prd_text
+    prd_changed = False
+    total = len(warnings)
+    for index, warning in enumerate(warnings, start=1):
+        choice = _ask_warning_choice(index, total, warning, reader)
+        record = dict(warning)
+        if choice is None:
+            record["decision"] = "leave"
+        else:
+            record["decision"] = "choice"
+            record["choice"] = choice
+            replaced, changed = replace_prd_excerpt(
+                updated_prd,
+                str(warning.get("prdExcerpt") or ""),
+                choice,
+            )
+            if changed:
+                updated_prd = replaced
+                prd_changed = True
+            updated_tasks = apply_warning_choice(updated_tasks, warning, choice)
+        recorded.append(record)
+    return recorded, updated_tasks, updated_prd if prd_changed else None
+
+
+def _write_prd_preserving_newlines(path: Path, updated_lf: str) -> None:
+    """Write ``updated_lf`` without flipping the file's existing newline style."""
+    disk = path.read_bytes()
+    newline = "\r\n" if b"\r\n" in disk else "\n"
+    payload = updated_lf.replace("\r\n", "\n").replace("\n", newline)
+    write_atomic(path, payload, newline="")
+
+
+def write_accepted_parse_warnings(
+    project_root: Path,
+    *,
+    tag: str,
+    prd: Path,
+    warnings: Sequence[dict[str, Any]],
+) -> Path:
+    """Overwrite ``.cyclopsctl/tasks/parse-warnings/<tag>.json`` for this tag."""
+    from cyclopsctl.tasks.tag_filename import sanitize_tag_filename
+
+    directory = project_root.resolve() / PARSE_WARNINGS_REL
+    path = directory / f"{sanitize_tag_filename(tag)}.json"
+    try:
+        prd_value = prd.resolve().relative_to(project_root.resolve()).as_posix()
+    except ValueError:
+        prd_value = str(prd.resolve())
+    payload = {
+        "prd": prd_value,
+        "tag": tag,
+        "accepted": True,
+        "warnings": [dict(item) for item in warnings],
+    }
+    write_atomic(
+        path,
+        json.dumps(payload, indent=2) + "\n",
+    )
+    return path
+
+
+def filter_warnings_by_prd(
+    warnings: Sequence[ParseWarning],
+    prd_content: str,
+) -> list[ParseWarning]:
+    """Drop warnings whose excerpt is not a substring of the PRD."""
+    prd_norm = normalize_prd_text(prd_content)
+    kept: list[ParseWarning] = []
+    for warning in warnings:
+        excerpt_norm = normalize_prd_text(warning.prd_excerpt)
+        if excerpt_norm in prd_norm:
+            kept.append(warning)
+    return kept
+
+
 def _phase_names_from_payload(payload: Any) -> list[str] | None:
     """Return ordered phase names, or None when the payload has no phases key."""
     if not isinstance(payload, dict) or "phases" not in payload:
@@ -564,8 +1007,14 @@ def interpret_parse_response(
     *,
     project_root: Path | None = None,
     cloud_config: CloudConfig | None = None,
-) -> tuple[list[dict[str, Any]], list[str] | None, CloudAssessment | None]:
-    """Extract tasks, optional phase names, and optional cloud assessment from a reply."""
+    prd_content: str | None = None,
+) -> tuple[
+    list[dict[str, Any]],
+    list[str] | None,
+    CloudAssessment | None,
+    list[dict[str, Any]],
+]:
+    """Extract tasks, optional phase names, cloud assessment, and warnings from a reply."""
     json_text = extract_json_text(response_text)
     try:
         payload = json.loads(json_text)
@@ -573,13 +1022,16 @@ def interpret_parse_response(
         raise ParsePrdError(f"invalid JSON in agent response: {exc}") from exc
     try:
         assessment = extract_cloud_assessment_from_payload(payload)
+        warnings = extract_warnings_from_payload(payload)
         tasks = parse_tasks_payload(payload, project_root=project_root)
         phases = _phase_names_from_payload(payload)
     except TaskStoreValidationError as exc:
         raise ParsePrdError(str(exc)) from exc
     marking = cloud_config if cloud_config is not None else CloudConfig(mark_tasks=False)
     validate_cloud_marking(tasks, assessment, marking)
-    return tasks, phases, assessment
+    if prd_content is not None:
+        warnings = filter_warnings_by_prd(warnings, prd_content)
+    return tasks, phases, assessment, [w.to_dict() for w in warnings]
 
 
 def _phases_config_for_names(tag: str, names: Sequence[str]) -> PhasesConfig:
@@ -895,12 +1347,15 @@ def parse_prd_with_cursor(
     )
     cloud_assessment: CloudAssessment | None = None
 
-    def _accept(response_text: str) -> tuple[list[dict[str, Any]], list[str] | None]:
+    def _accept(
+        response_text: str,
+    ) -> tuple[list[dict[str, Any]], list[str] | None, list[dict[str, Any]]]:
         nonlocal cloud_assessment
-        tasks, phase_names, cloud_assessment = interpret_parse_response(
+        tasks, phase_names, cloud_assessment, warnings = interpret_parse_response(
             response_text,
             project_root=resolved_root,
             cloud_config=cloud_marking,
+            prd_content=prd_content,
         )
         ignore_new_phases = append and existing_phases is not None
         if ignore_new_phases and phase_names:
@@ -922,10 +1377,10 @@ def parse_prd_with_cursor(
             phases_config=validation_config,
             allow_phases=cfg.allow_phases,
         )
-        return tasks, phase_names
+        return tasks, phase_names, warnings
 
     try:
-        tasks, phase_names = _accept(response)
+        tasks, phase_names, warnings = _accept(response)
     except ParsePrdError as first_error:
         _log_parse_progress("invalid JSON from agent; retrying once with repair prompt")
         repair_prompt = render_repair_prompt(
@@ -944,12 +1399,18 @@ def parse_prd_with_cursor(
             list_models=list_models,
         )
         try:
-            tasks, phase_names = _accept(repair_response)
+            tasks, phase_names, warnings = _accept(repair_response)
         except ParsePrdError as second_error:
             raise ParsePrdError(
                 f"PRD parse failed after repair retry: {second_error}"
             ) from second_error
 
+    warnings, tasks, new_prd = resolve_parse_warnings(
+        warnings,
+        tasks,
+        prd_text=prd_content,
+        assume_yes=cfg.assume_yes,
+    )
     if phase_names and cfg.allow_phases:
         write_default_phases_if_absent(
             resolved_root,
@@ -957,6 +1418,18 @@ def parse_prd_with_cursor(
             phase_names=phase_names,
         )
     persist_parsed_tasks(store, tasks, tag=active_tag, append=append)
+    if new_prd is not None:
+        _write_prd_preserving_newlines(resolved_prd, new_prd)
+        from cyclopsctl.prd_capabilities import refresh_capability_prd_hash
+
+        refresh_capability_prd_hash(resolved_root, active_tag, resolved_prd)
+    if warnings:
+        write_accepted_parse_warnings(
+            resolved_root,
+            tag=active_tag,
+            prd=resolved_prd,
+            warnings=warnings,
+        )
     write_last_parsed_prd(resolved_root, resolved_prd, tag=active_tag)
     if cloud_assessment is not None:
         _log_parse_progress(

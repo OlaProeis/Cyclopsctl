@@ -7,12 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from cyclopsctl.tasks.cli import format_show_plain, get_task_show_detail
 from cyclopsctl.tasks.store import (
     CircularDependencyError,
     TagState,
     TaskStore,
     TaskStoreCorruptError,
     TaskStoreNotFoundError,
+    TaskStoreValidationError,
     ensure_native_layout,
     load_complexity_report,
     load_tag_state,
@@ -27,6 +29,7 @@ from cyclopsctl.tasks.store import (
     save_tasks_document,
     set_current_tag,
     validate_no_circular_dependencies,
+    validate_stored_task_paths,
 )
 
 
@@ -305,6 +308,67 @@ def test_task_store_set_current_tag(project_root: Path):
     store.set_current_tag("phase-5")
     assert store.current_tag() == "phase-5"
     assert store.load_tag_state().current_tag == "phase-5"
+
+
+def test_tasks_document_round_trip_with_paths(project_root: Path) -> None:
+    path = project_root / ".cyclopsctl/tasks/tasks.json"
+    path.parent.mkdir(parents=True)
+    task = _sample_task(1)
+    task["paths"] = ["src/foo.py", "tests/test_foo.py"]
+    payload = {"master": {"tasks": [task]}}
+    save_tasks_document(path, payload)
+    loaded = load_tasks_document(path)
+    assert loaded["master"]["tasks"][0]["paths"] == [
+        "src/foo.py",
+        "tests/test_foo.py",
+    ]
+
+
+def test_tasks_document_round_trip_without_paths(project_root: Path) -> None:
+    path = project_root / ".cyclopsctl/tasks/tasks.json"
+    path.parent.mkdir(parents=True)
+    payload = {"master": {"tasks": [_sample_task(1)]}}
+    save_tasks_document(path, payload)
+    loaded = load_tasks_document(path)
+    assert "paths" not in loaded["master"]["tasks"][0]
+
+
+def test_validate_stored_task_paths_rejects_non_list() -> None:
+    with pytest.raises(TaskStoreValidationError, match="paths must be a list"):
+        validate_stored_task_paths("src/foo.py", task_id=1)
+
+
+def test_validate_stored_task_paths_rejects_non_string_entries() -> None:
+    with pytest.raises(TaskStoreValidationError, match=r"paths\[1\] must be a string"):
+        validate_stored_task_paths(["src/a.py", 2], task_id=3)
+
+
+def test_tasks_document_rejects_invalid_paths(project_root: Path) -> None:
+    path = project_root / ".cyclopsctl/tasks/tasks.json"
+    path.parent.mkdir(parents=True)
+    payload = {"master": {"tasks": [{**_sample_task(1), "paths": 42}]}}
+    with pytest.raises(TaskStoreValidationError, match="paths must be a list"):
+        save_tasks_document(path, payload)
+
+
+def test_show_plain_includes_paths_when_non_empty(project_root: Path) -> None:
+    path = project_root / ".cyclopsctl/tasks/tasks.json"
+    path.parent.mkdir(parents=True)
+    task = _sample_task(5, title="With paths")
+    task["paths"] = ["src/a.py", "src/b.py"]
+    save_tag_tasks(path, [task], merge=False)
+    detail = get_task_show_detail(project_root, "5")
+    rendered = format_show_plain(detail)
+    assert "Paths: src/a.py, src/b.py" in rendered
+
+
+def test_show_plain_omits_paths_when_missing(project_root: Path) -> None:
+    path = project_root / ".cyclopsctl/tasks/tasks.json"
+    path.parent.mkdir(parents=True)
+    save_tag_tasks(path, [_sample_task(6, title="No paths")], merge=False)
+    detail = get_task_show_detail(project_root, "6")
+    rendered = format_show_plain(detail)
+    assert "Paths:" not in rendered
 
 
 def test_saved_json_is_pretty_printed(project_root: Path):

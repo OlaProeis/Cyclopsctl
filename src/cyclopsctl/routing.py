@@ -49,7 +49,10 @@ ModelAlias = Literal[
     "grok-fast",
     "fable-high-thinking",
     "opus-high-thinking",
+    "neon-high",
 ]
+
+ADVANCED_MODEL_CHOICES = frozenset({"neon", "opus", "fable", "grok"})
 
 KNOWN_MODEL_ALIASES: frozenset[str] = frozenset(
     {
@@ -73,6 +76,10 @@ KNOWN_MODEL_ALIASES: frozenset[str] = frozenset(
         "fable-5",
         "opus",
         "opus-high-thinking",
+        "neon",
+        "neon-high",
+        "gemini-neon",
+        "gemini-4-neon",
     }
 )
 
@@ -97,6 +104,10 @@ _ALIAS_TO_CANONICAL: dict[str, ModelAlias | str] = {
     "fable-5": "fable-high-thinking",
     "opus": "opus-high-thinking",
     "opus-high-thinking": "opus-high-thinking",
+    "neon": "neon-high",
+    "neon-high": "neon-high",
+    "gemini-neon": "neon-high",
+    "gemini-4-neon": "neon-high",
 }
 
 _EXPLICIT_MODEL_ID_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9._-]*$")
@@ -143,6 +154,7 @@ class RoutingConfig:
     grok_tier: str = "standard"
     opus_enabled: bool = True
     fable_enabled: bool = True
+    advanced_model: str | None = None
 
     @property
     def uses_custom_rules(self) -> bool:
@@ -158,6 +170,7 @@ class RoutingDecision:
     used_opus: bool
     used_fable: bool = False
     used_grok: bool = False
+    used_neon: bool = False
     fallback: bool = False
 
     @property
@@ -243,6 +256,32 @@ def load_complexity_report(path: Path | None) -> ComplexityReport:
     return inspect_complexity_report(path).report
 
 
+def _family_alias(normalized: str) -> str | None:
+    """Map a versioned catalog id onto the current family alias.
+
+    ``grok-4.8`` and ``fable-5.3`` stay valid without a cyclopsctl release.
+    Names with no version, such as ``composer-ultra``, stay unknown aliases.
+    Carbon is not a Neon alias.
+    """
+    from cyclopsctl.models import extract_version_tuple
+
+    if not extract_version_tuple(normalized):
+        return None
+    if "carbon" in normalized:
+        return None
+    if "neon" in normalized:
+        return "neon"
+    if normalized.startswith("grok"):
+        return "grok-fast" if "fast" in normalized else "grok"
+    if normalized.startswith("fable"):
+        return "fable"
+    if normalized.startswith("opus"):
+        return "opus"
+    if normalized.startswith("composer"):
+        return "composer-fast" if "fast" in normalized else "composer"
+    return None
+
+
 def _normalize_model_reference(value: object, *, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise RoutingConfigError(f"{label} must be a non-empty string")
@@ -250,6 +289,9 @@ def _normalize_model_reference(value: object, *, label: str) -> str:
     normalized = stripped.lower()
     if normalized in KNOWN_MODEL_ALIASES:
         return normalized
+    family = _family_alias(normalized)
+    if family is not None:
+        return family
     if normalized.startswith(("composer", "opus", "grok", "fable")):
         raise RoutingConfigError(f"unknown model alias or id in {label}: {value!r}")
     if _EXPLICIT_MODEL_ID_PATTERN.fullmatch(stripped):
@@ -372,6 +414,7 @@ def parse_routing_config(data: Mapping[str, Any]) -> RoutingConfig:
     if not isinstance(fable_enabled_raw, bool):
         raise RoutingConfigError("routing.fable_enabled must be a boolean")
     fable_enabled = fable_enabled_raw
+    advanced_model = _parse_advanced_model(data.get("advanced_model"))
 
     return RoutingConfig(
         rules=rules,
@@ -380,7 +423,57 @@ def parse_routing_config(data: Mapping[str, Any]) -> RoutingConfig:
         grok_tier=grok_tier,
         opus_enabled=opus_enabled,
         fable_enabled=fable_enabled,
+        advanced_model=advanced_model,
     )
+
+
+def _parse_advanced_model(raw: object | None) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise RoutingConfigError(
+            "routing.advanced_model must be neon, opus, fable, or grok"
+        )
+    normalized = raw.strip().lower()
+    aliases = {
+        "neon": "neon",
+        "gemini-neon": "neon",
+        "gemini-4-neon": "neon",
+        "opus": "opus",
+        "opus-high-thinking": "opus",
+        "fable": "fable",
+        "fable-high-thinking": "fable",
+        "grok": "grok",
+        "grok-standard": "grok",
+    }
+    chosen = aliases.get(normalized, normalized)
+    if chosen not in ADVANCED_MODEL_CHOICES:
+        raise RoutingConfigError(
+            "routing.advanced_model must be neon, opus, fable, or grok "
+            f"(got: {raw!r})"
+        )
+    return chosen
+
+
+def effective_advanced_model(
+    routing_config: RoutingConfig | None,
+    *,
+    fable_enabled: bool = True,
+    opus_enabled: bool = True,
+) -> str:
+    """Family used for complexity 9–10.
+
+    Missing ``advanced_model`` keeps the previous default: Fable, or Grok when
+    Fable is disabled. A saved family is not replaced by a newer different family.
+    """
+    chosen = routing_config.advanced_model if routing_config is not None else None
+    if not chosen:
+        return "grok" if not fable_enabled else "fable"
+    if chosen == "fable" and not fable_enabled:
+        return "grok"
+    if chosen == "opus" and not opus_enabled:
+        return "grok"
+    return chosen
 
 
 def load_routing_config_from_json(path: Path) -> RoutingConfig:
@@ -401,19 +494,19 @@ def resolve_model_alias(
     *,
     capabilities: ModelCapabilities,
     grok_tier: str = "standard",
-) -> tuple[ModelSelection, bool, bool, bool]:
+) -> tuple[ModelSelection, bool, bool, bool, bool]:
     """
     Resolve a model alias or explicit id to a ``ModelSelection``.
 
-    Returns ``(selection, used_opus, used_fable, used_grok)``.
+    Returns ``(selection, used_opus, used_fable, used_grok, used_neon)``.
     """
     canonical = _ALIAS_TO_CANONICAL.get(model_ref.lower(), model_ref)
     if canonical == "composer-standard":
-        return capabilities.composer_standard, False, False, False
+        return capabilities.composer_standard, False, False, False, False
     if canonical == "composer-fast":
         if capabilities.composer_fast is not None:
-            return capabilities.composer_fast, False, False, False
-        return capabilities.composer_standard, False, False, False
+            return capabilities.composer_fast, False, False, False, False
+        return capabilities.composer_standard, False, False, False, False
     if canonical == "grok-standard":
         # Respect run-level grok_tier when rules say "grok" / "grok-standard".
         preferred = capabilities.grok
@@ -422,25 +515,29 @@ def resolve_model_alias(
         elif capabilities.grok_standard is not None:
             preferred = capabilities.grok_standard
         if preferred is not None:
-            return preferred, False, False, True
-        return capabilities.composer, False, False, False
+            return preferred, False, False, True, False
+        return capabilities.composer, False, False, False, False
     if canonical == "grok-fast":
         if capabilities.grok_fast is not None:
-            return capabilities.grok_fast, False, False, True
+            return capabilities.grok_fast, False, False, True, False
         if capabilities.grok_standard is not None:
-            return capabilities.grok_standard, False, False, True
+            return capabilities.grok_standard, False, False, True, False
         if capabilities.grok is not None:
-            return capabilities.grok, False, False, True
-        return capabilities.composer, False, False, False
+            return capabilities.grok, False, False, True, False
+        return capabilities.composer, False, False, False, False
     if canonical == "fable-high-thinking":
         if capabilities.fable_available and capabilities.fable is not None:
-            return capabilities.fable, False, True, False
-        return capabilities.composer, False, False, False
+            return capabilities.fable, False, True, False, False
+        return capabilities.composer, False, False, False, False
     if canonical == "opus-high-thinking":
         if capabilities.opus_available and capabilities.opus is not None:
-            return capabilities.opus, True, False, False
-        return capabilities.composer, False, False, False
-    return ModelSelection(id=model_ref), False, False, False
+            return capabilities.opus, True, False, False, False
+        return capabilities.composer, False, False, False, False
+    if canonical == "neon-high":
+        if capabilities.neon_available and capabilities.neon is not None:
+            return capabilities.neon, False, False, False, True
+        return capabilities.composer, False, False, False, False
+    return ModelSelection(id=model_ref), False, False, False, False
 
 
 def resolve_model_for_score(
@@ -451,14 +548,24 @@ def resolve_model_for_score(
     default_model: str,
     opus_enabled: bool = True,
     fable_enabled: bool = True,
+    advanced_model: str | None = None,
 ) -> RoutingDecision:
     """Resolve a runtime model for a complexity score."""
+    advanced = advanced_model or effective_advanced_model(
+        routing_config,
+        fable_enabled=fable_enabled,
+        opus_enabled=opus_enabled,
+    )
     if routing_config is None or not routing_config.uses_custom_rules:
+        user_chose_grok = (
+            routing_config is not None and routing_config.advanced_model == "grok"
+        )
         return _resolve_legacy_score(
             score,
             capabilities=capabilities,
             default_model=default_model,
-            fable_enabled=fable_enabled,
+            advanced=advanced,
+            grok_is_substitute=advanced == "grok" and not user_chose_grok,
         )
     return _resolve_configured_score(
         score,
@@ -475,14 +582,15 @@ def _resolve_legacy_score(
     *,
     capabilities: ModelCapabilities,
     default_model: str,
-    fable_enabled: bool,
+    advanced: str,
+    grok_is_substitute: bool = False,
 ) -> RoutingDecision:
     """
     Default bands (no custom ``[[routing.rules]]``):
 
     - 1–5 → Composer (tier from ``composer_tier``)
     - 6–8 → Grok (tier from ``grok_tier``)
-    - 9–10 → Fable high-thinking
+    - 9–10 → ``advanced`` family (neon, opus, fable, or grok)
     """
     if score is None:
         return RoutingDecision(
@@ -514,17 +622,51 @@ def _resolve_legacy_score(
             fallback=True,
         )
 
-    # 9–10 (and any score above grok band): Fable, else Grok, else default.
-    if (
-        fable_enabled
-        and capabilities.fable_available
-        and capabilities.fable is not None
-    ):
+    return _resolve_advanced_band(
+        score,
+        capabilities=capabilities,
+        default_model=default_model,
+        advanced=advanced,
+        grok_is_substitute=grok_is_substitute,
+    )
+
+
+def _resolve_advanced_band(
+    score: int,
+    *,
+    capabilities: ModelCapabilities,
+    default_model: str,
+    advanced: str,
+    grok_is_substitute: bool = False,
+) -> RoutingDecision:
+    """Pick the configured 9–10 family, then Grok, then the default model."""
+    if advanced == "neon" and capabilities.neon_available and capabilities.neon is not None:
+        return RoutingDecision(
+            model=capabilities.neon,
+            complexity_score=score,
+            used_opus=False,
+            used_neon=True,
+        )
+    if advanced == "opus" and capabilities.opus_available and capabilities.opus is not None:
+        return RoutingDecision(
+            model=capabilities.opus,
+            complexity_score=score,
+            used_opus=True,
+        )
+    if advanced == "fable" and capabilities.fable_available and capabilities.fable is not None:
         return RoutingDecision(
             model=capabilities.fable,
             complexity_score=score,
             used_opus=False,
             used_fable=True,
+        )
+    if advanced == "grok" and capabilities.grok_available and capabilities.grok is not None:
+        return RoutingDecision(
+            model=capabilities.grok,
+            complexity_score=score,
+            used_opus=False,
+            used_grok=True,
+            fallback=grok_is_substitute,
         )
 
     if capabilities.grok_available and capabilities.grok is not None:
@@ -566,7 +708,7 @@ def _resolve_configured_score(
 
     if score is None:
         model_ref = missing_ref or fallback_ref or default_model
-        model, used_opus, used_fable, used_grok = resolve_model_alias(
+        model, used_opus, used_fable, used_grok, used_neon = resolve_model_alias(
             model_ref,
             capabilities=capabilities,
             grok_tier=grok_tier,
@@ -577,6 +719,7 @@ def _resolve_configured_score(
             used_opus=used_opus,
             used_fable=used_fable,
             used_grok=used_grok,
+            used_neon=used_neon,
             fallback=True,
         )
 
@@ -588,7 +731,7 @@ def _resolve_configured_score(
 
     if matched_rule is None:
         model_ref = fallback_ref or default_model
-        model, used_opus, used_fable, used_grok = resolve_model_alias(
+        model, used_opus, used_fable, used_grok, used_neon = resolve_model_alias(
             model_ref,
             capabilities=capabilities,
             grok_tier=grok_tier,
@@ -599,6 +742,7 @@ def _resolve_configured_score(
             used_opus=used_opus,
             used_fable=used_fable,
             used_grok=used_grok,
+            used_neon=used_neon,
             fallback=True,
         )
 
@@ -608,6 +752,7 @@ def _resolve_configured_score(
     )
     wants_opus = canonical == "opus-high-thinking"
     wants_fable = canonical == "fable-high-thinking"
+    wants_neon = canonical == "neon-high"
 
     def _premium_substitute() -> RoutingDecision:
         """When Fable/Opus is gated or unavailable, prefer Grok then fallback."""
@@ -620,7 +765,7 @@ def _resolve_configured_score(
                 fallback=True,
             )
         model_ref = fallback_ref or default_model
-        model, used_opus, used_fable, used_grok = resolve_model_alias(
+        model, used_opus, used_fable, used_grok, used_neon = resolve_model_alias(
             model_ref,
             capabilities=capabilities,
             grok_tier=grok_tier,
@@ -631,6 +776,7 @@ def _resolve_configured_score(
             used_opus=used_opus,
             used_fable=used_fable,
             used_grok=used_grok,
+            used_neon=used_neon,
             fallback=True,
         )
 
@@ -639,7 +785,7 @@ def _resolve_configured_score(
     if wants_fable and not fable_enabled:
         return _premium_substitute()
 
-    model, used_opus, used_fable, used_grok = resolve_model_alias(
+    model, used_opus, used_fable, used_grok, used_neon = resolve_model_alias(
         matched_rule.model,
         capabilities=capabilities,
         grok_tier=grok_tier,
@@ -648,6 +794,8 @@ def _resolve_configured_score(
         return _premium_substitute()
     if wants_fable and not used_fable:
         return _premium_substitute()
+    if wants_neon and not used_neon:
+        return _premium_substitute()
 
     return RoutingDecision(
         model=model,
@@ -655,6 +803,7 @@ def _resolve_configured_score(
         used_opus=used_opus,
         used_fable=used_fable,
         used_grok=used_grok,
+        used_neon=used_neon,
         fallback=False,
     )
 
@@ -697,6 +846,7 @@ class ModelRouter:
         self._grok_warned = False
         self._opus_runtime_enabled = True
         self._fable_runtime_enabled = True
+        self._neon_runtime_enabled = True
         self.report_problem = report_problem
 
     @classmethod
@@ -757,10 +907,15 @@ class ModelRouter:
         """Disable Fable for the remainder of this run (e.g. after billing failure)."""
         self._fable_runtime_enabled = False
 
+    def disable_neon_runtime(self) -> None:
+        """Disable Neon for the remainder of this run (e.g. after billing failure)."""
+        self._neon_runtime_enabled = False
+
     def disable_premium_runtime(self) -> None:
-        """Disable Fable and Opus after a premium-model billing failure."""
+        """Disable Fable, Opus, and Neon after a premium-model billing failure."""
         self.disable_fable_runtime()
         self.disable_opus_runtime()
+        self.disable_neon_runtime()
 
     @property
     def opus_runtime_enabled(self) -> bool:
@@ -788,6 +943,13 @@ class ModelRouter:
             if self._routing_config is not None
             else True
         )
+        advanced = effective_advanced_model(
+            self._routing_config,
+            fable_enabled=config_fable_enabled and self._fable_runtime_enabled,
+            opus_enabled=config_opus_enabled and self._opus_runtime_enabled,
+        )
+        if advanced == "neon" and not self._neon_runtime_enabled:
+            advanced = "grok"
         decision = resolve_model_for_score(
             score,
             routing_config=self._routing_config,
@@ -795,6 +957,7 @@ class ModelRouter:
             default_model=self._default_model,
             opus_enabled=config_opus_enabled and self._opus_runtime_enabled,
             fable_enabled=config_fable_enabled and self._fable_runtime_enabled,
+            advanced_model=advanced,
         )
 
         if (
@@ -817,6 +980,7 @@ class ModelRouter:
                 and not decision.used_fable
                 and not decision.used_opus
                 and not decision.used_grok
+                and not decision.used_neon
             ):
                 self._warn_fable_unavailable_once()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import time
 import threading
@@ -11,21 +12,128 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rich import box
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
+from rich.rule import Rule
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
 from cyclopsctl.desk_queue import CyclesValue, ManualRun, QueueFile, Row, RowStatus, load_queue
 
-_DESK_FABLE_PROMPT = "Use Fable on high-complexity tasks (complexity 9-10)?"
-
 _CHECKOUT_BUSY_MSG = "checkout is busy"
 _DELETE_REFUSED_STATUSES = frozenset({"setup", "running", "waiting"})
 _SELECTABLE_STATUSES = frozenset(
     {"queued", "partial", "needs_operator", "stopped", "failed", "crashed"}
 )
+
+
+def _console_output_handle():
+    """Handle for the console this process prints to, after stdio is rebound."""
+    import msvcrt
+
+    return msvcrt.get_osfhandle(1)
+
+
+def _hide_console_cursor() -> None:
+    """Keep the block cursor off the queue."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _CursorInfo(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("bVisible", wintypes.BOOL)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetConsoleCursorInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_CursorInfo),
+        ]
+        kernel32.SetConsoleCursorInfo.restype = wintypes.BOOL
+        kernel32.SetConsoleCursorInfo(
+            _console_output_handle(),
+            ctypes.byref(_CursorInfo(1, False)),
+        )
+    except (OSError, AttributeError, ValueError):
+        return
+
+
+def _clear_console() -> None:
+    """Blank the desk window and put the cursor at the top.
+
+    ``cls`` writes through the process standard-handle, which is still the
+    parent's pipe. The visible window is the console attached to fd 1.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Coord(ctypes.Structure):
+            _fields_ = [("X", wintypes.SHORT), ("Y", wintypes.SHORT)]
+
+        class _Rect(ctypes.Structure):
+            _fields_ = [
+                ("Left", wintypes.SHORT),
+                ("Top", wintypes.SHORT),
+                ("Right", wintypes.SHORT),
+                ("Bottom", wintypes.SHORT),
+            ]
+
+        class _BufferInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", _Coord),
+                ("dwCursorPosition", _Coord),
+                ("wAttributes", wintypes.WORD),
+                ("srWindow", _Rect),
+                ("dwMaximumWindowSize", _Coord),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetConsoleScreenBufferInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_BufferInfo),
+        ]
+        kernel32.GetConsoleScreenBufferInfo.restype = wintypes.BOOL
+        kernel32.FillConsoleOutputCharacterW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.WCHAR,
+            wintypes.DWORD,
+            _Coord,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.FillConsoleOutputCharacterW.restype = wintypes.BOOL
+        kernel32.FillConsoleOutputAttribute.argtypes = [
+            wintypes.HANDLE,
+            wintypes.WORD,
+            wintypes.DWORD,
+            _Coord,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.FillConsoleOutputAttribute.restype = wintypes.BOOL
+        kernel32.SetConsoleCursorPosition.argtypes = [wintypes.HANDLE, _Coord]
+        kernel32.SetConsoleCursorPosition.restype = wintypes.BOOL
+
+        handle = _console_output_handle()
+        info = _BufferInfo()
+        if not kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+            return
+        cells = int(info.dwSize.X) * int(info.dwSize.Y)
+        home = _Coord(0, 0)
+        written = wintypes.DWORD(0)
+        kernel32.FillConsoleOutputCharacterW(
+            handle, " ", cells, home, ctypes.byref(written)
+        )
+        kernel32.FillConsoleOutputAttribute(
+            handle, info.wAttributes, cells, home, ctypes.byref(written)
+        )
+        kernel32.SetConsoleCursorPosition(handle, home)
+    except (OSError, AttributeError, ValueError, TypeError):
+        return
 
 
 def propose_tag_name(project_root: Path, prd_path: Path) -> str:
@@ -77,6 +185,9 @@ class DeskSupervisorCallbacks:
     stop_current: Callable[[str], None] = field(default_factory=lambda: lambda _run_id: None)
     quit: Callable[[], None] = field(default_factory=lambda: lambda: None)
     is_busy: Callable[[], bool] = field(default_factory=lambda: (lambda: False))
+    busy_message: Callable[[], str] = field(
+        default_factory=lambda: (lambda: _CHECKOUT_BUSY_MSG)
+    )
 
 FOOTER_TEXT = (
     "a add  d del  s start-all  g start-sel  x stop  q quit | "
@@ -211,17 +322,70 @@ def status_colour(status: RowStatus) -> str:
     return _STATUS_COLOURS.get(status, "white")
 
 
-def format_manual_run_line(run: ManualRun) -> str:
+def _manual_run_text(run: ManualRun) -> Text:
     event = _truncate(run.last_event, EVENT_MAX_LEN)
-    return f"{run.run_id}  {run.tag}  {run.status}  {event}"
+    tag = run.tag or "launch"
+    short = run.run_id[:8] if len(run.run_id) > 8 else run.run_id
+    return Text.assemble(
+        (f"{tag}  ", "bold"),
+        (f"{run.cycles_requested} cycles  ", "dim"),
+        (run.status, status_colour(run.status)),
+        (f"  {short}", "dim"),
+        (f"  {event}", ""),
+    )
 
 
-def build_header(project_root: Path) -> Text:
-    return Text(f"cyclopsctl pipeline desk – {project_root}", style="bold")
+def format_manual_run_line(run: ManualRun) -> str:
+    """One operator-run line: tag, cycles, status, short id, latest event."""
+    event = _truncate(run.last_event, EVENT_MAX_LEN)
+    tag = run.tag or "launch"
+    short = run.run_id[:8] if len(run.run_id) > 8 else run.run_id
+    return f"{tag}  {run.cycles_requested} cycles  {run.status}  {short}  {event}"
 
 
-def build_footer() -> Text:
-    return Text(FOOTER_TEXT, style="dim")
+def _table_box():
+    """Rounded rules when the console is UTF-8; ASCII otherwise."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            if int(ctypes.windll.kernel32.GetConsoleOutputCP()) != 65001:
+                return box.ASCII
+        except (OSError, AttributeError, ValueError):
+            return box.ASCII
+    return box.ROUNDED
+
+
+def build_header(project_root: Path) -> RenderableType:
+    title = Text.assemble(
+        ("cyclopsctl", "bold cyan"),
+        (" pipeline desk", "bold"),
+    )
+    return Group(title, Text(str(project_root), style="dim"), Rule(style="cyan"))
+
+
+def build_footer() -> RenderableType:
+    keys = Text.assemble(
+        ("a", "bold cyan"),
+        (" add", ""),
+        ("    ", ""),
+        ("d", "bold cyan"),
+        (" del", ""),
+        ("    ", ""),
+        ("s", "bold cyan"),
+        (" start-all", ""),
+        ("    ", ""),
+        ("g", "bold cyan"),
+        (" start-sel", ""),
+        ("    ", ""),
+        ("x", "bold cyan"),
+        (" stop", ""),
+        ("    ", ""),
+        ("q", "bold cyan"),
+        (" quit", ""),
+    )
+    stop = Text("stop: x, Ctrl+C in phase window, or close phase window", style="dim")
+    return Group(keys, stop)
 
 
 def build_queue_table(
@@ -231,13 +395,29 @@ def build_queue_table(
     cursor_index: int,
     selected_ids: set[str],
 ) -> Table:
-    table = Table(show_header=True, header_style="bold", expand=True, box=None)
-    table.add_column("#", style="dim", no_wrap=True)
-    table.add_column("Phase", overflow="ellipsis")
+    table = Table(
+        show_header=True,
+        header_style="bold cyan",
+        expand=True,
+        box=_table_box(),
+        border_style="cyan",
+        padding=(0, 1),
+        caption_justify="left",
+    )
+    table.add_column("#", style="dim", justify="right", no_wrap=True)
+    table.add_column("Phase", overflow="ellipsis", no_wrap=True)
     table.add_column("PRD", overflow="ellipsis")
     table.add_column("Routing", overflow="ellipsis")
     table.add_column("Status", no_wrap=True)
-    table.add_column("Event", overflow="ellipsis")
+    table.add_column("Event", overflow="ellipsis", no_wrap=True, min_width=22)
+    if not queue.rows:
+        if any(run.status == "running" for run in queue.manual_runs):
+            table.caption = "No phases queued. The launch in progress is listed below."
+        elif queue.manual_runs:
+            table.caption = "No phases queued. Operator runs are listed below."
+        else:
+            table.caption = "No phases queued. Press a to add one."
+        table.caption_style = "dim"
 
     for index, row in enumerate(queue.rows):
         is_cursor = index == cursor_index
@@ -274,11 +454,13 @@ def build_desk_renderable(
         ),
     ]
     if queue.manual_runs:
-        parts.append(Text("manual_runs", style="bold underline"))
+        parts.append(Text(""))
+        parts.append(Text("Manual runs", style="bold"))
         for run in queue.manual_runs:
-            parts.append(Text(format_manual_run_line(run)))
+            parts.append(_manual_run_text(run))
     if inline_error:
         parts.append(Text(inline_error, style="bold red"))
+    parts.append(Text(""))
     parts.append(build_footer())
     return Group(*parts)
 
@@ -442,11 +624,6 @@ class DeskTUI:
             default=routing.grok_tier,
             input_fn=self._input,
         )
-        fable_enabled = _prompt_bool(
-            _DESK_FABLE_PROMPT,
-            default=routing.fable_enabled,
-            input_fn=self._input,
-        )
         cycles = _prompt_cycles(input_fn=self._input)
         stored_prd = _store_prd_path(self._project_root, prd_path)
         return Row(
@@ -458,7 +635,7 @@ class DeskTUI:
             tag=tag,
             composer_tier=composer_tier,
             grok_tier=grok_tier,
-            fable_enabled=fable_enabled,
+            fable_enabled=True,
             cycles=cycles,
         )
 
@@ -506,20 +683,34 @@ class DeskTUI:
             return
         if key_lower == "s":
             if self._callbacks.is_busy():
-                self.inline_error = _CHECKOUT_BUSY_MSG
+                self.inline_error = self._callbacks.busy_message()
                 return
             self.inline_error = None
             self._callbacks.start_all_queued()
             return
         if key_lower == "g":
             if self._callbacks.is_busy():
-                self.inline_error = _CHECKOUT_BUSY_MSG
+                self.inline_error = self._callbacks.busy_message()
                 return
             self.inline_error = None
-            self._callbacks.start_selection(list(self.selected_ids))
+            ordered = [row.id for row in queue.rows if row.id in self.selected_ids]
+            self._callbacks.start_selection(ordered)
             return
         if key_lower == "x":
             row = self._cursor_row(queue)
+            if row is not None and row.status in _DELETE_REFUSED_STATUSES:
+                target = row.run_id if row.run_id else row.id
+                self._callbacks.stop_current(target)
+                return
+            live_manuals = [
+                run.run_id
+                for run in queue.manual_runs
+                if run.status in _DELETE_REFUSED_STATUSES and run.run_id
+            ]
+            if live_manuals:
+                for run_id in live_manuals:
+                    self._callbacks.stop_current(run_id)
+                return
             if row is None:
                 return
             target = row.run_id if row.run_id else row.id
@@ -559,15 +750,28 @@ class DeskTUI:
             self._console.print(renderable)
         return renderable
 
-    def run_live(self, stop_event: threading.Event | None = None) -> None:
-        """Show the queue with periodic ``redraw`` until ``stop_event`` is set."""
+    def run_live(
+        self,
+        stop_event: threading.Event | None = None,
+        *,
+        screen: bool = True,
+    ) -> None:
+        """Show the queue with periodic ``redraw`` until ``stop_event`` is set.
+
+        ``screen=False`` reprints the queue into the normal console buffer.
+        Rich Live's cursor control leaves that window blank when the desk is
+        started in its own console.
+        """
+        if not screen:
+            self._run_reprint_loop(stop_event)
+            return
         refresh_rate = 1.0 / self._tick_interval if self._tick_interval > 0 else 2.0
         initial = self.redraw()
         with Live(
             initial,
             console=self._console,
             refresh_per_second=refresh_rate,
-            screen=True,
+            screen=screen,
         ) as live:
             self._live = live
             try:
@@ -582,6 +786,43 @@ class DeskTUI:
                         break
             finally:
                 self._live = None
+
+    def _picture(self, renderable: RenderableType) -> str:
+        """Render to a private buffer so a refresh does not scroll the desk."""
+        width = max(int(self._console.width or 80), 40)
+        capture = Console(
+            file=io.StringIO(),
+            width=width,
+            force_terminal=True,
+            record=True,
+            color_system="standard",
+            highlight=False,
+        )
+        capture.print(renderable)
+        return capture.export_html()
+
+    def _run_reprint_loop(self, stop_event: threading.Event | None) -> None:
+        """Print the queue, and clear only when the picture changes.
+
+        Clearing on every tick flashes the window. Rich Live's cursor control
+        leaves this console blank, so the desk reprints the normal buffer.
+        """
+        _hide_console_cursor()
+        previous = None
+        while stop_event is None or not stop_event.is_set():
+            renderable = self.tick()
+            picture = self._picture(renderable)
+            if picture != previous:
+                _clear_console()
+                _hide_console_cursor()
+                self._console.print(renderable)
+                self._console.file.flush()
+                previous = picture
+            if self._stop_after_quit:
+                if stop_event is not None:
+                    stop_event.set()
+                break
+            self._sleep(self._tick_interval)
 
 
 __all__ = [

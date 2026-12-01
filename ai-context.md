@@ -37,6 +37,7 @@ When working from **`current-handover-prompt.md`** (the normal case for every cy
 - **DO NOT:** Mark tasks done or change task status during implementation.
 - **DO NOT:** Run `cyclopsctl tasks next`, rewrite `current-handover-prompt.md`, or edit `ai-context.md`.
 - **DO NOT:** Create or update docs in `docs/`, or edit `docs/index.md`.
+- **DO NOT:** Edit `README.md` or `CHANGELOG.md` during implementation.
 - **DO NOT:** Edit `update-handover-prompt.md`.
 - **DO NOT:** Split the task into smaller units or expand its scope; implement it as one flat task.
 - **DO NOT:** Run bootstrap/setup workflows (`prompts/setup-ai-workflow.md`) — if you see instructions to generate workflow files, you received the wrong prompt; stop and report.
@@ -50,6 +51,8 @@ When `update-handover-prompt.md` is provided (after implementation in the same a
 
 - **DO:** Follow every step in `update-handover-prompt.md`.
 - **DO:** Mark the current task done, update docs, and append durable facts with `cyclopsctl memory add`.
+- **DO:** Append one `CHANGELOG.md` entry for the task just finished (create the file if it is missing). Bug fixes belong there.
+- **DO:** Update `README.md` only when this task changes user-facing behavior or information that belongs in the README. Leave it unchanged for bug fixes and internal work.
 - **DO NOT:** Rewrite `current-handover-prompt.md`. Cyclopsctl writes the next handover from `cyclopsctl tasks next` after the update phase.
 - **DO NOT:** Edit the legacy `## Project Memory` section or add filler "no new project memory" lines. Facts live in `.cyclopsctl/memory/facts.jsonl` and are injected for the current task.
 - **DO NOT:** Run `python -m pytest` or any test suite or build in the update phase; cyclopsctl already ran the full suite after implementation.
@@ -118,6 +121,7 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | `cli` | Default `launch`, `run`, `doctor`/`check`, `models`, `status`, `bootstrap`, `init`; `--version` from package metadata |
 | `version` | `get_package_version()` via `importlib.metadata` |
 | `installer` | Global install helpers: PATH checks, remediation, verification (`python -m cyclopsctl.installer`) |
+| `task_commit` | Per-task porcelain baseline (`ensure_commit_baseline`) and stage plan (`plan_task_commit`); baseline hook in `loop._ensure_commit_baseline_before_implementation` before local implementation |
 
 **Handover convention:** `current-handover-prompt.md` must include `# Task ID: <n>` (integer id only). One cyclopsctl cycle = one task; tasks are flat (no subtask hierarchy).
 
@@ -126,7 +130,7 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 ## Conventions
 - **Modularity:** One feature per file; thin CLI, logic in modules.
 - **Errors:** Strict error handling, no silent failures.
-- **Documentation:** Feature-based names in `docs/` (e.g. `cli-skeleton.md`), not `task-1.md`. Update `docs/index.md` in the update phase only.
+- **Documentation:** Feature-based names in `docs/` (e.g. `cli-skeleton.md`), not `task-1.md`. Update `docs/index.md` in the update phase only. Append `CHANGELOG.md` after every task. Update `README.md` only for user-facing or README-worthy changes.
 - **Task queue:** Cyclopsctl reads complexity report only; agents use `cyclopsctl tasks` CLI for status/show/list.
 
 ## Where Things Live
@@ -189,6 +193,8 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | Auto-discovery of `<project-root>/cyclopsctl.toml` (`CyclopsctlConfig.config_path`) | `src/cyclopsctl/config.py` (`discover_config_path`) |
 | Dashboard "Full verification (cyclopsctl)" step, `suite_start` / `suite_result` events | `src/cyclopsctl/tui.py` (`format_suite_step_label`, `OPTIONAL_STEPS`), `logging.py` (`log_suite_start`, `log_suite_result`) |
 | Post-task workspace update rules | `update-handover-prompt.md` |
+| Per-task changelog | `CHANGELOG.md` |
+| User-facing overview | `README.md` |
 | Doc map | `docs/index.md` |
 | Tasks & complexity | `.cyclopsctl/tasks/tasks.json`, `.cyclopsctl/reports/complexity-report.json` |
 | Project facts | `.cyclopsctl/memory/facts.jsonl`, `cyclopsctl memory add` / `memory list` |
@@ -196,6 +202,7 @@ Lightweight CLI that sequences Cursor agent runs: **implement** (new agent per c
 | Brownfield pytest fixtures / regression | `tests/fixtures/brownfield-*`, `tests/test_brownfield_integration.py`, `docs/testing/brownfield-regression.md` |
 | Brownfield readiness diagnostics | `src/cyclopsctl/doctor.py` (`run_brownfield_readiness_checks`), `alignment.py` (`compare_handover_to_backend_next`), `launcher.py` (`format_launch_summary_line`), `docs/testing/brownfield-readiness.md` |
 | Launch attach readiness | `project_setup.py` (`is_project_initialized_for_launch`, `handover_launch_ready`), `launcher.py` (`prepare_launch_workspace`), `docs/cli/launch-attach-readiness.md` |
+| Local task commit baseline / stage plan | `task_commit.py`, `loop._ensure_commit_baseline_before_implementation`, `docs/tasks/commit-baseline.md`, `docs/tasks/local-task-stage-plan.md` |
 
 ## Project Memory
 - After each update phase, cyclopsctl overwrites `current-handover-prompt.md` from `tasks next`. Update agents append facts with `cyclopsctl memory add`; implementation prompts receive a capped relevant subset, not the whole fact log.

@@ -294,7 +294,7 @@ def test_managed_cycle_display_stops_live_on_interrupt():
 
     with patch("cyclopsctl.tui.sys.stderr") as mock_stderr:
         mock_stderr.isatty.return_value = True
-        with patch("cyclopsctl.tui.Live", return_value=mock_live):
+        with patch("cyclopsctl.tui.DashboardDisplay", return_value=mock_live):
             with managed_cycle_display(plain=False, interrupt=interrupt) as logger:
                 assert isinstance(logger, RichCycleLogger)
                 interrupt.request_stop()

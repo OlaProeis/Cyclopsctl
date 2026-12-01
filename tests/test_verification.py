@@ -375,12 +375,14 @@ def test_loop_emits_suite_events_and_keeps_previous_attempt_log(
 
 
 def test_loop_sends_bounded_fix_followup_then_continues(project_tree: Path, fake_verification_runs):
-    fake_verification_runs.exit_codes = [1, 1]  # initial run red, re-run red
+    # Initial red, flake repeat red, post-fix re-run red. The flake is not a fix.
+    fake_verification_runs.exit_codes = [1, 1, 1]
     cfg = _config(project_tree)
     result, sent = _run_one_cycle(project_tree, cfg)
     assert result.completed_cycles == 1  # on_failure = continue
-    assert len(fake_verification_runs.calls) == 2
-    assert fake_verification_runs.calls[1]["log_path"].name == "verify-cycle-1-fix1.log"
+    assert len(fake_verification_runs.calls) == 3
+    assert fake_verification_runs.calls[1]["log_path"].name == "verify-cycle-1-flake.log"
+    assert fake_verification_runs.calls[2]["log_path"].name == "verify-cycle-1-fix1.log"
     fixes = _fix_prompts(sent)
     assert len(fixes) == 1  # max_fix_attempts = 1
     assert "test_x FAILED" in fixes[0][1]
@@ -393,11 +395,12 @@ def test_loop_sends_bounded_fix_followup_then_continues(project_tree: Path, fake
 
 
 def test_loop_fix_followup_that_passes_records_fact(project_tree: Path, fake_verification_runs):
-    fake_verification_runs.exit_codes = [1, 0]
+    # Flake repeat stays red so the fix agent runs; the post-fix re-run passes.
+    fake_verification_runs.exit_codes = [1, 1, 0]
     cfg = _config(project_tree)
     result, sent = _run_one_cycle(project_tree, cfg)
     assert result.completed_cycles == 1
-    assert len(fake_verification_runs.calls) == 2
+    assert len(fake_verification_runs.calls) == 3
     assert len(_fix_prompts(sent)) == 1
     facts = (project_tree / ".cyclopsctl" / "memory" / "facts.jsonl").read_text(encoding="utf-8")
     assert "passed after 1 fix attempt" in facts
@@ -455,14 +458,14 @@ def test_loop_survives_verify_fix_agent_drop_and_continues(
     yet an ``AgentRunError`` from the fix follow-up ended it. The cycle must
     re-run the suite, record the drop, and move on to the update phase.
     """
-    fake_verification_runs.exit_codes = [1, 1]
+    fake_verification_runs.exit_codes = [1, 1, 1]
     _FixAgentDropsAgent.sent_all = []
     cfg = _config(project_tree)
     result, _sent = _run_one_cycle(project_tree, cfg, agent_cls=_FixAgentDropsAgent)
 
     assert result.completed_cycles == 1
-    # Initial run + the re-run after the (failed) fix round.
-    assert len(fake_verification_runs.calls) == 2
+    # Initial run, flake repeat, then the re-run after the (failed) fix round.
+    assert len(fake_verification_runs.calls) == 3
     agents = {agent for agent, _p in _FixAgentDropsAgent.sent_all}
     assert len(agents) == 1  # no fresh agent redid the task
     prompts = [p for _agent, p in _FixAgentDropsAgent.sent_all]
@@ -480,13 +483,13 @@ def test_loop_verify_fix_agent_drop_then_green_rerun_counts_as_fixed(
     project_tree: Path, fake_verification_runs
 ):
     """The agent may have landed the fix before the stream died; the re-run decides."""
-    fake_verification_runs.exit_codes = [1, 0]
+    fake_verification_runs.exit_codes = [1, 1, 0]
     _FixAgentDropsAgent.sent_all = []
     cfg = _config(project_tree)
     result, _sent = _run_one_cycle(project_tree, cfg, agent_cls=_FixAgentDropsAgent)
 
     assert result.completed_cycles == 1
-    assert len(fake_verification_runs.calls) == 2
+    assert len(fake_verification_runs.calls) == 3
     update_prompts = [p for _a, p in _FixAgentDropsAgent.sent_all if p.startswith("# Update")]
     assert len(update_prompts) == 1
     facts = (project_tree / ".cyclopsctl" / "memory" / "facts.jsonl").read_text(encoding="utf-8")
@@ -500,11 +503,11 @@ def test_loop_verify_fix_agent_drop_respects_on_failure_stop(
     failure (exit path the operator configured), not as an agent crash."""
     from cyclopsctl.verification import VerificationFailedError
 
-    fake_verification_runs.exit_codes = [1, 1]
+    fake_verification_runs.exit_codes = [1, 1, 1]
     cfg = _config(project_tree, verification_on_failure="stop")
     with pytest.raises(VerificationFailedError):
         _run_one_cycle(project_tree, cfg, agent_cls=_FixAgentDropsAgent)
-    assert len(fake_verification_runs.calls) == 2
+    assert len(fake_verification_runs.calls) == 3
 
 
 def test_describe_verify_fix_failure_reasons():
@@ -529,13 +532,16 @@ def test_describe_verify_fix_failure_reasons():
 def test_loop_stops_when_on_failure_stop(project_tree: Path, fake_verification_runs):
     from cyclopsctl.verification import VerificationFailedError
 
-    fake_verification_runs.exit_codes = [1]
+    fake_verification_runs.exit_codes = [1, 1]
     cfg = _config(project_tree, verification_on_failure="stop", verification_max_fix_attempts=0)
     with pytest.raises(VerificationFailedError) as exc_info:
         _run_one_cycle(project_tree, cfg)
     assert exc_info.value.task_id == 8
     assert exc_info.value.cycle_number == 1
-    assert len(fake_verification_runs.calls) == 1
+    # Ordinary failure is flake-retried once even when no fix attempts remain.
+    assert len(fake_verification_runs.calls) == 2
+    assert fake_verification_runs.calls[1]["log_path"].name == "verify-cycle-1-flake.log"
+    assert exc_info.value.log_path == fake_verification_runs.calls[1]["log_path"]
 
 
 def test_loop_skips_when_agent_owns_verification(project_tree: Path, fake_verification_runs):

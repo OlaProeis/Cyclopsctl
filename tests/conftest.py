@@ -128,6 +128,12 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_verification: run the real verification subprocess"
     )
+    repo_root = Path(__file__).resolve().parents[1]
+    src = str(repo_root / "src")
+    existing = os.environ.get("PYTHONPATH", "")
+    parts = [part for part in existing.split(os.pathsep) if part]
+    if src not in parts:
+        os.environ["PYTHONPATH"] = os.pathsep.join([src, *parts]) if parts else src
 
 
 def seed_native_tasks(

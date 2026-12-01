@@ -14,7 +14,7 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - Implement and test only the current parent task in `current-handover-prompt.md`.
 - Meet the task Test Strategy within the handover's Test & Resource Budget; skip anything listed under "Manual Verification" (a human runs that).
 - Use Context7 MCP for up-to-date library documentation when implementing unfamiliar APIs or frameworks.
-- Do not mark tasks done, rewrite handover files, or edit docs during implementation.
+- Do not mark tasks done, rewrite handover files, or edit docs, `README.md`, or `CHANGELOG.md` during implementation.
 
 ## Update Phase Rules
 - Follow every step in `update-handover-prompt.md` after implementation.
@@ -23,9 +23,11 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - Do not run any test or build command in the update phase.
 - Use `cyclopsctl tasks list` (all tasks table), `list pending`, `show`, and `set-status` with `--project-root` from the handover Environment section.
 - Document by feature (e.g., `auth-layer.md`), not by task number; update `docs/index.md` when adding documentation.
+- Append one `CHANGELOG.md` entry for the task (create the file if it is missing). Bug fixes belong there.
+- Update `README.md` only when this task changes user-facing behavior or information that belongs in the README. Leave it unchanged for bug fixes and internal work.
 
 ## Conventions
-- **Documentation:** Feature-based names in `docs/`, not `task-1.md`. Update `docs/index.md` in the update phase only.
+- **Documentation:** Feature-based names in `docs/`, not `task-1.md`. Update `docs/index.md` in the update phase only. Append `CHANGELOG.md` after every task. Update `README.md` only for user-facing or README-worthy changes.
 - **Tasks:** `cyclopsctl tasks` CLI only from agents.
 
 ## Handover Files

@@ -20,6 +20,7 @@ def _task(*, task_id: int = 1) -> dict:
         "priority": "medium",
         "details": "",
         "testStrategy": "",
+        "paths": [f"src/task_{task_id}.py"],
     }
 
 
@@ -27,9 +28,11 @@ def test_joined_assistant_text_concatenates_conversation_parts():
     part_one = '{"tasks": [{"id": 1, "dependencies": '
     part_two = (
         '["2"], "title": "Task 1", "status": "pending", "description": "d", '
-        '"details": "", "testStrategy": "", "priority": "medium"}, '
+        '"details": "", "testStrategy": "", "priority": "medium", '
+        '"paths": ["src/t1.py"]}, '
         '{"id": 2, "dependencies": [], "title": "Task 2", "status": "pending", '
-        '"description": "d", "details": "", "testStrategy": "", "priority": "medium"}]}'
+        '"description": "d", "details": "", "testStrategy": "", "priority": "medium", '
+        '"paths": ["src/t2.py"]}]}'
     )
 
     class _ConversationRun:

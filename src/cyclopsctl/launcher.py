@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -17,7 +18,7 @@ from cyclopsctl.doctor import (
     exit_code_for_checks,
     run_launch_diagnostics,
 )
-from cyclopsctl.errors import GENERAL_EXIT_CODE
+from cyclopsctl.errors import GENERAL_EXIT_CODE, PARSE_CANCELLED_EXIT_CODE
 from cyclopsctl.history import (
     StartupResolution,
     handover_ready_for_implementation,
@@ -128,6 +129,7 @@ class LaunchStatus:
     default_grok_tier: str = "standard"
     default_opus_enabled: bool = True
     default_fable_enabled: bool = True
+    default_advanced_model: str = ""
     next_task_error: str | None = None
     active_tag: str | None = None
 
@@ -344,10 +346,11 @@ def refresh_stale_workflow_at_launch(config: LaunchConfig) -> list[str]:
     """Regenerate stale cyclopsctl-owned workflow files before a run starts.
 
     The stale template is exactly what the agent reads every cycle, so a
-    doctor warning nobody sees is not enough: an ``update-handover-prompt.md``
-    that still says "cargo test passes" or an ``ai-context.md`` whose rules
-    say "run the suite after every change" makes every overnight cycle run
-    the full suite two to four times. Refresh writes ``<file>.bak`` first,
+    doctor warning nobody sees is not enough. An ``update-handover-prompt.md``
+    that still says "cargo test passes", or that skips ``CHANGELOG.md`` /
+    ``README.md`` bookkeeping, and an ``ai-context.md`` whose rules say "run
+    the suite after every change", make overnight cycles re-run the full suite
+    or skip reader-facing notes. Refresh writes ``<file>.bak`` first,
     replaces only the rules blocks of ``ai-context.md``, and never touches
     files that do not look cyclopsctl-generated. Returns user-facing lines.
     """
@@ -463,6 +466,7 @@ class RoutingLaunchDefaults:
     grok_tier: str = "standard"
     opus_enabled: bool = True
     fable_enabled: bool = True
+    advanced_model: str = ""
 
 
 def resolve_routing_defaults(
@@ -474,6 +478,7 @@ def resolve_routing_defaults(
     if config.config_path is None:
         return RoutingLaunchDefaults()
     from cyclopsctl.config import _parse_routing_section
+    from cyclopsctl.routing import effective_advanced_model
 
     file_cfg = load_effective_config(config.config_path, profile)
     routing = _parse_routing_section(file_cfg, config.project_root)
@@ -484,6 +489,7 @@ def resolve_routing_defaults(
         grok_tier=routing.grok_tier,
         opus_enabled=routing.opus_enabled,
         fable_enabled=routing.fable_enabled,
+        advanced_model=effective_advanced_model(routing),
     )
 
 
@@ -573,6 +579,7 @@ def gather_launch_status(
         default_grok_tier=routing_defaults.grok_tier,
         default_opus_enabled=routing_defaults.opus_enabled,
         default_fable_enabled=routing_defaults.fable_enabled,
+        default_advanced_model=routing_defaults.advanced_model,
         next_task_error=next_task_error,
         active_tag=active_tag,
     )
@@ -628,7 +635,12 @@ def build_run_argv(config: LaunchConfig, choices: LaunchChoices) -> list[str]:
     return argv
 
 
-def build_bootstrap_argv(config: LaunchConfig, choices: BootstrapChoices) -> list[str]:
+def build_bootstrap_argv(
+    config: LaunchConfig,
+    choices: BootstrapChoices,
+    *,
+    assume_yes: bool = False,
+) -> list[str]:
     """Assemble argv for ``cyclopsctl bootstrap`` from launcher selections."""
     argv = ["bootstrap", "--project-root", str(config.project_root)]
     if config.config_path is not None:
@@ -638,6 +650,8 @@ def build_bootstrap_argv(config: LaunchConfig, choices: BootstrapChoices) -> lis
         argv.extend(["--tag", choices.tag])
     if choices.skip_analyze:
         argv.append("--skip-analyze")
+    if assume_yes:
+        argv.append("--yes")
     return argv
 
 
@@ -771,8 +785,8 @@ LAUNCH_COMPOSER_TIER_CHOICES = (
     "Composer fast",
 )
 LAUNCH_GROK_TIER_CHOICES = (
-    "Grok 4.7 standard / not-fast (recommended for orchestration)",
-    "Grok 4.7 fast",
+    "Grok standard / not-fast (recommended for orchestration)",
+    "Grok fast",
 )
 
 
@@ -856,10 +870,7 @@ def prompt_launch_choices(
 
     resolved_fable = fable_enabled
     if resolved_fable is None:
-        resolved_fable = ask.ask_bool(
-            LAUNCH_FABLE_PROMPT,
-            default=getattr(status, "default_fable_enabled", defaults.fable_enabled),
-        )
+        resolved_fable = getattr(status, "default_fable_enabled", defaults.fable_enabled)
 
     resolved_opus = opus_enabled
     if resolved_opus is None:
@@ -1103,6 +1114,8 @@ def _apply_prd_change_at_launch(
     when launch must stop. ``prd_path`` overrides the default ``prd.md`` so an
     explicit ``--prd new-file.md`` starts a fresh phase tag.
     """
+    from cyclopsctl.tasks.parse_prd import ParseCancelled
+
     if not is_project_initialized_for_launch(
         config.project_root,
         current_handover=config.current_handover,
@@ -1177,6 +1190,15 @@ def _apply_prd_change_at_launch(
             action=LaunchAction.RUN,
             argv=None,
             exit_code=GENERAL_EXIT_CODE,
+        )
+    except ParseCancelled:
+        from cyclopsctl.tasks.parse_prd import PARSE_CANCELLED_USER_MESSAGE
+
+        print(PARSE_CANCELLED_USER_MESSAGE, file=sys.stderr)
+        return config, None, LaunchDispatch(
+            action=LaunchAction.RUN,
+            argv=None,
+            exit_code=PARSE_CANCELLED_EXIT_CODE,
         )
 
     if prd_result is None:
@@ -1280,6 +1302,11 @@ def run_launch(
         bridge_manager=bridge_manager,
     )
     print_launch_status(status, plain=use_plain, stderr_is_tty=stderr_is_tty)
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        from cyclopsctl.models import announce_model_generations
+
+        for line in announce_model_generations(display_config.project_root):
+            print(line, file=sys.stderr)
 
     interactive = is_tty and not use_plain
     inferred_action = _normalize_action(action)
@@ -1326,7 +1353,11 @@ def run_launch(
 
         return LaunchDispatch(
             action=resolved_action,
-            argv=build_bootstrap_argv(display_config, bootstrap_choices),
+            argv=build_bootstrap_argv(
+                display_config,
+                bootstrap_choices,
+                assume_yes=assume_yes,
+            ),
             exit_code=0,
         )
 

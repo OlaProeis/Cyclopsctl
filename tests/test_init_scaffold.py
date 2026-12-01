@@ -75,7 +75,7 @@ def test_template_content_smoke_checks(greenfield_root: Path):
     assert str(greenfield_root) in current
     assert "cyclopsctl tasks" in current
     assert "# Update Handover Instructions" in update
-    assert "cyclopsctl tasks set-status" in update
+    assert "Cyclopsctl owns status and commits" in update
     assert "cyclopsctl tasks" in ai_context
 
 
