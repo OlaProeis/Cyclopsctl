@@ -140,6 +140,7 @@ class NewTagPipelineConfig:
     assume_yes: bool = False
     allow_phases: bool | None = None
     mark_cloud: bool | None = None
+    allow_iteration: bool | None = None
 
 
 @dataclass
@@ -181,6 +182,7 @@ class ProjectSetupConfig:
     max_tasks: int | None = None
     allow_phases: bool | None = None
     mark_cloud: bool | None = None
+    allow_iteration: bool | None = None
     task_backend: TaskBackendKind = "native"  # type: ignore[assignment]
 
 
@@ -237,6 +239,7 @@ def resolve_project_setup_config(
     max_tasks: int | None = None,
     allow_phases: bool | None = None,
     mark_cloud: bool | None = None,
+    allow_iteration: bool | None = None,
 ) -> ProjectSetupConfig:
     root = (project_root or Path.cwd()).resolve()
     if not root.is_dir():
@@ -288,6 +291,7 @@ def resolve_project_setup_config(
         max_tasks=max_tasks,
         allow_phases=allow_phases,
         mark_cloud=mark_cloud,
+        allow_iteration=allow_iteration,
         task_backend=task_backend,
     )
 
@@ -912,6 +916,7 @@ def run_new_tag_pipeline(
         tag=tag_name,
         allow_phases=config.allow_phases,
         mark_cloud=config.mark_cloud,
+        allow_iteration=config.allow_iteration,
         stdin_is_tty=is_tty,
     )
     from cyclopsctl.tasks.parse_prd import ParseCancelled
@@ -996,6 +1001,7 @@ def handle_launch_prd_change(
     stdin_is_tty: bool | None = None,
     allow_phases: bool | None = None,
     mark_cloud: bool | None = None,
+    allow_iteration: bool | None = None,
     tag_prompt: Callable[[str], str | None] | None = None,
     backend: TaskBackend | None = None,
     task_backend: TaskBackendKind | None = None,
@@ -1074,6 +1080,7 @@ def handle_launch_prd_change(
         assume_yes=assume_yes,
         allow_phases=allow_phases,
         mark_cloud=mark_cloud,
+        allow_iteration=allow_iteration,
     )
     pipeline_state = NewTagPipelineState(create_tag=create_tag)
 
@@ -1777,6 +1784,7 @@ def run_project_setup(
                 tag=tag,
                 allow_phases=config.allow_phases,
                 mark_cloud=config.mark_cloud,
+                allow_iteration=config.allow_iteration,
                 stdin_is_tty=stdin_is_tty,
             )
             parse_result = resolved_backend.parse_prd(

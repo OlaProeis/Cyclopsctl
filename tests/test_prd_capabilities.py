@@ -637,8 +637,27 @@ def test_capability_flags_default_to_unset() -> None:
     omitted = parser.parse_args(["bootstrap"])
     assert omitted.allow_phases is None
     assert omitted.mark_cloud is None
+    assert omitted.allow_iteration is None
     enabled = parser.parse_args(["init", "--phases", "--no-mark-cloud"])
     assert enabled.allow_phases is True
     assert enabled.mark_cloud is False
+    assert enabled.allow_iteration is None
+    iterate = parser.parse_args(["bootstrap", "--iterate"])
+    assert iterate.allow_iteration is True
+    decline = parser.parse_args(["launch", "--no-iterate"])
+    assert decline.allow_iteration is False
+    yes_only = parser.parse_args(["bootstrap", "--yes"])
+    assert yes_only.allow_iteration is None
     with pytest.raises(SystemExit):
         parser.parse_args(["bootstrap", "--phases", "--no-phases"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["init", "--iterate", "--no-iterate"])
+
+
+def test_resolve_project_setup_config_carries_allow_iteration(tmp_path: Path) -> None:
+    from cyclopsctl.project_setup import resolve_project_setup_config
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    config = resolve_project_setup_config(project_root=root, allow_iteration=True)
+    assert config.allow_iteration is True

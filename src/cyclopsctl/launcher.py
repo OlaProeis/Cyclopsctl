@@ -1105,6 +1105,7 @@ def _apply_prd_change_at_launch(
     stdin_is_tty: bool | None = None,
     allow_phases: bool | None = None,
     mark_cloud: bool | None = None,
+    allow_iteration: bool | None = None,
 ) -> tuple[LaunchConfig, LaunchStatus | None, LaunchDispatch | None]:
     """
     Run PRD-change detection for launch RUN actions.
@@ -1174,6 +1175,7 @@ def _apply_prd_change_at_launch(
             stdin_is_tty=stdin_is_tty,
             allow_phases=allow_phases,
             mark_cloud=mark_cloud,
+            allow_iteration=allow_iteration,
             tag_prompt=tag_prompt,
             backend=_resolve_launch_backend(config),
         )
@@ -1261,6 +1263,7 @@ def run_launch(
     analyze_model: str | None = None,
     allow_phases: bool | None = None,
     mark_cloud: bool | None = None,
+    allow_iteration: bool | None = None,
     env: dict[str, str] | None = None,
     which: Callable[[str], str | None] | None = None,
     bridge_manager: Callable | None = None,
@@ -1377,6 +1380,7 @@ def run_launch(
         stdin_is_tty=is_tty,
         allow_phases=allow_phases,
         mark_cloud=mark_cloud,
+        allow_iteration=allow_iteration,
     )
     if prd_dispatch is not None:
         return prd_dispatch

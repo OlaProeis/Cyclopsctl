@@ -1,6 +1,6 @@
 # Iteration capability prompt
 
-`resolve_prd_capabilities` in `prd_capabilities.py` takes `allow_iteration: bool | None = None`. `None` means the flag was omitted. `--yes` does not set it. Argparse wiring for `--iterate` / `--no-iterate` is a later task; callers can pass `allow_iteration` directly.
+`resolve_prd_capabilities` in `prd_capabilities.py` takes `allow_iteration: bool | None = None`. `None` means the flag was omitted. `--yes` does not set it. CLI flags on `launch`, `init`, and `bootstrap` are documented in [`docs/cli/iteration-capability-flags.md`](../cli/iteration-capability-flags.md).
 
 ## When it asks
 

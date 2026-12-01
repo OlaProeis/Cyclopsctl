@@ -1193,3 +1193,86 @@ def test_launch_overview_includes_summary_line(project_tree: Path, monkeypatch: 
 
     overview = format_launch_overview_plain(status)
     assert "Pending: 1 · Handover: task 14 · Next: task 14 · Tag: master" in overview
+
+
+def test_handle_launch_prd_change_passes_allow_iteration_to_resolver(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from cyclopsctl.project_setup import (
+        handle_launch_prd_change,
+        write_last_parsed_prd,
+    )
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".env").write_text("CURSOR_API_KEY=test\n", encoding="utf-8")
+    (root / "cyclopsctl.toml").write_text("cycles = 1\n", encoding="utf-8")
+    (root / "prd.md").write_text("# PRD: Phase 1\n", encoding="utf-8")
+    (root / "ai-context.md").write_text("# AI Context\n", encoding="utf-8")
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text("# Task ID: 1\n", encoding="utf-8")
+    report = root / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(
+        '{"complexityAnalysis": [{"taskId": 1, "complexityScore": 5}]}',
+        encoding="utf-8",
+    )
+    tasks_dir = root / ".cyclopsctl" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tasks_dir / "tasks.json").write_text(
+        json.dumps(
+            {
+                "master": {
+                    "tasks": [
+                        {
+                            "id": 1,
+                            "title": "Task 1",
+                            "status": "pending",
+                            "priority": "high",
+                            "dependencies": [],
+                            "subtasks": [],
+                        }
+                    ]
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    from cyclopsctl.tasks.store import set_current_tag
+
+    set_current_tag(tasks_dir / "state.json", "master")
+    write_last_parsed_prd(root, root / "prd.md", tag="master")
+    (root / "prd.md").write_text("# PRD: Phase 2\n\nNew work.\n", encoding="utf-8")
+
+    pipeline_configs: list[object] = []
+
+    def fake_pipeline(
+        _root: Path,
+        _prd: Path,
+        _tag: str,
+        _bootstrap_model: str | None,
+        config: object,
+        _state: object,
+    ) -> None:
+        pipeline_configs.append(config)
+
+    monkeypatch.setattr(
+        "cyclopsctl.project_setup.run_new_tag_pipeline",
+        fake_pipeline,
+    )
+
+    handle_launch_prd_change(
+        root,
+        current_handover=root / "current-handover-prompt.md",
+        complexity_report=report,
+        ai_context=root / "ai-context.md",
+        assume_yes=True,
+        allow_iteration=False,
+    )
+    assert len(pipeline_configs) == 1
+    assert pipeline_configs[0].allow_iteration is False

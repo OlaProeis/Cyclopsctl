@@ -64,7 +64,7 @@ from cyclopsctl.tui import managed_cycle_display, print_run_summary
 
 
 def _add_prd_capability_arguments(parser: argparse.ArgumentParser) -> None:
-    """Flags for the pre-parse phase and cloud-marking questions.
+    """Flags for the pre-parse phase, cloud-marking, and iteration questions.
 
     Omitted flags leave the choice to the PRD scan. ``--yes`` does not answer
     these. ``--mark-cloud`` records cloud tasks and sets ``[cloud] enabled = true``.
@@ -96,7 +96,20 @@ def _add_prd_capability_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_false",
         help="Parse this PRD without cloud tasks",
     )
-    parser.set_defaults(allow_phases=None, mark_cloud=None)
+    iteration = parser.add_mutually_exclusive_group()
+    iteration.add_argument(
+        "--iterate",
+        dest="allow_iteration",
+        action="store_true",
+        help="Create an iteration loop when parsing this PRD",
+    )
+    iteration.add_argument(
+        "--no-iterate",
+        dest="allow_iteration",
+        action="store_false",
+        help="Parse this PRD without an iteration loop",
+    )
+    parser.set_defaults(allow_phases=None, mark_cloud=None, allow_iteration=None)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1555,6 +1568,7 @@ def _launch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 analyze_model=args.analyze_model,
                 allow_phases=args.allow_phases,
                 mark_cloud=args.mark_cloud,
+                allow_iteration=args.allow_iteration,
                 bridge_manager=managed_sdk_bridge,
             )
             if dispatch.argv is None:
@@ -1701,6 +1715,7 @@ def _bootstrap_command(args: argparse.Namespace) -> int:
             test_cmd=args.test_cmd,
             allow_phases=args.allow_phases,
             mark_cloud=args.mark_cloud,
+            allow_iteration=args.allow_iteration,
             assume_yes=bool(args.yes),
         )
     except BootstrapError as exc:
@@ -1770,6 +1785,7 @@ def _init_command(args: argparse.Namespace) -> int:
             max_tasks=args.max_tasks,
             allow_phases=args.allow_phases,
             mark_cloud=args.mark_cloud,
+            allow_iteration=args.allow_iteration,
         )
     except ProjectSetupError as exc:
         return _log_and_exit(exc, message="Init setup failed")

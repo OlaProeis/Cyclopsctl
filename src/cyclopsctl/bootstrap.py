@@ -155,6 +155,7 @@ class BootstrapConfig:
     test_cmd: str | None = None
     allow_phases: bool | None = None
     mark_cloud: bool | None = None
+    allow_iteration: bool | None = None
     assume_yes: bool = False
 
 
@@ -186,6 +187,7 @@ def resolve_bootstrap_config(
     test_cmd: str | None = None,
     allow_phases: bool | None = None,
     mark_cloud: bool | None = None,
+    allow_iteration: bool | None = None,
     assume_yes: bool = False,
 ) -> BootstrapConfig:
     root = (project_root or Path.cwd()).resolve()
@@ -217,6 +219,7 @@ def resolve_bootstrap_config(
         test_cmd=test_cmd.strip() if test_cmd and test_cmd.strip() else None,
         allow_phases=allow_phases,
         mark_cloud=mark_cloud,
+        allow_iteration=allow_iteration,
         assume_yes=assume_yes,
     )
 
@@ -592,6 +595,7 @@ def run_bootstrap(
                 tag=active_tag,
                 allow_phases=config.allow_phases,
                 mark_cloud=config.mark_cloud,
+                allow_iteration=config.allow_iteration,
             )
             parse_result = resolved_backend.parse_prd(
                 config.project_root,

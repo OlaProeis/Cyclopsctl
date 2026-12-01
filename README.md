@@ -313,7 +313,7 @@ Shared flags: `--project-root`, `--tag`, `--format json|plain`. Full reference: 
 
 ### Phase gates and cloud checks
 
-A plain PRD does not create gates, does not mark cloud tasks, and does not start a scored loop. Before the parser runs, cyclopsctl reads `prd.md` and asks only when it finds a phase list (a heading that is only `Phases`, `Phase plan`, or `Phase list`, or at least two `Phase N` headings or list items), a check a local checkout cannot do (a browser walk-through, clicking through a UI, a clean Ubuntu machine, a machine that has never seen the repo), or a scored loop (an `Iteration` or `Score loop` heading, or a line such as `leaderboard`, `best score`, or `maximize the score`). Text inside fenced code blocks is ignored. One use of the word "phase", "browser", or "score" does not ask. The scored-loop question defaults to no. Yes stores `allowIteration` with the other answers. A non-interactive match without a stored answer stops and names `--iterate` and `--no-iterate` (those flags are not on the parser yet).
+A plain PRD does not create gates, does not mark cloud tasks, and does not start a scored loop. Before the parser runs, cyclopsctl reads `prd.md` and asks only when it finds a phase list (a heading that is only `Phases`, `Phase plan`, or `Phase list`, or at least two `Phase N` headings or list items), a check a local checkout cannot do (a browser walk-through, clicking through a UI, a clean Ubuntu machine, a machine that has never seen the repo), or a scored loop (an `Iteration` or `Score loop` heading, or a line such as `leaderboard`, `best score`, or `maximize the score`). Text inside fenced code blocks is ignored. One use of the word "phase", "browser", or "score" does not ask. The scored-loop question defaults to no. Yes stores `allowIteration` with the other answers. A non-interactive match without a stored answer stops and names `--iterate` and `--no-iterate`.
 
 Each question defaults to no. Yes is stored in `.cyclopsctl/tasks/capability-choices.json` for that tag and that PRD hash, and reused until the PRD changes, including by the desk setup child. `--yes` does not answer. Without a TTY, pass the flag or the parse stops and names it.
 
@@ -323,6 +323,8 @@ Each question defaults to no. Yes is stored in `.cyclopsctl/tasks/capability-cho
 | `--no-phases` | Parse without phase gates |
 | `--mark-cloud` | Mark cloud check tasks and set `[cloud] enabled = true` |
 | `--no-mark-cloud` | Parse without cloud tasks |
+| `--iterate` | Create an iteration loop when parsing this PRD |
+| `--no-iterate` | Parse without an iteration loop |
 
 The flags are on `init`, `bootstrap`, and `launch`. Copy-ready wording is in [`prd.example.md`](prd.example.md) (the file `init` copies into a project). After a parse that opted in, init and bootstrap print `PRD capabilities: …`. When the queue needs a cloud agent or has gates with no command, they also print a `Queue needs:` line. `cyclopsctl doctor` reports the same cloud gap as a note. Technical detail: [`docs/tasks/parse-prd.md`](docs/tasks/parse-prd.md).
 

@@ -142,6 +142,38 @@ def _mock_native_parse_analyze(
     )
 
 
+def test_resolve_bootstrap_config_carries_allow_iteration(project_root: Path) -> None:
+    assert (
+        resolve_bootstrap_config(project_root=project_root, allow_iteration=True).allow_iteration
+        is True
+    )
+    assert (
+        resolve_bootstrap_config(project_root=project_root, allow_iteration=False).allow_iteration
+        is False
+    )
+
+
+def test_run_bootstrap_passes_allow_iteration_to_resolver(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[bool | None] = []
+
+    def fake_resolve(*_args: object, **kwargs: object) -> object:
+        from types import SimpleNamespace
+
+        captured.append(kwargs.get("allow_iteration"))  # type: ignore[arg-type]
+        return SimpleNamespace(allow_phases=False, mark_cloud=False, allow_iteration=False)
+
+    _mock_native_parse_analyze(monkeypatch)
+    monkeypatch.setattr(
+        "cyclopsctl.prd_capabilities.resolve_prd_capabilities",
+        fake_resolve,
+    )
+    run_bootstrap(resolve_bootstrap_config(project_root=project_root, allow_iteration=True))
+    assert captured == [True]
+
+
 def test_resolve_prd_path_missing_raises(project_root: Path):
     config = resolve_bootstrap_config(project_root=project_root, from_prd=Path("missing.md"))
     with pytest.raises(BootstrapError, match="PRD file not found"):

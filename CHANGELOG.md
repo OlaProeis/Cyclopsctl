@@ -4,6 +4,9 @@ Newest entries first. The update phase appends one entry per completed task.
 
 ## Unreleased
 
+### Task 5 — Wire --iterate and --no-iterate on launch, init, and bootstrap
+- Added a mutually exclusive `--iterate` / `--no-iterate` group on `launch`, `init`, and `bootstrap` and threaded `allow_iteration` through launcher, bootstrap, and project setup into `resolve_prd_capabilities` (`--yes` unchanged). Documented in `docs/cli/iteration-capability-flags.md`.
+
 ### Task 4 — Implement iteration capability prompt and three-clause stderr line
 - `resolve_prd_capabilities` now takes `allow_iteration`, asks the scored-loop question (default no, stored hash reuse, non-TTY names `--iterate` / `--no-iterate`), and prints `PRD capabilities: phases …, cloud …, iteration …`. Documented in `docs/tasks/iteration-capability-prompt.md`.
 
