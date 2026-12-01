@@ -9,9 +9,13 @@ import pytest
 from cyclopsctl.cli import _build_parser
 from cyclopsctl.config import CloudConfig
 from cyclopsctl.prd_capabilities import (
+    CAPABILITY_CHOICES_REL,
+    CapabilityChoice,
     PrdCapabilityError,
     cloud_config_for_replan,
+    load_capability_choice,
     resolve_prd_capabilities,
+    save_capability_choice,
     scan_prd_text,
 )
 
@@ -431,6 +435,73 @@ def test_run_start_leaves_execution_off_when_cloud_work_is_finished(tmp_path: Pa
     updated = _enable_cloud_after_operator_yes(cfg, DEFAULT_CYCLE_LOGGER)
     assert updated.cloud.enabled is False
     assert toml_path.read_text(encoding="utf-8") == original
+
+
+def test_load_v1_choice_without_allow_iteration_is_false(tmp_path: Path) -> None:
+    path = tmp_path / CAPABILITY_CHOICES_REL
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        (
+            '{\n'
+            '  "version": 1,\n'
+            '  "tags": {\n'
+            '    "master": {\n'
+            '      "allowPhases": true,\n'
+            '      "markCloud": false,\n'
+            '      "prdSha256": "deadbeef"\n'
+            "    }\n"
+            "  }\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    choice = load_capability_choice(tmp_path, "master")
+    assert choice is not None
+    assert choice.allow_iteration is False
+
+
+def test_save_capability_choice_round_trip_includes_allow_iteration(
+    tmp_path: Path,
+) -> None:
+    save_capability_choice(
+        tmp_path,
+        "build",
+        CapabilityChoice(
+            allow_phases=True,
+            mark_cloud=False,
+            prd_sha256="cafe",
+            allow_iteration=True,
+        ),
+    )
+    path = tmp_path / CAPABILITY_CHOICES_REL
+    data = path.read_text(encoding="utf-8")
+    assert '"allowIteration": true' in data
+    reloaded = load_capability_choice(tmp_path, "build")
+    assert reloaded is not None
+    assert reloaded.allow_iteration is True
+
+
+def test_load_capability_choice_rejects_non_boolean_allow_iteration(tmp_path: Path) -> None:
+    path = tmp_path / CAPABILITY_CHOICES_REL
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        (
+            '{\n'
+            '  "version": 1,\n'
+            '  "tags": {\n'
+            '    "master": {\n'
+            '      "allowPhases": true,\n'
+            '      "markCloud": false,\n'
+            '      "allowIteration": "yes",\n'
+            '      "prdSha256": "deadbeef"\n'
+            "    }\n"
+            "  }\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(PrdCapabilityError, match="non-boolean"):
+        load_capability_choice(tmp_path, "master")
 
 
 def test_capability_flags_default_to_unset() -> None:

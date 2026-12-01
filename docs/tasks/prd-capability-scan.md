@@ -23,7 +23,7 @@ Bare `score` alone does not match. Phrases such as "The tests must pass" do not 
 
 ## Operator flow (partial)
 
-`resolve_prd_capabilities` still uses only **phases** and **cloud** for prompts, persistence in `capability-choices.json`, and CLI flags (`--phases`, `--mark-cloud`). Iteration wiring (`allow_iteration`, `--iterate`, stderr third clause) is implemented in later iteration tasks.
+`resolve_prd_capabilities` still uses only **phases** and **cloud** for prompts and CLI flags (`--phases`, `--mark-cloud`). Stored fields including `allowIteration` are documented in `docs/tasks/capability-choices.md`. Iteration operator flow (`--iterate`, stderr third clause) is implemented in later iteration tasks.
 
 ## Tests
 
