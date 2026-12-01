@@ -64,6 +64,7 @@
 - `tasks/prd-capability-scan.md` - `scan_prd_text` / `PrdCapabilityScan`: fence stripping, phase/cloud/iteration line patterns; `tests/test_prd_capabilities.py`.
 - `tasks/iteration-capability-prompt.md` - `resolve_prd_capabilities(..., allow_iteration=)` scored-loop question (default no), stored-hash reuse, non-TTY `--iterate`/`--no-iterate` error, and the three-clause `PRD capabilities:` stderr line.
 - `tasks/capability-choices.md` - `.cyclopsctl/tasks/capability-choices.json` v1 schema, `CapabilityChoice` load/save (`allowPhases`, `markCloud`, `allowIteration`, `prdSha256`); missing `allowIteration` loads as false; tests in `test_prd_capabilities.py`.
+- `tasks/iteration-objectives.md` - `.cyclopsctl/tasks/objectives.json` v1 per-tag scored-loop store (`iteration_objectives.py`): atomic load/save under `task_store_lock`, missing file means no objective; measure/status/measurement/best schema.
 - `tasks/parse-prd.md` - Native PRD→tasks pipeline via Cursor SDK (`tasks/parse_prd.py`): pre-parse phases and cloud marking (`prd_capabilities.py`, `--phases` / `--mark-cloud`), joined replies, schema and phase validation, default `phases.json` gates, cloud marking (`cloudAssessment`, four fields, `mark_tasks`/`max_tasks`, post-parse report), repair retry, replace/append persistence, and `last-parsed-prd.json`.
 - `tasks/parse-prd-warnings-paths.md` - Parse prompt `warnings` + per-task `paths`: when to warn, do-not-warn cases, full-queue coverage rule, and `test_parse_prd_prompt.py` content checks.
 - `tasks/parse-prd-warnings-validation.md` - Parse runtime `warnings` schema + PRD excerpt filter and required per-task `paths` validation (`tasks/paths.py`, repair retry, `tests/test_parse_warnings.py`).
@@ -171,6 +172,7 @@
 - `cli/analyze-complexity-cli.md` - `cyclopsctl analyze-complexity` standalone scoring for the active tag (no PRD parse); recovery when phase tags lack scores; `--skip-if-exists` and Windows SDK bridge.
 - `cli/launch-prd-change.md` - Path-aware PRD-change detection at launch (`--prd` for new phase files or in-place `prd.md` edits), new tag creation, forced analyze on new tags, parse/analyze/handover sync, tag naming, phase-complete nudge, Windows SDK bridge on launch, and the bootstrap/init destructive-reparse guards.
 - `cli/launch-attach-readiness.md` - Relaxed `cyclopsctl launch` readiness for attach repos: toml + non-empty tasks + repairable handover (no PRD/last-parsed), `prepare_launch_workspace`, and attach-aware doctor remediation.
+- `cli/iteration-capability-flags.md` - `--iterate` / `--no-iterate` on `launch`, `init`, and `bootstrap`: shared argparse group, passthrough into `resolve_prd_capabilities`, non-TTY behavior, and desk setup using the same resolver.
 
 ## Testing
 - `testing/fresh-repo-regression.md` - Pytest fixture (`minimal-smoke-prd.md`), mocked init/launch integration tests, and CI guidance for fresh-repo regression.
@@ -196,6 +198,7 @@
 - `prd-parallel.md` - Phase PRD: parse-time vagueness warnings, one git commit per finished local task, one flake retry before verify-fix, and optional parallel tasks with non-overlapping path lists.
 - `prd-audit.md` - Factory sequence 6. `cyclopsctl audit` writes a local security report from optional scanners and read-only agents. It does not change the repo or the task queue. Parse it when its tuning defaults are accepted.
 - `prd-iteration.md` - Phase PRD: a scored loop that stays off unless the operator says yes. Scaffold tasks run once; later tasks are added from a measure command's numeric result.
+- `prd-parallel-tui.md` - Phase PRD: the run dashboard shows one column per task while a parallel batch is in progress, with that task's phase and activity. A single task keeps one column.
 
 ## Factory sequence
 
