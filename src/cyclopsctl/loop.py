@@ -2732,9 +2732,13 @@ def _resume_one_parallel_record(
         return _effective_task_paths(config, member_id)
 
     def _update_on_main(member_id: int, prompt: str) -> None:
-        routing = model_router.route(member_id)
-        session = make_session(model=routing.model, project_root=config.project_root)
-        session.run_update(_agent_prompt(config, prompt, attach_ai_context=False))
+        _run_parallel_main_update(
+            config,
+            task_id=member_id,
+            prompt=prompt,
+            model_router=model_router,
+            make_session=make_session,
+        )
 
     return resume_parallel_record(
         config.project_root,
@@ -2759,6 +2763,27 @@ def _resume_one_parallel_record(
             (lambda: interrupt.stop_requested) if interrupt is not None else None
         ),
     )
+
+
+def _run_parallel_main_update(
+    config: CyclopsctlConfig,
+    *,
+    task_id: int,
+    prompt: str,
+    model_router: ModelRouter,
+    make_session: Callable[..., CycleSession],
+) -> None:
+    """Run the update prompt on a new main-checkout agent.
+
+    The implementation agent lived in a worktree and is already closed.
+    ``run_update`` requires that same session, so this starts an update agent.
+    """
+    routing = model_router.route(task_id)
+    session = make_session(model=routing.model, project_root=config.project_root)
+    try:
+        session.start_update(_agent_prompt(config, prompt, attach_ai_context=False))
+    finally:
+        session.close()
 
 
 def _run_parallel_worktree_batch(
@@ -2859,9 +2884,13 @@ def _run_parallel_worktree_batch(
     )
 
     def _update_on_main(task_id: int, prompt: str) -> None:
-        routing = model_router.route(task_id)
-        session = make_session(model=routing.model, project_root=config.project_root)
-        session.run_update(_agent_prompt(config, prompt, attach_ai_context=False))
+        _run_parallel_main_update(
+            config,
+            task_id=task_id,
+            prompt=prompt,
+            model_router=model_router,
+            make_session=make_session,
+        )
 
     log.log_warning(
         "Running update and per-task commit on main",

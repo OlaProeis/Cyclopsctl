@@ -97,6 +97,19 @@ def test_cycle_session_passes_prompts_unchanged(tmp_path: Path):
     assert agent.sent == [impl_prompt, update_prompt]
 
 
+def test_cycle_session_start_update_opens_its_own_agent(tmp_path: Path):
+    session = _session(tmp_path)
+
+    update = session.start_update("# Update\n\nMark done.")
+
+    agent = session._agent
+    assert agent is not None
+    assert update.agent_id == agent.agent_id
+    assert agent.sent == ["# Update\n\nMark done."]
+    assert session.implementation is None
+    assert session.update is not None
+
+
 def test_cycle_session_update_before_implementation_raises(tmp_path: Path):
     session = _session(tmp_path)
 

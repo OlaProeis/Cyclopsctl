@@ -1610,6 +1610,84 @@ def test_breach_resume_starts_one_agent_in_the_existing_worktree(tmp_path: Path)
     assert (tmp_path / "src" / "a.py").read_text(encoding="utf-8") == "from-worktree\n"
 
 
+def test_crlf_main_checkout_lands_the_worktree_diff(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import land_ready_worktrees, load_parallel_record
+
+    _prepare_two_task_repo(tmp_path)
+    _save_resume_task(tmp_path)
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    main_file = tmp_path / "src" / "a.py"
+    main_file.write_bytes(b"base-a\r\n")
+    worktree = parallel_worktree_path(tmp_path, 1)
+    (worktree / "src" / "a.py").write_text("landed-a\n", encoding="utf-8")
+    _mark_ready(tmp_path, 1)
+
+    land_ready_worktrees(
+        tmp_path,
+        tag="master",
+        task_ids=(1,),
+        task_paths_for=lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"],
+    )
+
+    landed = main_file.read_text(encoding="utf-8")
+    assert "landed-a" in landed
+    record = load_parallel_record(tmp_path, "master", 1)
+    assert record is not None
+    assert record["phase"] == "ready-to-land"
+
+
+def test_second_land_of_an_applied_diff_is_not_a_conflict(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import land_ready_worktrees, load_parallel_record
+
+    _prepare_two_task_repo(tmp_path)
+    _save_resume_task(tmp_path)
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    worktree = parallel_worktree_path(tmp_path, 1)
+    (worktree / "src" / "a.py").write_text("landed-a\n", encoding="utf-8")
+    _mark_ready(tmp_path, 1)
+    paths = lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"]
+    land_ready_worktrees(tmp_path, tag="master", task_ids=(1,), task_paths_for=paths)
+    land_ready_worktrees(tmp_path, tag="master", task_ids=(1,), task_paths_for=paths)
+
+    assert (tmp_path / "src" / "a.py").read_text(encoding="utf-8") == "landed-a\n"
+    record = load_parallel_record(tmp_path, "master", 1)
+    assert record is not None
+    assert record["phase"] == "ready-to-land"
+
+
+def test_finish_one_member_ignores_another_records_paths(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cyclopsctl.parallel_schedule import finish_landed_tasks, land_ready_worktrees
+
+    _prepare_two_task_repo(tmp_path)
+    _save_resume_task(tmp_path)
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    (parallel_worktree_path(tmp_path, 1) / "src" / "a.py").write_text("landed-a\n", encoding="utf-8")
+    other = parallel_worktree_path(tmp_path, 2) / "src" / "b.py"
+    other.write_text("from-task-2\n", encoding="utf-8")
+    _mark_ready(tmp_path, 1)
+    _mark_ready(tmp_path, 2)
+    paths = lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"]
+    land_ready_worktrees(tmp_path, tag="master", task_ids=(1, 2), task_paths_for=paths)
+
+    finish_landed_tasks(
+        tmp_path,
+        tag="master",
+        task_ids=(1,),
+        update_body="update body\n",
+        update_fn=lambda _task_id, _prompt: None,
+        task_paths_for=paths,
+    )
+
+    assert "path breach" not in capsys.readouterr().err
+    assert (tmp_path / "src" / "a.py").read_text(encoding="utf-8") == "landed-a\n"
+    assert (tmp_path / "src" / "b.py").read_text(encoding="utf-8") == "from-task-2\n"
+    assert get_task_by_id(tmp_path, "1", tag="master").task.status == "done"
+    assert get_task_by_id(tmp_path, "2", tag="master").task.status == "pending"
+
+
 def test_conflict_resume_retries_apply_once_then_exits(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

@@ -1032,11 +1032,18 @@ def _tracked_diff(worktree: Path, baseline: str, paths: Sequence[str], runner: R
 
 
 def _apply_patch(main: Path, patch: str) -> bool:
-    """Return True when ``git apply`` accepts the patch. Empty patch succeeds."""
+    """Return True when ``git apply`` accepts the patch. Empty patch succeeds.
+
+    A patch that is already on the main checkout also succeeds. A resume after
+    a failed commit must not park the task for re-applying its own diff.
+    ``--ignore-whitespace`` lets a CRLF checkout take an LF patch.
+    """
     if not patch.strip():
         return True
+    if _patch_already_applied(main, patch):
+        return True
     for check in (True, False):
-        args = ["git", "apply", "--whitespace=nowarn"]
+        args = ["git", "apply", "--whitespace=nowarn", "--ignore-whitespace"]
         if check:
             args.append("--check")
         try:
@@ -1054,6 +1061,29 @@ def _apply_patch(main: Path, patch: str) -> bool:
         if completed.returncode != 0:
             return False
     return True
+
+
+def _patch_already_applied(main: Path, patch: str) -> bool:
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "apply",
+                "--reverse",
+                "--check",
+                "--whitespace=nowarn",
+                "--ignore-whitespace",
+            ],
+            cwd=main,
+            input=patch,
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=False,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
 
 
 def _path_in_head(main: Path, path: str, runner: RunFn) -> bool:
@@ -1217,6 +1247,20 @@ def _absorb_porcelain(baseline: str, current: str, absorb: set[str]) -> str:
     return f"{text}\n" if text else ""
 
 
+def parallel_record_task_ids(project_root: Path, tag: str) -> tuple[int, ...]:
+    """Task ids that still have a parallel record for ``tag``."""
+    tag_dir = project_root.resolve() / PARALLEL_RECORDS_REL / sanitize_tag_filename(tag)
+    if not tag_dir.is_dir():
+        return ()
+    ids: list[int] = []
+    for path in tag_dir.glob("*.json"):
+        try:
+            ids.append(int(path.stem))
+        except ValueError:
+            continue
+    return tuple(sorted(set(ids)))
+
+
 def _foreign_member_paths(
     path: str,
     task_id: int,
@@ -1313,6 +1357,7 @@ def finish_landed_tasks(
     parked: list[int] = []
     failed: list[int] = []
     ordered = sorted(task_ids)
+    known_ids = tuple(dict.fromkeys([*ordered, *parallel_record_task_ids(root, tag)]))
 
     for task_id in ordered:
         record = load_parallel_record(root, tag, task_id)
@@ -1339,7 +1384,7 @@ def finish_landed_tasks(
             if len(line) < 4:
                 continue
             path = _porcelain_path(line)
-            if path and _foreign_member_paths(path, task_id, ordered, task_paths_for):
+            if path and _foreign_member_paths(path, task_id, known_ids, task_paths_for):
                 absorb.add(path)
         plan = None
         if baseline_path.is_file():

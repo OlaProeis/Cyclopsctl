@@ -6,8 +6,8 @@ After `land_ready_worktrees` copies ready diffs onto the main checkout, `finish_
 
 Ready records are handled in ascending task id. Parked records are skipped and remembered.
 
-1. The update prompt is the on-disk update handover plus one line: the implementation is already on main, and the agent must not edit files outside `docs/`, `ai-context.md`, `CHANGELOG.md`, and `README.md`.
-2. The commit uses `plan_task_commit` and `commit_staged_plan` against the porcelain baseline `land_ready_worktrees` captured for that task before any apply (`ensure_commit_baseline` on main). Paths that belong to another batch member's `paths`, and paths left dirty because an earlier task skipped its commit, are absorbed into that baseline so they are neither staged nor a breach.
+1. The update prompt is the on-disk update handover plus one line: the implementation is already on main, and the agent must not edit files outside `docs/`, `ai-context.md`, `CHANGELOG.md`, and `README.md`. The agent is a new session on the main checkout (`CycleSession.start_update`). The worktree implementation session is already closed, so `run_update` is not used here.
+2. The commit uses `plan_task_commit` and `commit_staged_plan` against the porcelain baseline `land_ready_worktrees` captured for that task before any apply (`ensure_commit_baseline` on main). Paths that belong to another batch member's `paths`, paths that belong to any other task that still has a parallel record, and paths left dirty because an earlier task skipped its commit, are absorbed into that baseline so they are neither staged nor a breach. A resume that finishes one member still leaves the other member's landed files alone.
 3. A red task (`skipCommit` on the parallel record), missing git identity, `commit_per_task` off, or an empty stage list does not commit. A path breach or a non-zero `git commit` leaves that task in progress, keeps its baseline, worktree, and parallel record, and continues with the other members.
 
 ## Allowed finish

@@ -149,6 +149,24 @@ class CycleSession:
         )
         return self.implementation
 
+    def start_update(self, prompt: str) -> SendRunResult:
+        """Create a new agent and run an update prompt.
+
+        A parallel batch implements in a worktree, then updates on the main
+        checkout. That update has no prior implementation on this session.
+        """
+        if self._agent is not None:
+            self.close()
+
+        self._agent = create_local_agent(
+            model=self.model,
+            project_root=self.project_root,
+            api_key=self.api_key,
+            create_agent=self.create_agent,
+        )
+        self.update = self._send_and_wait_phase(prompt, phase="update")
+        return self.update
+
     def run_update(self, prompt: str) -> SendRunResult:
         """Send the update prompt on the same agent handle."""
         if self._agent is None:

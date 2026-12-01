@@ -10,7 +10,7 @@ After every member of a multi-task batch is `ready-to-land` or `parked`, copy ea
 
 `land_ready_worktrees` (`parallel_schedule.py`) walks task ids in ascending order and skips records that are not `ready-to-land`. For each ready record it diffs the worktree from `baselineCommit` (`worktree_paths_changed_since`), then `paths_to_land` keeps paths that sit inside the task's `paths`, plus companion lockfiles of those manifests, and drops the per-task commit denylist (handover files, secrets, orchestrator state).
 
-Tracked changes are applied with `git diff --binary --no-renames` and `git apply` (check, then apply) on the main checkout. Untracked files are copied. The worktree is left in place. The task stays `in-progress`. A clean apply leaves the parallel record at `ready-to-land`.
+Tracked changes are applied with `git diff --binary --no-renames` and `git apply --ignore-whitespace` (check, then apply) on the main checkout. Ignoring whitespace lets a CRLF working tree take a patch whose context is LF. A patch that is already on main is a successful land, not a conflict, so a resume after a failed commit does not park the task. A real content mismatch still conflicts. Untracked files are copied. The worktree is left in place. The task stays `in-progress`. A clean apply leaves the parallel record at `ready-to-land`.
 
 ## Conflicts
 
