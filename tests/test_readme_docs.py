@@ -5,6 +5,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 README = REPO_ROOT / "README.md"
 TECHNICAL_BRIEF = REPO_ROOT / "docs" / "guides" / "technical-brief.md"
+DOCS_INDEX = REPO_ROOT / "docs" / "index.md"
+ITERATION_OVERVIEW = REPO_ROOT / "docs" / "tasks" / "iteration.md"
 
 # Modules present in src/cyclopsctl/ (Phase 3/4 layout).
 EXPECTED_MODULES = {
@@ -109,6 +111,15 @@ def test_technical_brief_references_testing_approach() -> None:
     text = TECHNICAL_BRIEF.read_text(encoding="utf-8").lower()
     assert "pytest" in text or "python -m pytest" in text
     assert "testing-guide" in text
+
+
+def test_docs_index_links_iteration_overview() -> None:
+    text = DOCS_INDEX.read_text(encoding="utf-8")
+    assert "tasks/iteration.md" in text
+    assert ITERATION_OVERVIEW.is_file()
+    overview = ITERATION_OVERVIEW.read_text(encoding="utf-8")
+    assert "iterate status" in overview
+    assert "iterate stop" in overview
 
 
 def test_readme_documents_commit_per_task_and_parallel_agents() -> None:
