@@ -19,6 +19,8 @@ Each cycle is one task. The orchestrator picks the task, routes the right model 
 
 ![Live dashboard during a cyclopsctl run](assets/screenshot.png)
 
+During a local parallel batch of two or three non-overlapping tasks, the Rich dashboard uses one column per task while the split is active; a single-task cycle keeps one column.
+
 > The codebase is 100% AI-generated (Python, docs, and config), built with the same [AI-assisted workflow](https://github.com/OlaProeis/Ferrite/blob/master/docs/ai-workflow/ai-development-workflow.md) used for [Ferrite](https://github.com/OlaProeis/Ferrite).
 
 ---
