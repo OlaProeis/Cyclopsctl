@@ -23,7 +23,7 @@ Bare `score` alone does not match. Phrases such as "The tests must pass" do not 
 
 ## Operator flow
 
-Phases, cloud, and iteration each prompt from their scan signal. The iteration question, `allow_iteration`, and the third stderr clause are in `docs/tasks/iteration-capability-prompt.md`. Stored fields are in `docs/tasks/capability-choices.md`. CLI flags are in `docs/cli/iteration-capability-flags.md`.
+Phases, cloud, and iteration each prompt from their scan signal. The iteration question, `allow_iteration`, and the third stderr clause are in `docs/tasks/iteration-capability-prompt.md`. Stored fields are in `docs/tasks/capability-choices.md`. CLI flags are in `docs/cli/iteration-capability-flags.md`. Copy-ready fenced trigger lines for authors are in `docs/setup/prd-example-template.md`.
 
 ## Tests
 

@@ -85,9 +85,13 @@ def test_prd_example_template_is_bundled_reference(greenfield_root: Path):
     assert "# PRD Example:" in example
     assert "Use it as a template when writing your own `prd.md`" in example
     assert "## Tech stack" in example
-    assert "## Asking for phase gates or cloud checks" in example
+    assert "## Asking for phase gates, cloud checks, or a scored loop" in example
+    assert "iteration off" in example
     assert "--phases" in example
     assert "--mark-cloud" in example
+    assert "--iterate" in example
+    assert "--no-iterate" in example
+    assert "### Iteration (scored loop)" in example
 
 
 def test_prd_example_template_matches_published_copy_and_stays_a_plain_prd():
@@ -97,6 +101,7 @@ def test_prd_example_template_matches_published_copy_and_stays_a_plain_prd():
     scan = scan_prd_text(template)
     assert scan.phases is False
     assert scan.cloud is False
+    assert scan.iteration is False
 
 
 def test_gitignore_inserts_orchestrator_entries(greenfield_root: Path):

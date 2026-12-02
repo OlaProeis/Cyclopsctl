@@ -233,11 +233,11 @@ Phase 2 PRD would add: API key authentication, per-key link ownership, click tra
 
 ---
 
-## Asking for phase gates or cloud checks
+## Asking for phase gates, cloud checks, or a scored loop
 
-The Shorty PRD above is a plain PRD. `cyclopsctl init` prints `PRD capabilities: phases off, cloud marking off` and builds one local queue. One heading that mentions a phase, or the word "browser" in passing, does not opt in.
+The Shorty PRD above is a plain PRD. `cyclopsctl init` prints `PRD capabilities: phases off, cloud marking off, iteration off` and builds one local queue. One heading that mentions a phase, the word "browser" in passing, or casual talk about a score does not opt in.
 
-Before parse, cyclopsctl reads `prd.md` on disk. It asks only when it finds a real phase list or a check a local checkout cannot do. Each question defaults to **no**. Yes records the choice for that tag and that PRD body in `.cyclopsctl/tasks/capability-choices.json`, and the same answer is reused until the PRD text changes. `--yes` does not answer these questions. A script or CI run must pass the flag; otherwise parse stops and names the flag to use.
+Before parse, cyclopsctl reads `prd.md` on disk. It asks only when it finds a real phase list, a check a local checkout cannot do, or prose that describes a scored loop with measurable attempts. Each question defaults to **no**. Yes records the choice for that tag and that PRD body in `.cyclopsctl/tasks/capability-choices.json`, and the same answer is reused until the PRD text changes. `--yes` does not answer these questions. A script or CI run must pass the flag; otherwise parse stops and names the flag to use.
 
 Text inside a fenced block is ignored by that read. The blocks below are the wording to copy **out** of the fence when you want cyclopsctl to ask. Leaving them fenced keeps this file a plain PRD.
 
@@ -301,4 +301,37 @@ Answering yes, or passing `--mark-cloud`, lets the parser mark those checks with
 ```bash
 cyclopsctl init --mark-cloud
 cyclopsctl launch --prd prd.md --no-mark-cloud
+```
+
+### Iteration (scored loop)
+
+Use this when scaffold tasks are not enough: cyclopsctl should run a command after each attempt, compare the number to prior attempts, and add more tasks while the score improves or caps allow. Most one-shot PRDs like Shorty have no loop.
+
+Describe the loop with wording like the lines in these blocks. Those lines are what the pre-parse read looks for:
+
+```markdown
+## Score loop
+
+Measure `pytest --benchmark-only` after each attempt. Maximize the score each
+round and keep a leaderboard of attempts until the score stops improving.
+```
+
+```markdown
+### Iteration
+
+Tune the service until the metric meets the target. Track the best score over time.
+```
+
+```markdown
+- Keep improving until the metric is flat.
+- We minimize the metric each attempt.
+```
+
+Say what to measure (a shell command), whether higher or lower is better, and when to stop adding attempts. The parser persists an objective in `.cyclopsctl/tasks/objectives.json` and tags follow-on tasks with `attempt` numbers. During a run, cyclopsctl measures, plans new tasks, and can restore the winning git tree when the loop stops.
+
+Answering yes, or passing `--iterate`, turns iteration on for parse: the model must return a measurable objective and cyclopsctl saves it with the scaffold queue. `--no-iterate` parses without an objective; replace mode drops an existing objective for the tag. `--yes` does not answer the iteration question. A non-interactive run must pass `--iterate` or `--no-iterate`; otherwise parse stops and names those flags.
+
+```bash
+cyclopsctl init --iterate
+cyclopsctl launch --prd prd.md --no-iterate
 ```
