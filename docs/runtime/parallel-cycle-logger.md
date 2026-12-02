@@ -20,8 +20,9 @@ The run loop drives the split through `CycleLogger` / `RichCycleLogger` instead 
 ## Wiring
 
 - `loop.py` — `_recover_dirty_main_checkout` calls `begin_clean_main_dashboard` before the cleanup implementation agent; `_parallel_dashboard_brackets_batch` around `run_parallel_worktree_batch` only (`parallel-batch-dashboard.md`).
-- `parallel_schedule.py` — optional `on_phase` hook calls `note_parallel_phase` on the run logger when the loop passes it in (follow-up tasks).
+- `loop._parallel_batch_on_phase` — when `not dry_run` and `len(task_ids) >= 2`, returns an `on_phase` that calls `log.note_parallel_phase(int(task_id), phase, detail)`; otherwise `None`. The same callable is passed into `run_parallel_worktree_batch`, `land_ready_worktrees`, and `finish_landed_tasks` from `_run_parallel_worktree_batch`. Cloud cycles never use this hook; batches of one omit it (same eligibility as the split dashboard).
+- `parallel_schedule.py` — emits `(task_id, phase, detail)` through that hook; no Rich import (`parallel-worktree-phases.md`).
 
 ## Tests
 
-`tests/test_parallel_tui.py` — plain warning line and Rich JSONL + pane phase for `note_parallel_phase`; `-k parallel_dashboard` for the batch bracket helper.
+`tests/test_parallel_tui.py` — plain warning line and Rich JSONL + pane phase for `note_parallel_phase`; `-k parallel_dashboard` for the batch bracket helper; fake scheduler tests assert hook forwarding for `implementing`, `verifying`, and `update`, solo/dry-run omission, and that `run_cloud_cycle` does not call `begin_parallel_dashboard`.

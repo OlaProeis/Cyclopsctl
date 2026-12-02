@@ -836,3 +836,309 @@ def test_clean_main_recover_then_parallel_begin_once(tmp_path: Path) -> None:
     assert len(log.clean_main_calls) == 1
     assert len(log.begin_calls) == 1
     assert log.end_count == 1
+
+
+class _PhaseTrackingLog:
+    def __init__(self) -> None:
+        self.phase_calls: list[tuple[int, str, str]] = []
+
+    def note_parallel_phase(self, task_id: int, phase: str, detail: str = "") -> None:
+        self.phase_calls.append((task_id, phase, detail))
+
+    def log_warning(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def begin_parallel_dashboard(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def end_parallel_dashboard(self) -> None:
+        return None
+
+
+def test_parallel_batch_on_phase_forwards_detail_unchanged():
+    from cyclopsctl.loop import _parallel_batch_on_phase
+
+    log = _PhaseTrackingLog()
+    hook = _parallel_batch_on_phase(log, dry_run=False, task_ids=(5, 6))
+    assert hook is not None
+    hook("5", "implementing", "")
+    hook("6", "verifying", "verify-task-6-cycle-1.log")
+    hook("5", "update", "")
+    assert log.phase_calls == [
+        (5, "implementing", ""),
+        (6, "verifying", "verify-task-6-cycle-1.log"),
+        (5, "update", ""),
+    ]
+
+
+def test_parallel_batch_on_phase_omitted_for_solo_or_dry_run():
+    from cyclopsctl.loop import _parallel_batch_on_phase
+
+    log = _PhaseTrackingLog()
+    assert _parallel_batch_on_phase(log, dry_run=False, task_ids=(9,)) is None
+    assert _parallel_batch_on_phase(log, dry_run=True, task_ids=(5, 6)) is None
+
+
+def test_run_parallel_worktree_batch_forwards_on_phase_to_scheduler(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from cursor_sdk import ModelSelection
+
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.loop import _run_parallel_worktree_batch
+    from cyclopsctl.models import COMPOSER_MODEL_ID, ModelCapabilities
+    from cyclopsctl.routing import ComplexityReport, ModelRouter
+    from cyclopsctl.tui import TaskQueueSnapshot
+
+    captured: dict[str, Any] = {}
+
+    def fake_run_batch(*_args: Any, **kwargs: Any) -> None:
+        captured["batch"] = kwargs.get("on_phase")
+        hook = captured["batch"]
+        assert hook is not None
+        hook("5", "implementing", "")
+        hook("5", "verifying", "verify-task-5-cycle-2.log")
+
+    def fake_land(*_args: Any, **kwargs: Any) -> None:
+        captured["land"] = kwargs.get("on_phase")
+
+    def fake_finish(*_args: Any, **kwargs: Any) -> None:
+        captured["finish"] = kwargs.get("on_phase")
+        hook = captured["finish"]
+        assert hook is not None
+        hook("5", "update", "")
+
+    root = tmp_path
+    (root / "current-handover-prompt.md").write_text("# Task ID: 5\n", encoding="utf-8")
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": []}',
+        encoding="utf-8",
+    )
+    cfg = build_run_config(
+        {
+            "project_root": root,
+            "cycles": 2,
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "tag": "master",
+            "dry_run": False,
+        },
+        {},
+    )
+    router = ModelRouter(
+        default_model=COMPOSER_MODEL_ID,
+        complexity_report=ComplexityReport(scores={}),
+        capabilities=ModelCapabilities(
+            composer=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            opus_available=False,
+            opus=None,
+        ),
+    )
+    log = _PhaseTrackingLog()
+    queue = TaskQueueSnapshot(
+        completed_ids=(),
+        current_task_id=5,
+        pending_ids=(5, 6),
+        total_pending=2,
+    )
+
+    with (
+        patch(
+            "cyclopsctl.parallel_schedule.run_parallel_worktree_batch",
+            fake_run_batch,
+        ),
+        patch("cyclopsctl.parallel_schedule.land_ready_worktrees", fake_land),
+        patch("cyclopsctl.parallel_schedule.finish_landed_tasks", fake_finish),
+        patch(
+            "cyclopsctl.loop._parallel_batch_dashboard_members",
+            return_value=[{"id": 5}, {"id": 6}],
+        ),
+    ):
+        _run_parallel_worktree_batch(
+            cfg,
+            task_ids=(5, 6),
+            cycle_number=2,
+            completed_cycles=0,
+            queue_snapshot=queue,
+            model_router=router,
+            make_session=lambda **_kwargs: None,
+            log=log,  # type: ignore[arg-type]
+            interrupt=None,
+        )
+
+    assert captured["batch"] is not None
+    assert captured["land"] is captured["batch"]
+    assert captured["finish"] is captured["batch"]
+    assert log.phase_calls == [
+        (5, "implementing", ""),
+        (5, "verifying", "verify-task-5-cycle-2.log"),
+        (5, "update", ""),
+    ]
+
+
+def test_run_parallel_worktree_batch_omits_on_phase_for_solo_batch(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from cursor_sdk import ModelSelection
+
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.loop import _run_parallel_worktree_batch
+    from cyclopsctl.models import COMPOSER_MODEL_ID, ModelCapabilities
+    from cyclopsctl.routing import ComplexityReport, ModelRouter
+    from cyclopsctl.tui import TaskQueueSnapshot
+
+    seen: list[Any] = []
+
+    def fake_run_batch(*_args: Any, **kwargs: Any) -> None:
+        seen.append(kwargs.get("on_phase"))
+
+    root = tmp_path
+    (root / "current-handover-prompt.md").write_text("# Task ID: 9\n", encoding="utf-8")
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": []}',
+        encoding="utf-8",
+    )
+    cfg = build_run_config(
+        {
+            "project_root": root,
+            "cycles": 1,
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "tag": "master",
+            "dry_run": False,
+        },
+        {},
+    )
+    router = ModelRouter(
+        default_model=COMPOSER_MODEL_ID,
+        complexity_report=ComplexityReport(scores={}),
+        capabilities=ModelCapabilities(
+            composer=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            opus_available=False,
+            opus=None,
+        ),
+    )
+    log = _PhaseTrackingLog()
+    queue = TaskQueueSnapshot(
+        completed_ids=(),
+        current_task_id=9,
+        pending_ids=(9,),
+        total_pending=1,
+    )
+
+    with (
+        patch(
+            "cyclopsctl.parallel_schedule.run_parallel_worktree_batch",
+            fake_run_batch,
+        ),
+        patch("cyclopsctl.parallel_schedule.land_ready_worktrees"),
+        patch("cyclopsctl.parallel_schedule.finish_landed_tasks"),
+        patch(
+            "cyclopsctl.loop._parallel_batch_dashboard_members",
+            return_value=[{"id": 9, "title": "Solo", "model": "grok"}],
+        ),
+    ):
+        _run_parallel_worktree_batch(
+            cfg,
+            task_ids=(9,),
+            cycle_number=1,
+            completed_cycles=0,
+            queue_snapshot=queue,
+            model_router=router,
+            make_session=lambda **_kwargs: None,
+            log=log,  # type: ignore[arg-type]
+            interrupt=None,
+        )
+
+    assert seen == [None]
+    assert log.phase_calls == []
+
+
+def test_cloud_cycle_does_not_begin_parallel_dashboard(tmp_path: Path) -> None:
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.loop import CloudCycleContext, run_cloud_cycle
+    from cyclopsctl.tasks.store import save_tag_tasks
+
+    from tests.test_cloud_cycle import _Clock, _Run, _sdk
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "prompts").mkdir()
+    (root / "prompts" / "first.md").write_text("# First\n", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text(
+        "# Task ID: 1\n\nWork.\n",
+        encoding="utf-8",
+    )
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": []}',
+        encoding="utf-8",
+    )
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 1,
+                "title": "Cloud task",
+                "status": "pending",
+                "dependencies": [],
+                "executor": "cloud",
+                "executorReason": "remote",
+                "needsRepo": False,
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    cfg = build_run_config(
+        {
+            "cycles": 1,
+            "project_root": root,
+            "first_prompt": root / "prompts" / "first.md",
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "tag": "master",
+        },
+        {"cloud": {"enabled": True, "timeout_seconds": 30, "poll_seconds": 1}},
+    )
+    class _CloudCycleGuardLog(_FakeParallelDashboardLog):
+        def log_cycle_start(self, **_kwargs: Any) -> None:
+            return None
+
+        def log_cycle(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def note_cloud_checks(self, _checks: Any) -> None:
+            return None
+
+    log = _CloudCycleGuardLog()
+    clock = _Clock(jump=1.0)
+    sdk = _sdk([_Run("running"), _Run("finished", "done")])
+
+    run_cloud_cycle(
+        CloudCycleContext(
+            config=cfg,
+            log=log,  # type: ignore[arg-type]
+            cycle_number=1,
+            cloud_sdk=sdk,
+            clock=clock,
+            sleep_fn=clock.sleep,
+        ),
+        NextTaskResult(
+            task_id="1",
+            title="Cloud task",
+            status="pending",
+            priority="high",
+            complexity=4,
+            tag="master",
+        ),
+    )
+
+    assert log.begin_calls == []

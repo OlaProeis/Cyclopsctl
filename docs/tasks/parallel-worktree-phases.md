@@ -1,6 +1,6 @@
 # Parallel phase hooks
 
-`parallel_schedule.py` exposes the same optional hook on the worktree batch and on landing / finish: `Callable[[str, str, str], None]`, default `None` (no-op). Arguments are `(task_id, phase, detail)` with `task_id` as a string. The module does not import Rich. `loop` is expected to pass `note_parallel_phase` from the cycle logger.
+`parallel_schedule.py` exposes the same optional hook on the worktree batch and on landing / finish: `Callable[[str, str, str], None]`, default `None` (no-op). Arguments are `(task_id, phase, detail)` with `task_id` as a string. The module does not import Rich. `loop._run_parallel_worktree_batch` passes one shared hook from `_parallel_batch_on_phase` that forwards to `CycleLogger.note_parallel_phase` for multi-member batches (`runtime/parallel-cycle-logger.md`).
 
 ## `run_parallel_worktree_batch`
 
