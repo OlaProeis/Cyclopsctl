@@ -1,0 +1,28 @@
+# Iteration section on attempt implementation prompts
+
+When the selected task has `attempt` ≥ 1, cyclopsctl appends a `## Iteration` block to the implementation body (after resume notes, before `compose_agent_prompt`). Scaffold tasks are unchanged.
+
+## Where it lives
+
+| Piece | Location |
+|-------|----------|
+| Section renderer | `render_iteration_implementation_section`, `append_iteration_section_to_implementation_prompt` in `prompt.py` |
+| Loop wiring | `_append_iteration_context_to_implementation_prompt`, `task_attempt` on `_run_implementation_phase` in `loop.py` |
+
+The tag objective comes from `load_objective` for `_iteration_tag(config, lookup) or config.tag`. When there is no objective, the handover body is sent unchanged.
+
+## Section contents
+
+- Measure command (always) and check command (only when `objective.check` is set)
+- Direction phrase (`higher is better` / `lower is better`)
+- Attempt number, winning score (`none` when no `best`), latest measurement JSON (`{}` when empty)
+- Worktree note, cyclopsctl-owned measure after the task, and do-not rules (no commit, no `.cyclopsctl` edits, no `cyclopsctl tasks set-status`)
+
+Cyclopsctl does not run measure during the agent session; scoring stays in `advance_iteration` after implementation.
+
+## Tests
+
+- `tests/test_iteration_prompt.py` — section fields, omitted check, min direction, empty best/measurements
+- `tests/test_iteration_loop.py` — attempt cycle implementation prompt includes `## Iteration`
+
+Attempt cycles still skip verify, update, and per-task commit (`docs/tasks/iteration-cycle-hook.md`).
