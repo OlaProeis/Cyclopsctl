@@ -53,4 +53,4 @@ Missing objective for the tag: exit **1**, stderr `No iteration objective for ta
 
 ## Tests
 
-`tests/test_iteration_cli.py` — argv normalization, `status` plain/JSON/missing objective; `stop` confirmation, guards, deferral, restore stub. `tests/test_iteration_tree.py` — `iterate stop` restores the winning worktree in a git fixture.
+`tests/test_iteration_cli.py` — CLI acceptance matrix in `docs/testing/iteration-cli-tests.md`. `tests/test_iteration_tree.py` — `iterate stop` restores the winning worktree in a git fixture.

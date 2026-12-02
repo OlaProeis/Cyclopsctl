@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cyclopsctl.cli import _normalize_argv, main
+from cyclopsctl.cli import _KNOWN_COMMANDS, _normalize_argv, main
 from cyclopsctl.iteration_objectives import (
     BestRecord,
     IterationObjective,
@@ -22,8 +22,17 @@ from cyclopsctl.state import RunState, RunStateStatus, write_state
 from cyclopsctl.tasks.store import load_tag_tasks, resolve_tasks_json_path, save_tasks_document
 
 
-def test_iterate_argv_not_rewritten_to_launch() -> None:
-    assert _normalize_argv(["iterate", "status"]) == ["iterate", "status"]
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["iterate", "status"],
+        ["iterate", "stop"],
+        ["iterate", "stop", "--yes"],
+    ],
+)
+def test_iterate_argv_not_rewritten_to_launch(argv: list[str]) -> None:
+    assert "iterate" in _KNOWN_COMMANDS
+    assert _normalize_argv(argv) == argv
 
 
 def test_iterate_status_missing_objective_exits_one(tmp_path: Path, capsys) -> None:
@@ -33,6 +42,18 @@ def test_iterate_status_missing_objective_exits_one(tmp_path: Path, capsys) -> N
     captured = capsys.readouterr()
     assert code == 1
     assert "No iteration objective for tag master." in captured.err
+
+
+def test_iterate_status_corrupt_objectives_exits_one(tmp_path: Path, capsys) -> None:
+    root = tmp_path / "repo"
+    objectives = root / ".cyclopsctl" / "tasks"
+    objectives.mkdir(parents=True)
+    (objectives / "objectives.json").write_text("{", encoding="utf-8")
+
+    code = main(["iterate", "status", "--project-root", str(root)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "cyclopsctl: error:" in captured.err
 
 
 def test_iterate_status_plain_with_fixture_objective(tmp_path: Path, capsys) -> None:
@@ -172,6 +193,18 @@ def test_iterate_stop_non_tty_without_yes_unchanged(
     assert tasks[1]["status"] == "in-progress"
 
 
+def test_iterate_stop_missing_objective_exits_one(
+    tmp_path: Path, capsys, clear_agent_session: None
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    code = main(["iterate", "stop", "--project-root", str(root), "--yes"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "No iteration objective for tag master." in captured.err
+
+
 def test_iterate_stop_refuses_fake_running_state(
     tmp_path: Path, capsys, clear_agent_session: None
 ) -> None:
@@ -205,6 +238,49 @@ def test_iterate_stop_refuses_fake_running_state(
     stored = load_objective(resolve_objectives_path(root), "master")
     assert stored is not None
     assert stored.status == "running"
+
+
+def test_iterate_stop_allows_stale_running_state_with_dead_pid(
+    tmp_path: Path,
+    capsys,
+    monkeypatch: pytest.MonkeyPatch,
+    clear_agent_session: None,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    root.joinpath(".cyclopsctl").mkdir()
+    state_path = root / ".cyclopsctl" / "state.json"
+    write_state(
+        state_path,
+        RunState(
+            cycle_number=1,
+            total_cycles=1,
+            phase="implementation",
+            task_id=1,
+            task_title="t",
+            agent_id=None,
+            run_id=None,
+            last_event="running",
+            status=RunStateStatus.RUNNING,
+            updated_at="2026-01-01T00:00:00+00:00",
+            project_root=str(root),
+            pid=99999999,
+        ),
+    )
+    save_objective(resolve_objectives_path(root), "master", _running_objective())
+    _seed_tasks(
+        root,
+        [{"id": 1, "title": "attempt", "status": "pending", "dependencies": [], "attempt": 1}],
+    )
+    monkeypatch.setattr("cyclopsctl.status.process_is_alive", lambda _pid: False)
+
+    code = main(["iterate", "stop", "--project-root", str(root), "--yes"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "stopped" in captured.out.lower()
+    stored = load_objective(resolve_objectives_path(root), "master")
+    assert stored is not None
+    assert stored.status == "stopped"
 
 
 def test_iterate_stop_with_tree_restores(

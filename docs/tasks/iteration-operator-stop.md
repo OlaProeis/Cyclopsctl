@@ -45,5 +45,5 @@ Under the tasks lock, each task with an `attempt` field and status `pending` or 
 
 ## Tests
 
-- `tests/test_iteration_cli.py` — non-TTY without `--yes` unchanged; fake live `state.json` refuses; `--yes` defers attempt tasks, sets objective, stubs restore
+- `tests/test_iteration_cli.py` — see `docs/testing/iteration-cli-tests.md` (non-TTY, live vs stale `state.json`, agent session, deferral, restore stub)
 - `tests/test_iteration_tree.py` — `iterate stop --yes` on a temp repo restores the winning tree in the worktree
