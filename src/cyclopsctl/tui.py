@@ -246,27 +246,73 @@ class TaskQueueStripState:
             self.total_pending = len(self.pending_ids)
 
 
-def format_queue_strip_line(state: TaskQueueStripState) -> str:
+def _queue_strip_currents(
+    state: TaskQueueStripState,
+    current_ids: Sequence[int] | None,
+) -> list[int]:
+    """Current markers: one id for the single-task strip, or every parallel member."""
+    if current_ids is None:
+        if state.current_task_id is None:
+            return []
+        return [state.current_task_id]
+    return list(current_ids)
+
+
+def _queue_strip_upcoming(
+    state: TaskQueueStripState,
+    currents: Sequence[int],
+    *,
+    multiple: bool,
+) -> list[int]:
+    if not currents:
+        return list(state.pending_ids[: state.upcoming_cap])
+    if not multiple:
+        return _upcoming_pending_ids(
+            state.pending_ids,
+            currents[0],
+            state.upcoming_cap,
+        )
+    skip = set(currents)
+    indexes = [
+        state.pending_ids.index(task_id)
+        for task_id in currents
+        if task_id in state.pending_ids
+    ]
+    start = (max(indexes) + 1) if indexes else 0
+    upcoming: list[int] = []
+    for task_id in state.pending_ids[start:]:
+        if task_id in skip:
+            continue
+        upcoming.append(task_id)
+        if len(upcoming) >= state.upcoming_cap:
+            break
+    return upcoming
+
+
+def format_queue_strip_line(
+    state: TaskQueueStripState,
+    *,
+    current_ids: Sequence[int] | None = None,
+) -> str:
     """Render the queue strip as a plain one-line summary."""
-    if state.current_task_id is None and not state.completed_ids and not state.pending_ids:
+    currents = _queue_strip_currents(state, current_ids)
+    if not currents and not state.completed_ids and not state.pending_ids:
         return ""
 
     parts: list[str] = ["Queue:"]
     for task_id in state.completed_ids:
         parts.append(f"[✓{task_id}]")
-    if state.current_task_id is not None:
-        parts.append(f"[●{state.current_task_id}]")
-        upcoming = _upcoming_pending_ids(
-            state.pending_ids,
-            state.current_task_id,
-            state.upcoming_cap,
-        )
-    else:
-        upcoming = list(state.pending_ids[: state.upcoming_cap])
+    for task_id in currents:
+        parts.append(f"[●{task_id}]")
+    upcoming = _queue_strip_upcoming(
+        state,
+        currents,
+        multiple=current_ids is not None,
+    )
     for task_id in upcoming:
         parts.append(f"[{task_id}]")
 
-    shown_pending = (1 if state.current_task_id is not None else 0) + len(upcoming)
+    shown_pending = len(currents) + len(upcoming)
     if state.total_pending > shown_pending:
         parts.append("…")
     if state.total_pending > 0:
@@ -274,11 +320,22 @@ def format_queue_strip_line(state: TaskQueueStripState) -> str:
     return " ".join(parts)
 
 
-def render_queue_strip_section(state: TaskQueueStripState) -> RenderableType | None:
+def render_queue_strip_section(
+    state: TaskQueueStripState,
+    *,
+    current_ids: Sequence[int] | None = None,
+) -> RenderableType | None:
     """Build the Rich queue strip, or ``None`` when there is nothing to show."""
-    line = format_queue_strip_line(state)
+    line = format_queue_strip_line(state, current_ids=current_ids)
     if not line:
         return None
+
+    currents = _queue_strip_currents(state, current_ids)
+    upcoming = _queue_strip_upcoming(
+        state,
+        currents,
+        multiple=current_ids is not None,
+    )
 
     text = Text("Queue:", style="bold")
     text.append(" ")
@@ -287,27 +344,43 @@ def render_queue_strip_section(state: TaskQueueStripState) -> RenderableType | N
         text.append("✓", style="green")
         text.append(f"{task_id}", style="green")
         text.append("] ", style="dim")
-    if state.current_task_id is not None:
+    for task_id in currents:
         text.append("[", style="bold")
         text.append("●", style="yellow bold")
-        text.append(f"{state.current_task_id}", style="yellow bold")
+        text.append(f"{task_id}", style="yellow bold")
         text.append("] ", style="bold")
-        upcoming = _upcoming_pending_ids(
-            state.pending_ids,
-            state.current_task_id,
-            state.upcoming_cap,
-        )
-    else:
-        upcoming = list(state.pending_ids[: state.upcoming_cap])
     for task_id in upcoming:
         text.append(f"[{task_id}] ", style="dim")
 
-    shown_pending = (1 if state.current_task_id is not None else 0) + len(upcoming)
+    shown_pending = len(currents) + len(upcoming)
     if state.total_pending > shown_pending:
         text.append("… ", style="dim")
     if state.total_pending > 0:
         text.append(f"({state.total_pending} pending)", style="dim")
     return text
+
+
+# Side-by-side panes share the row at this console width and above.
+PARALLEL_PANE_ROW_MIN_WIDTH = 110
+
+
+@dataclass(frozen=True)
+class ParallelPaneMember:
+    """One batch member shown in a split-dashboard pane."""
+
+    id: int
+    title: str
+    model: str
+
+
+def _coerce_parallel_member(raw: ParallelPaneMember | Mapping[str, Any]) -> ParallelPaneMember:
+    if isinstance(raw, ParallelPaneMember):
+        return raw
+    return ParallelPaneMember(
+        id=int(raw["id"]),
+        title=str(raw.get("title", "")),
+        model=str(raw.get("model", "")),
+    )
 
 
 @dataclass
@@ -344,6 +417,47 @@ class RunDashboardState:
     suite_attempt: int = 0
     suite_started_monotonic: float | None = None
     suite_result: str = ""
+    # Split batch view. Inactive until begin_parallel; render stays single-column.
+    parallel_active: bool = False
+    parallel_members: list[ParallelPaneMember] = field(default_factory=list)
+    parallel_completed_cycles: int = 0
+    parallel_verification_due: bool = False
+    parallel_queue: TaskQueueSnapshot | None = None
+
+    def begin_parallel(
+        self,
+        cycle_number: int,
+        total_cycles: int,
+        completed_cycles: int,
+        members: Sequence[ParallelPaneMember | Mapping[str, Any]],
+        queue: TaskQueueSnapshot | None,
+        verification_due: bool,
+    ) -> None:
+        """Turn on the split layout for one batch. Progress stays at ``completed_cycles``."""
+        self.parallel_active = True
+        self.cycle_number = cycle_number
+        self.total_cycles = total_cycles
+        self.parallel_completed_cycles = completed_cycles
+        self.parallel_members = [_coerce_parallel_member(member) for member in members]
+        self.parallel_verification_due = verification_due
+        self.parallel_queue = queue
+        if queue is not None:
+            self.queue_strip.apply_snapshot(queue)
+
+    def end_parallel(self) -> None:
+        """Clear batch panes and restore the idle single-column dashboard."""
+        self.parallel_active = False
+        self.parallel_members = []
+        self.parallel_completed_cycles = 0
+        self.parallel_verification_due = False
+        self.parallel_queue = None
+        self.cycle_number = 0
+        self.total_cycles = 0
+        self.next_task_id = None
+        self.next_task_title = ""
+        self.model_id = ""
+        self.phase = "idle"
+        self.queue_strip = TaskQueueStripState()
 
     def begin_suite(
         self, *, command: str, log_name: str, attempt: int, now: float
@@ -881,6 +995,98 @@ def render_cloud_check_section(checks: Sequence[Any]) -> RenderableType | None:
     return Group(Text("Cloud checks", style="bold"), table)
 
 
+def _dashboard_content_width(console_width: int) -> int:
+    """Inner width of the outer dashboard panel (border plus default padding)."""
+    return max(20, console_width - 4)
+
+
+def _parallel_pane_heading(member: ParallelPaneMember, inner_width: int) -> Text:
+    heading = Text(no_wrap=True, overflow="ellipsis")
+    heading.append(f"Task {member.id} — ", style="bold")
+    heading.append(member.title, style="bold")
+    heading.truncate(max(inner_width, 4), overflow="ellipsis")
+    return heading
+
+
+def _render_parallel_pane(member: ParallelPaneMember, pane_width: int) -> Panel:
+    inner_width = max(8, pane_width - 4)
+    meta = Table.grid(padding=(0, 2))
+    meta.add_column(style="dim", no_wrap=True)
+    meta.add_column(no_wrap=True, overflow="ellipsis")
+    meta.add_row("Model", member.model or "—")
+    meta.add_row("Phase", "implementing")
+    body = Group(_parallel_pane_heading(member, inner_width), meta)
+    return Panel(body, border_style="cyan", width=pane_width)
+
+
+def _render_parallel_panes(
+    members: Sequence[ParallelPaneMember],
+    console_width: int,
+) -> RenderableType:
+    """One bordered pane per member: stacked below 110 columns, equal width at 110+."""
+    if not members:
+        return Text("")
+    content_width = _dashboard_content_width(console_width)
+    stack = console_width < PARALLEL_PANE_ROW_MIN_WIDTH
+    count = len(members)
+    pane_width = content_width if stack else max(12, content_width // count)
+    panes = [_render_parallel_pane(member, pane_width) for member in members]
+    if stack or count == 1:
+        return Group(*panes)
+    row = Table.grid(expand=True, padding=(0, 0))
+    for _ in panes:
+        row.add_column(ratio=1, width=pane_width)
+    row.add_row(*panes)
+    return row
+
+
+def _render_parallel_dashboard(
+    state: RunDashboardState,
+    *,
+    console_width: int | None,
+) -> RenderableType:
+    """Split header, shared progress, warnings, queue strip, and empty panes."""
+    ids = ", ".join(str(member.id) for member in state.parallel_members)
+    header = Text.assemble(
+        ("Cursor Cyclopsctl", "bold"),
+        ("  ·  ", "dim"),
+        (f"Cycle {state.cycle_number}/{state.total_cycles}", "cyan"),
+        ("  ·  ", "dim"),
+        (f"Tasks {ids}", "bold"),
+    )
+
+    progress = Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(bar_width=32),
+        TaskProgressColumn(),
+        expand=True,
+    )
+    completed = max(0, state.parallel_completed_cycles)
+    progress.add_task(
+        "Overall progress",
+        total=max(state.total_cycles, 1),
+        completed=min(completed, max(state.total_cycles, 0)),
+    )
+
+    sections: list[RenderableType] = [progress, Text("")]
+    if state.complexity_warning:
+        sections.extend([Text(state.complexity_warning, style="yellow"), Text("")])
+    if state.operator_warnings:
+        for warning in state.operator_warnings:
+            sections.append(Text(warning, style="yellow"))
+        sections.append(Text(""))
+    member_ids = [member.id for member in state.parallel_members]
+    queue_strip = render_queue_strip_section(
+        state.queue_strip,
+        current_ids=member_ids,
+    )
+    if queue_strip is not None:
+        sections.extend([queue_strip, Text("")])
+    width = 80 if console_width is None else console_width
+    sections.append(_render_parallel_panes(state.parallel_members, width))
+    return Panel(Group(*sections), title=header, border_style="blue")
+
+
 def render_dashboard(
     state: RunDashboardState,
     *,
@@ -888,6 +1094,8 @@ def render_dashboard(
     now: float | None = None,
 ) -> RenderableType:
     """Build the Rich renderable for the current dashboard state."""
+    if state.parallel_active:
+        return _render_parallel_dashboard(state, console_width=console_width)
     header = Text.assemble(
         ("Cursor Cyclopsctl", "bold"),
         ("  ·  ", "dim"),
