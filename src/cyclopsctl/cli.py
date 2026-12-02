@@ -819,6 +819,9 @@ def _build_parser() -> argparse.ArgumentParser:
     from cyclopsctl.phases_cli import add_phases_subparser
 
     add_phases_subparser(subparsers)
+    from cyclopsctl.iteration_cli import add_iterate_subparser
+
+    add_iterate_subparser(subparsers)
 
     return parser
 
@@ -1838,6 +1841,7 @@ _KNOWN_COMMANDS = frozenset(
         "tasks",
         "memory",
         "phases",
+        "iterate",
     }
 )
 
@@ -1983,6 +1987,11 @@ def _main(argv: list[str] | None) -> int:
         from cyclopsctl.phases_cli import run_phases_command
 
         return run_phases_command(args)
+
+    if args.command == "iterate":
+        from cyclopsctl.iteration_cli import run_iterate_command
+
+        return run_iterate_command(args)
 
     return 0
 
