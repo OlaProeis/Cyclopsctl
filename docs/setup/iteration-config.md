@@ -1,6 +1,10 @@
 # Iteration loop TOML configuration
 
-Optional `[iteration]` settings in `cyclopsctl.toml` hold measure/plan caps and timeouts for the iteration phase (`docs/prd-iteration.md`). Runtime consumption (measure, plan, advance) is wired in later tasks; this block is loaded on every `cyclopsctl run` like `[verification]`.
+Optional `[iteration]` settings in `cyclopsctl.toml` hold measure/plan caps and timeouts for the iteration phase (`docs/prd-iteration.md`). This block is loaded on every `cyclopsctl run` like `[verification]`. Operator-facing tables, parse-time vs measure/plan consumption, and `--iterate` / `--no-iterate` on `launch` / `init` / `bootstrap` live in `docs/setup/cli-configuration.md`.
+
+## Operator configuration
+
+See **`docs/setup/cli-configuration.md`** — **Iteration loop (`[iteration]`)** and **Iteration capability flags**. That doc is the hub for the full `IterationConfig` field table and when each key is copied at PRD parse versus read on each measure/plan step. Module-level validation and import boundaries stay in this file.
 
 ## Configuration
 
@@ -26,11 +30,13 @@ Unknown keys and wrong types fail config load. Integer caps and both timeouts mu
 
 ## Wiring
 
-| Consumer | Status |
-|----------|--------|
+| Consumer | Role |
+|----------|------|
 | `build_run_config` / `load_run_config` | Loads `IterationConfig` onto `CyclopsctlConfig.iteration` |
-| Parse-time objective caps | Future tasks — `max_attempts`, `plateau`, `max_failures` copied at parse |
-| Measure / plan / `advance_iteration` | Future tasks |
+| `persist_scaffold_and_objective` / parse | Copies `max_attempts`, `plateau`, `max_failures` into the tag objective when the parse JSON omits them |
+| `iteration_measure.py` | `measure_timeout_seconds` per measure step |
+| `iteration_plan.py` | `plan_timeout_seconds`, `model`, `max_new_tasks` per planner run |
+| `iteration_objectives.matching_stop_reason` | Stop caps from the **stored objective**, not live TOML after parse |
 
 ## Tests
 

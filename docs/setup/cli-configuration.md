@@ -72,6 +72,8 @@ Implementation: `src/cyclopsctl/console.py`, `cli._run_in_new_console`, `cli._pa
 | Pipeline desk | `[desk]` table | — | see `docs/setup/desk-config.md` and `docs/archive/prd-pipeline-desk.md` |
 | Per-task git commit | `[git]` table | — | see **Git automation (`[git]`)** below |
 | Parallel local agents | `[parallel]` table | — | see **Parallel agents (`[parallel]`)** below |
+| Iteration loop | `[iteration]` table | — | see **Iteration loop (`[iteration]`)** below |
+| PRD iteration capability | — | `--iterate`, `--no-iterate` on `launch`, `init`, `bootstrap` | see **Iteration capability flags** below |
 
 Relative paths in TOML or CLI resolve against `project_root`. Missing or non-absolute `project_root` fails fast with `ConfigError`.
 
@@ -191,3 +193,46 @@ When a run stops on a gate, stuck cap, or held cloud tasks, `cyclopsctl run` / `
 | **6** | Only **held** cloud tasks block further work (`docs/tasks/cloud-held-exit.md`) |
 
 Remediation is in the stop line (`cyclopsctl phases decide`, `phases reopen`, fix repo/`[cloud]` and re-run, etc.). Queue complete without a phase or cloud hold stop remains **0**.
+
+## Iteration loop (`[iteration]`)
+
+Scored **iteration** tags run measure → plan → implement cycles against a tag objective in `.cyclopsctl/tasks/objectives.json`. PRD overview: `docs/prd-iteration.md`. Module detail: `docs/setup/iteration-config.md`.
+
+`build_run_config` / `load_run_config` attach `IterationConfig` to `CyclopsctlConfig.iteration` on every `cyclopsctl run` (and when parse loads defaults from the project-root TOML). There are no CLI overrides for `[iteration]` today — only the TOML table is read (`parse_iteration_config()`).
+
+Optional keys in `cyclopsctl.toml.example` (must match `IterationConfig` in `iteration_config.py`):
+
+| Key | Default | Role |
+|-----|---------|------|
+| `max_attempts` | `3` | Cap on measurements before stop (see **When settings apply** below) |
+| `plateau` | `2` | Consecutive measurements without strict improvement before stop |
+| `max_failures` | `2` | Consecutive failed measurements before stop |
+| `max_new_tasks` | `3` | Maximum `add` ops one planner reply may emit |
+| `measure_timeout_seconds` | `600` | Wall clock per check command, measure command, and related subprocess bounds |
+| `plan_timeout_seconds` | `900` | Wall clock for the planner agent |
+| `model` | `auto` | Cursor model id for the planner (`resolve_replan_model`) |
+
+Unknown keys, non-integer caps/timeouts, integers below 1, or an empty `model` string raise `ConfigError` via `IterationConfigError`. Boolean TOML values for integer fields are rejected.
+
+### When settings apply
+
+| Fields | When consumed |
+|--------|----------------|
+| `max_attempts`, `plateau`, `max_failures` | **Copied at PRD parse** into the tag objective when the parse JSON omits `maxAttempts`, `plateau`, or `maxFailures`. Explicit PRD values win. After persist, **stop rules read the stored objective**, not live `[iteration]` — editing TOML does not retroactively change caps on an existing objective until you re-parse or edit the objective file. |
+| `measure_timeout_seconds` | **Read at measure time** from `CyclopsctlConfig.iteration` on each `advance_iteration` measure step (`iteration_measure.py`). |
+| `plan_timeout_seconds`, `model`, `max_new_tasks` | **Read at plan time** from `CyclopsctlConfig.iteration` on each planner run (`iteration_plan.py`). |
+
+Implementation agents still use normal complexity routing; only the **planner** agent uses `[iteration] model`.
+
+## Iteration capability flags
+
+Before PRD parse on **`launch`**, **`init`**, and **`bootstrap`**, cyclopsctl may ask whether to create a scored loop when the PRD text matches iteration patterns. That choice is separate from `[iteration]` caps and timeouts.
+
+| Flag | Effect |
+|------|--------|
+| `--iterate` | Force **yes** — parse must persist an iteration objective for the tag |
+| `--no-iterate` | Force **no** — parse without an objective (replace drops an existing objective) |
+
+Omitting both leaves the decision to an interactive prompt or a stored answer in `.cyclopsctl/tasks/capability-choices.json` (`allowIteration`). **`--yes` does not enable iteration**; only `--iterate` / `--no-iterate` do.
+
+On a non-interactive run, a PRD match with no stored answer and no flag raises `PrdCapabilityError` and names both flags (same pattern as `--phases` / `--mark-cloud`). Flag wiring: `docs/cli/iteration-capability-flags.md`, prompt and storage: `docs/tasks/iteration-capability-prompt.md`.
