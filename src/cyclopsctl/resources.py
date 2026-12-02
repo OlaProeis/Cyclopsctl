@@ -389,6 +389,20 @@ def clear_agent_session_env(
     return True
 
 
+def ensure_operator_cli(command: str, project_root: Path) -> None:
+    """Refuse ``command`` during agent sessions or an active cyclopsctl run."""
+    from cyclopsctl.status import OperatorCommandRefused, refuse_operator_cli
+
+    try:
+        refuse_operator_cli(command, project_root)
+    except OperatorCommandRefused as exc:
+        raise ResourcesOperatorError(str(exc)) from exc
+
+
+class ResourcesOperatorError(Exception):
+    """Operator CLI refusal surfaced from resource/session guard helpers."""
+
+
 def format_resource_summary(config: ResourcesConfig) -> str:
     """One-line human summary for logs and the launch overview."""
     if not config.enabled:

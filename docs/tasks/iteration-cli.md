@@ -1,12 +1,20 @@
 # Iteration operator CLI
 
-Read-only visibility for scored-loop tags: current objective, caps, streaks, and the winning ref when git has one (`docs/prd-iteration.md`). No `CURSOR_API_KEY` required. Operator stop is a later task (`iterate stop`).
+Operator visibility and control for scored-loop tags (`docs/prd-iteration.md`). No `CURSOR_API_KEY` required for these subcommands.
 
 ## Commands
 
 ```bash
 cyclopsctl iterate status [--tag TAG] [--format plain|json] [--project-root PATH]
+cyclopsctl iterate stop   [--tag TAG] [--yes] [--project-root PATH]
 ```
+
+| Subcommand | Purpose |
+|------------|---------|
+| `status` | Read-only objective, caps, streaks, and winning ref when git has one |
+| `stop` | Halt the loop, defer attempt tasks, restore from `best.tree` — see `docs/tasks/iteration-operator-stop.md` |
+
+### `status` flags
 
 | Flag | Purpose |
 |------|---------|
@@ -16,11 +24,11 @@ cyclopsctl iterate status [--tag TAG] [--format plain|json] [--project-root PATH
 
 Missing objective for the tag: exit **1**, stderr `No iteration objective for tag <tag>.` Corrupt `objectives.json`: exit **1** with `cyclopsctl: error: …`.
 
-### Plain output
+### Plain status output
 
 `format_iterate_status_plain` prints measure, direction, status, reason, measurement count, `max_attempts` / plateau / `max_failures` caps, plateau and failure streaks (`plateau_streak`, `failure_streak` in `iteration_objectives.py`), winning score from `best`, and **Winning ref** when `git rev-parse --verify refs/cyclopsctl/best/<tag>` succeeds in the project root (`best_ref` in `iteration_tree.py`).
 
-### JSON output
+### JSON status output
 
 `--format json` writes `IterationObjective.to_dict()` to stdout (camelCase keys aligned with `objectives.json`).
 
@@ -30,17 +38,19 @@ Missing objective for the tag: exit **1**, stderr `No iteration objective for ta
 
 | Path | Role |
 |------|------|
-| `src/cyclopsctl/iteration_cli.py` | Argparse, `run_iterate_status`, plain formatter, git ref lookup |
+| `src/cyclopsctl/iteration_cli.py` | Argparse, `status`, `stop`, plain formatter, git ref lookup |
+| `src/cyclopsctl/status.py` | Operator guards shared with orchestrator liveness (`cyclopsctl_run_active`) |
 | `src/cyclopsctl/cli.py` | `add_iterate_subparser`, dispatch `run_iterate_command` |
-| `src/cyclopsctl/iteration_objectives.py` | `load_objective`, streak helpers |
-| `src/cyclopsctl/iteration_tree.py` | `best_ref` |
+| `src/cyclopsctl/iteration_objectives.py` | `load_objective`, `save_objective`, streak helpers |
+| `src/cyclopsctl/iteration_tree.py` | `best_ref`, `restore_winning_tree` on stop |
 
 ## Related
 
+- Operator stop: `docs/tasks/iteration-operator-stop.md`
 - Objective store: `docs/tasks/iteration-objectives.md`
-- Winning ref: `docs/tasks/iteration-winning-tree.md`
+- Winning ref / restore: `docs/tasks/iteration-winning-tree.md`, `docs/tasks/iteration-worktree-restore.md`
 - Parse flags: `docs/cli/iteration-capability-flags.md`
 
 ## Tests
 
-`tests/test_iteration_cli.py` — `iterate` is not rewritten to `launch`; plain and JSON status with a fixture objective; missing objective exits 1.
+`tests/test_iteration_cli.py` — argv normalization, `status` plain/JSON/missing objective; `stop` confirmation, guards, deferral, restore stub. `tests/test_iteration_tree.py` — `iterate stop` restores the winning worktree in a git fixture.

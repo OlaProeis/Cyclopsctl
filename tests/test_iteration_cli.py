@@ -1,18 +1,25 @@
-"""CLI tests for cyclopsctl iterate status."""
+"""CLI tests for cyclopsctl iterate status and stop."""
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 from cyclopsctl.cli import _normalize_argv, main
 from cyclopsctl.iteration_objectives import (
     BestRecord,
     IterationObjective,
     Measurement,
+    load_objective,
     resolve_objectives_path,
     save_objective,
 )
+from cyclopsctl.phases.operator import AGENT_SESSION_ENV
+from cyclopsctl.state import RunState, RunStateStatus, write_state
+from cyclopsctl.tasks.store import load_tag_tasks, resolve_tasks_json_path, save_tasks_document
 
 
 def test_iterate_argv_not_rewritten_to_launch() -> None:
@@ -101,3 +108,177 @@ def test_iterate_status_json_with_fixture_objective(tmp_path: Path, capsys) -> N
     assert code == 0
     payload = json.loads(captured.out)
     assert payload == objective.to_dict()
+
+
+def _running_objective(tree: str = "abc123") -> IterationObjective:
+    return IterationObjective(
+        measure="python score.py",
+        direction="max",
+        max_attempts=5,
+        plateau=3,
+        max_failures=2,
+        deadline="2099-01-01T00:00:00+00:00",
+        status="running",
+        reason=None,
+        barren_plans=0,
+        best=BestRecord(
+            n=0,
+            score=1.0,
+            tree=tree,
+            at="2026-01-01T00:00:00+00:00",
+        ),
+    )
+
+
+def _seed_tasks(root: Path, tasks: list[dict]) -> None:
+    save_tasks_document(resolve_tasks_json_path(root), {"master": {"tasks": tasks}})
+
+
+@pytest.fixture
+def clear_agent_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(AGENT_SESSION_ENV, raising=False)
+
+
+def test_iterate_stop_non_tty_without_yes_unchanged(
+    tmp_path: Path, capsys, clear_agent_session: None
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    objective = _running_objective()
+    save_objective(resolve_objectives_path(root), "master", objective)
+    _seed_tasks(
+        root,
+        [
+            {"id": 1, "title": "scaffold", "status": "pending", "dependencies": []},
+            {
+                "id": 2,
+                "title": "attempt",
+                "status": "in-progress",
+                "dependencies": [1],
+                "attempt": 1,
+            },
+        ],
+    )
+
+    code = main(["iterate", "stop", "--project-root", str(root)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "requires --yes" in captured.err
+    stored = load_objective(resolve_objectives_path(root), "master")
+    assert stored is not None
+    assert stored.status == "running"
+    assert stored.reason is None
+    tasks = load_tag_tasks(resolve_tasks_json_path(root), "master")
+    assert tasks[1]["status"] == "in-progress"
+
+
+def test_iterate_stop_refuses_fake_running_state(
+    tmp_path: Path, capsys, clear_agent_session: None
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    root.joinpath(".cyclopsctl").mkdir()
+    state_path = root / ".cyclopsctl" / "state.json"
+    write_state(
+        state_path,
+        RunState(
+            cycle_number=1,
+            total_cycles=1,
+            phase="implementation",
+            task_id=1,
+            task_title="t",
+            agent_id=None,
+            run_id=None,
+            last_event="running",
+            status=RunStateStatus.RUNNING,
+            updated_at="2026-01-01T00:00:00+00:00",
+            project_root=str(root),
+            pid=os.getpid(),
+        ),
+    )
+    save_objective(resolve_objectives_path(root), "master", _running_objective())
+
+    code = main(["iterate", "stop", "--project-root", str(root), "--yes"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "run is in progress" in captured.err
+    stored = load_objective(resolve_objectives_path(root), "master")
+    assert stored is not None
+    assert stored.status == "running"
+
+
+def test_iterate_stop_with_tree_restores(
+    tmp_path: Path,
+    capsys,
+    monkeypatch: pytest.MonkeyPatch,
+    clear_agent_session: None,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    tree = "deadbeef"
+    save_objective(resolve_objectives_path(root), "master", _running_objective(tree=tree))
+    _seed_tasks(
+        root,
+        [
+            {"id": 1, "title": "attempt", "status": "pending", "dependencies": [], "attempt": 1},
+        ],
+    )
+    calls: list[tuple] = []
+
+    def _fake_restore(project_root: Path, *, tree: str | None, became_best: bool) -> bool:
+        calls.append((project_root, tree, became_best))
+        return True
+
+    monkeypatch.setattr("cyclopsctl.iteration_cli.restore_winning_tree", _fake_restore)
+
+    code = main(["iterate", "stop", "--project-root", str(root), "--yes"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "stopped" in captured.out.lower()
+    stored = load_objective(resolve_objectives_path(root), "master")
+    assert stored is not None
+    assert stored.status == "stopped"
+    assert stored.reason == "operator"
+    assert load_tag_tasks(resolve_tasks_json_path(root), "master")[0]["status"] == "deferred"
+    assert calls == [(root.resolve(), tree, False)]
+
+
+def test_iterate_stop_refuses_agent_session(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    save_objective(resolve_objectives_path(root), "master", _running_objective())
+    monkeypatch.setenv(AGENT_SESSION_ENV, "1")
+
+    code = main(["iterate", "stop", "--project-root", str(root), "--yes"])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert AGENT_SESSION_ENV in captured.err
+
+
+def test_iterate_stop_terminal_objective_no_op(
+    tmp_path: Path, capsys, clear_agent_session: None
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    save_objective(
+        resolve_objectives_path(root),
+        "master",
+        IterationObjective(
+            measure="python score.py",
+            direction="max",
+            max_attempts=5,
+            plateau=3,
+            max_failures=2,
+            deadline=None,
+            status="done",
+            reason="attempts",
+            barren_plans=0,
+        ),
+    )
+
+    code = main(["iterate", "stop", "--project-root", str(root), "--yes"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "already done" in captured.out

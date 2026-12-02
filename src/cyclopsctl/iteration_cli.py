@@ -6,7 +6,9 @@ import argparse
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from cyclopsctl.config import resolve_project_root
 from cyclopsctl.iteration_objectives import (
@@ -17,9 +19,21 @@ from cyclopsctl.iteration_objectives import (
     load_objective,
     plateau_streak,
     resolve_objectives_path,
+    save_objective,
 )
-from cyclopsctl.iteration_tree import best_ref
-from cyclopsctl.tasks.store import TaskStore
+from cyclopsctl.iteration_tree import best_ref, restore_winning_tree
+from cyclopsctl.status import OperatorCommandRefused, refuse_operator_cli
+from cyclopsctl.tasks.lock import task_store_lock
+from cyclopsctl.tasks.store import (
+    TaskStore,
+    load_tag_tasks,
+    resolve_tasks_json_path,
+    save_tag_tasks,
+)
+
+
+class IterateOperatorError(Exception):
+    """User-facing refusal or lookup failure for iterate operator commands."""
 
 
 def add_iterate_subparser(subparsers: argparse._SubParsersAction) -> None:
@@ -49,6 +63,26 @@ def add_iterate_subparser(subparsers: argparse._SubParsersAction) -> None:
         type=Path,
         default=None,
         help="Project root (default: cwd)",
+    )
+
+    stop_parser = iterate_sub.add_parser(
+        "stop",
+        help="Stop the iteration loop and restore the winning tree",
+    )
+    stop_parser.add_argument(
+        "--tag",
+        help="Task tag (default: current tag from native state.json)",
+    )
+    stop_parser.add_argument(
+        "--project-root",
+        type=Path,
+        default=None,
+        help="Project root (default: cwd)",
+    )
+    stop_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip the confirmation prompt",
     )
 
 
@@ -140,10 +174,139 @@ def run_iterate_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _has_attempt(task: dict[str, Any]) -> bool:
+    return task.get("attempt") is not None
+
+
+def _defer_attempt_tasks(tasks: list[dict[str, Any]]) -> int:
+    """Set pending/in-progress attempt tasks to ``deferred``; return count changed."""
+    changed = 0
+    for task in tasks:
+        if not _has_attempt(task):
+            continue
+        status = task.get("status")
+        if status in ("pending", "in-progress"):
+            task["status"] = "deferred"
+            changed += 1
+    return changed
+
+
+def _confirm_stop(
+    *,
+    assume_yes: bool,
+    stdin_isatty: bool,
+    stdout_isatty: bool,
+    ask: Callable[[str], str] | None = None,
+) -> bool:
+    if assume_yes:
+        return True
+    if not (stdin_isatty and stdout_isatty):
+        return False
+    prompt = "Stop the iteration loop?"
+    ask_fn = input if ask is None else ask
+    raw = ask_fn(f"{prompt} [y/N]: ").strip().lower()
+    return raw in ("y", "yes")
+
+
+def stop_iteration_loop(
+    project_root: Path,
+    *,
+    tag: str | None = None,
+    assume_yes: bool = False,
+    stdin_isatty: bool | None = None,
+    stdout_isatty: bool | None = None,
+    ask: Callable[[str], str] | None = None,
+) -> tuple[str, int]:
+    """Halt the iteration loop; return a status line and process exit code."""
+    root = project_root.resolve()
+    try:
+        active_tag = _resolve_tag(root, tag)
+    except Exception as exc:
+        raise IterateOperatorError(str(exc)) from exc
+
+    path = resolve_objectives_path(root)
+    try:
+        objective = load_objective(path, active_tag)
+    except ObjectivesCorruptError as exc:
+        raise IterateOperatorError(str(exc)) from exc
+    except ObjectivesError as exc:
+        raise IterateOperatorError(str(exc)) from exc
+
+    if objective is None:
+        raise IterateOperatorError(f"No iteration objective for tag {active_tag}.")
+
+    if objective.status in ("done", "stopped"):
+        return f"Iteration objective for tag {active_tag!r} is already {objective.status}.", 0
+
+    try:
+        refuse_operator_cli("iterate stop", root)
+    except OperatorCommandRefused as exc:
+        raise IterateOperatorError(str(exc)) from exc
+
+    tty_in = sys.stdin.isatty() if stdin_isatty is None else stdin_isatty
+    tty_out = sys.stdout.isatty() if stdout_isatty is None else stdout_isatty
+    if not _confirm_stop(
+        assume_yes=assume_yes,
+        stdin_isatty=tty_in,
+        stdout_isatty=tty_out,
+        ask=ask,
+    ):
+        if tty_in and tty_out and not assume_yes:
+            return "Iteration stop cancelled.", 1
+        raise IterateOperatorError(
+            "iterate stop requires --yes on a non-interactive terminal."
+        )
+
+    tasks_path = resolve_tasks_json_path(root)
+    tree: str | None = None
+    deferred = 0
+    with task_store_lock(tasks_path):
+        tasks = load_tag_tasks(tasks_path, tag=active_tag)
+        deferred = _defer_attempt_tasks(tasks)
+        save_tag_tasks(tasks_path, tasks, tag=active_tag, merge=True)
+
+    objective.status = "stopped"
+    objective.reason = "operator"
+    if objective.best is not None:
+        tree = objective.best.tree
+    save_objective(path, active_tag, objective)
+
+    restored = False
+    if tree:
+        restored = restore_winning_tree(root, tree=tree, became_best=False)
+
+    parts = []
+    if restored:
+        parts.append("restored the winning project tree")
+    if deferred:
+        parts.append(f"deferred {deferred} attempt task(s)")
+    parts.append("stopped the iteration loop")
+    message = "; ".join(parts).capitalize() + "."
+    return message, 0
+
+
+def run_iterate_stop(args: argparse.Namespace) -> int:
+    """Execute ``iterate stop``."""
+    root = resolve_project_root(getattr(args, "project_root", None))
+    try:
+        message, code = stop_iteration_loop(
+            root,
+            tag=getattr(args, "tag", None),
+            assume_yes=bool(getattr(args, "yes", False)),
+        )
+    except IterateOperatorError as exc:
+        print(f"cyclopsctl: error: {exc}", file=sys.stderr)
+        return 1
+    print(message)
+    return code
+
+
 def run_iterate_command(args: argparse.Namespace) -> int:
     """Dispatch a parsed ``cyclopsctl iterate`` subcommand."""
     command = getattr(args, "iterate_command", None)
     if command == "status":
         return run_iterate_status(args)
+    if command == "stop":
+        return run_iterate_stop(args)
     print("cyclopsctl: error: unknown iterate command", file=sys.stderr)
     return 2
