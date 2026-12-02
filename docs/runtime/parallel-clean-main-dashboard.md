@@ -31,8 +31,12 @@ There are no bordered pane columns (`●5` / `Task 5 —` pane headings do not a
 
 ## Wiring
 
-The run loop sets `begin_clean_main` before the cleanup implementation agent and `begin_parallel` when batch members start. See `docs/tasks/parallel-batch-clean-main.md` for the porcelain gate.
+`loop._recover_dirty_main_checkout` (called from `ensure_clean_main_for_multi_task_batch` via `recover_fn`) invokes `log.begin_clean_main_dashboard` on the run logger **after** `make_session` succeeds and **before** `session.start_implementation`. Arguments are the batch `cycle_number`, `config.cycles`, `result.completed_cycles` from the outer run loop, and the batch task ids. It does **not** call `log_cycle_start`; the cleanup agent uses the default session `on_activity` / `on_plan_update` sinks so activity and TodoWrite plan stay on the single column.
+
+If `make_session` fails, the dashboard hook is skipped and no cleanup agent runs. The next dashboard transition is still `begin_parallel_dashboard` from `_parallel_dashboard_brackets_batch`, which clears the single-column buffers and turns on the split.
+
+See `docs/tasks/parallel-batch-clean-main.md` for the porcelain gate and `docs/runtime/parallel-batch-dashboard.md` for the split bracket.
 
 ## Tests
 
-`tests/test_parallel_tui.py` — `begin_clean_main` rendering, `begin_parallel` dropping cleanup activity, and clean-main vs idle heartbeat behavior.
+`tests/test_parallel_tui.py` — `begin_clean_main` rendering, `begin_parallel` dropping cleanup activity, clean-main vs idle heartbeat, and stubbed `_recover_dirty_main_checkout` calling `begin_clean_main_dashboard` before implementation (`-k clean_main`). Stubs that call `_recover_dirty_main_checkout` must implement `begin_clean_main_dashboard` on the fake logger (see `test_failed_clean_main_agent_is_closed_and_does_not_raise` in `tests/test_parallel_schedule.py`).

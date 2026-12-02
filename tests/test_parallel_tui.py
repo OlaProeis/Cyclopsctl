@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from rich.console import Console
@@ -453,13 +454,20 @@ def test_ready_to_land_from_the_start_marks_implementation_done():
 class _FakeParallelDashboardLog:
     def __init__(self) -> None:
         self.begin_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self.clean_main_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.end_count = 0
 
     def begin_parallel_dashboard(self, *args: Any, **kwargs: Any) -> None:
         self.begin_calls.append((args, kwargs))
 
+    def begin_clean_main_dashboard(self, *args: Any, **kwargs: Any) -> None:
+        self.clean_main_calls.append((args, kwargs))
+
     def end_parallel_dashboard(self) -> None:
         self.end_count += 1
+
+    def log_warning(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
 
 
 def _bracket_members() -> list[dict[str, str | int]]:
@@ -567,3 +575,145 @@ def test_parallel_dashboard_skips_begin_for_one_member_batch():
     )
     assert log.begin_calls == []
     assert log.end_count == 0
+
+
+def test_clean_main_recover_dashboard_before_implementation(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from cyclopsctl.budget import BudgetConfig
+    from cyclopsctl.loop import _recover_dirty_main_checkout
+
+    call_order: list[str] = []
+
+    class Session:
+        closed = False
+
+        def start_implementation(self, _prompt: str) -> None:
+            call_order.append("implementation")
+
+        def close(self) -> None:
+            self.closed = True
+
+    log = _FakeParallelDashboardLog()
+
+    def make_session(**_kwargs: Any) -> Session:
+        call_order.append("session")
+        return Session()
+
+    with patch(
+        "cyclopsctl.parallel_schedule.dirty_main_paths",
+        return_value=(),
+    ):
+        _recover_dirty_main_checkout(
+            SimpleNamespace(
+                project_root=tmp_path,
+                cycles=34,
+                budget=BudgetConfig(update_timeout_minutes=20),
+            ),
+            task_ids=(5, 6),
+            paths=("src/dirt.py",),
+            model_router=SimpleNamespace(
+                route=lambda _task_id: SimpleNamespace(model="composer")
+            ),
+            make_session=make_session,
+            log=log,  # type: ignore[arg-type]
+            cycle_number=2,
+            completed_cycles=3,
+        )
+
+    assert call_order == ["session", "implementation"]
+    assert len(log.clean_main_calls) == 1
+    args, _kwargs = log.clean_main_calls[0]
+    assert args == (2, 34, 3, [5, 6])
+
+
+def test_clean_main_recover_skips_dashboard_when_session_fails(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import patch
+
+    from cyclopsctl.budget import BudgetConfig
+    from cyclopsctl.loop import _recover_dirty_main_checkout
+
+    log = _FakeParallelDashboardLog()
+
+    def make_session(**_kwargs: Any) -> None:
+        raise RuntimeError("no session")
+
+    with patch(
+        "cyclopsctl.parallel_schedule.dirty_main_paths",
+        return_value=("src/dirt.py",),
+    ):
+        _recover_dirty_main_checkout(
+            SimpleNamespace(
+                project_root=tmp_path,
+                cycles=34,
+                budget=BudgetConfig(update_timeout_minutes=20),
+            ),
+            task_ids=(5, 6),
+            paths=("src/dirt.py",),
+            model_router=SimpleNamespace(
+                route=lambda _task_id: SimpleNamespace(model="composer")
+            ),
+            make_session=make_session,
+            log=log,  # type: ignore[arg-type]
+            cycle_number=1,
+        )
+
+    assert log.clean_main_calls == []
+
+
+def test_clean_main_recover_then_parallel_begin_once(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from cyclopsctl.budget import BudgetConfig
+    from cyclopsctl.loop import (
+        _parallel_dashboard_brackets_batch,
+        _recover_dirty_main_checkout,
+    )
+
+    class Session:
+        def start_implementation(self, _prompt: str) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    log = _FakeParallelDashboardLog()
+
+    with patch(
+        "cyclopsctl.parallel_schedule.dirty_main_paths",
+        return_value=(),
+    ):
+        _recover_dirty_main_checkout(
+            SimpleNamespace(
+                project_root=tmp_path,
+                cycles=34,
+                budget=BudgetConfig(update_timeout_minutes=20),
+            ),
+            task_ids=(5, 6),
+            paths=("src/dirt.py",),
+            model_router=SimpleNamespace(
+                route=lambda _task_id: SimpleNamespace(model="composer")
+            ),
+            make_session=lambda **_kwargs: Session(),
+            log=log,  # type: ignore[arg-type]
+            cycle_number=1,
+            completed_cycles=0,
+        )
+        _parallel_dashboard_brackets_batch(
+            log,  # type: ignore[arg-type]
+            dry_run=False,
+            task_ids=(5, 6),
+            cycle_number=1,
+            total_cycles=34,
+            completed_cycles=0,
+            members=_bracket_members(),
+            queue_snapshot=None,
+            verification_due=False,
+            run_batch=lambda: None,
+        )
+
+    assert len(log.clean_main_calls) == 1
+    assert len(log.begin_calls) == 1
+    assert log.end_count == 1

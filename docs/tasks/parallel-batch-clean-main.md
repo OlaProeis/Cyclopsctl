@@ -20,7 +20,7 @@ Order for a multi-task batch:
 
 `ensure_clean_main_for_multi_task_batch` reads `git status --porcelain --untracked-files=all` via `capture_porcelain` and collects paths with `porcelain_paths_outside_denylist` in `task_commit.py`. That uses the same denylist as per-task commits: orchestrator state under `.cyclopsctl/`, secret paths, and both handover prompts. Denylist-only dirt does not block.
 
-If any non-denylist path is present, cyclopsctl does not exit yet. `loop._recover_dirty_main_checkout` starts one local agent on the anchor task's model. The prompt lists the blocking paths and allows that agent to commit real outstanding work or delete untracked junk. It forbids push, history rewrite, secrets, handover edits, and `.cyclopsctl/` edits. The agent uses the update-phase time budget. An agent failure is logged and does not raise on its own.
+If any non-denylist path is present, cyclopsctl does not exit yet. `loop._recover_dirty_main_checkout` starts one local agent on the anchor task's model. While that agent runs, the Rich dashboard stays on the single-column **clean-main** phase (`begin_clean_main_dashboard`); see `docs/runtime/parallel-clean-main-dashboard.md`. The prompt lists the blocking paths and allows that agent to commit real outstanding work or delete untracked junk. It forbids push, history rewrite, secrets, handover edits, and `.cyclopsctl/` edits. The agent uses the update-phase time budget. An agent failure is logged and does not raise on its own.
 
 Cyclopsctl then reads porcelain again. The agent's reply is not the decision.
 

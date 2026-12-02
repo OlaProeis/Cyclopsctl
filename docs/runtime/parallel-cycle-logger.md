@@ -19,7 +19,7 @@ The run loop drives the split through `CycleLogger` / `RichCycleLogger` instead 
 
 ## Wiring
 
-- `loop.py` — `_parallel_dashboard_brackets_batch` around `run_parallel_worktree_batch` only (`parallel-batch-dashboard.md`).
+- `loop.py` — `_recover_dirty_main_checkout` calls `begin_clean_main_dashboard` before the cleanup implementation agent; `_parallel_dashboard_brackets_batch` around `run_parallel_worktree_batch` only (`parallel-batch-dashboard.md`).
 - `parallel_schedule.py` — optional `on_phase` hook calls `note_parallel_phase` on the run logger when the loop passes it in (follow-up tasks).
 
 ## Tests
