@@ -16,6 +16,10 @@ Tracked changes are applied with `git diff --binary --no-renames` and `git apply
 
 If `git apply` fails, or an untracked copy would overwrite different bytes, the touched paths are restored to `HEAD` (checkout for paths in `HEAD`, delete for files `HEAD` does not contain). The record becomes `parked` with `reason` `conflict` and `conflictPaths` listing those paths. Stderr prints `Task <id>: apply conflict: <paths>`. Other ready tasks in the batch still land. Tasks have no `last_error` field.
 
+## Phase hook
+
+Optional `on_phase` on `land_ready_worktrees` reports a conflict park as `parked` with detail `conflict` plus newline-separated paths. A successful apply emits nothing. See `parallel-worktree-phases.md`.
+
 ## Tests
 
 `tests/test_parallel_schedule.py` — a clean apply writes only the task paths on main (including a deletion and an untracked file, and not a sibling path or a denylist file); a conflict parks the worktree, restores those paths to `HEAD`, records `conflictPaths`, leaves the task `in-progress`, and still lands a later ready task.

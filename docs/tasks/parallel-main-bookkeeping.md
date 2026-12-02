@@ -16,6 +16,10 @@ Mark the task `done`, and when the record has `flakeRetry` (the worktree flake r
 
 If any member was parked or a commit failed, the other ready members still finish, then `ParallelBatchIncompleteError` (exit 1) is raised.
 
+## Phase hook
+
+Optional `on_phase` on `finish_landed_tasks` emits `update` (empty) before the update agent, `done` (empty or `not committing`) when the member clears, and `update` with `failed` when the update step or commit fails for that id without stopping siblings. See `parallel-worktree-phases.md`.
+
 ## Tests
 
 `tests/test_parallel_schedule.py` — two landed tasks produce two commits on main; a skipped red commit is not in the next task's commit; a successful finish removes both worktrees, records, and baselines and advances the handover; a parked sibling lets the ready task finish, then the call raises exit 1.

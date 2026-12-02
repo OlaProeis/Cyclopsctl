@@ -1,8 +1,10 @@
-# Phase hook on the worktree batch
+# Parallel phase hooks
 
-`run_parallel_worktree_batch` accepts an optional `on_phase` hook, `Callable[[str, str, str], None]`. The default `None` calls nothing. The hook is `(task_id, phase, detail)` with `task_id` as a string. The module does not import Rich. The same hook is passed into `_verify_one_worktree`. Landing, `finish_landed_tasks`, and dashboard rendering do not use it. This function does not emit `update`.
+`parallel_schedule.py` exposes the same optional hook on the worktree batch and on landing / finish: `Callable[[str, str, str], None]`, default `None` (no-op). Arguments are `(task_id, phase, detail)` with `task_id` as a string. The module does not import Rich. `loop` is expected to pass `note_parallel_phase` from the cycle logger.
 
-## When it fires
+## `run_parallel_worktree_batch`
+
+The hook is passed into `_verify_one_worktree`. This function does not emit `update`, `done`, or conflict `parked`.
 
 | Moment | Phase | Detail |
 |--------|-------|--------|
@@ -13,10 +15,28 @@
 | `run_verify_fix` starts | `verify-fix` | empty |
 | Record written `ready-to-land` after a pass or a skipped suite | `ready-to-land` | empty |
 | Suite failed and `on_failure` is `continue` | `ready-to-land` | `verify-failed` |
-| Record written `parked` for a path breach before the suite | `parked` | `breach`, a newline, then `breachPaths` one per line |
+| Record written `parked` for a path breach before the suite | `parked` | `breach`, a newline, then breach paths one per line |
 
-A conflict park is written by landing, not by this batch function.
+A conflict park is written by `land_ready_worktrees`, not by this batch function.
+
+## `land_ready_worktrees`
+
+Applying a diff does not emit a phase; the pane stays at `ready-to-land` until a conflict or until finish moves it.
+
+| Moment | Phase | Detail |
+|--------|-------|--------|
+| `git apply` or untracked copy fails | `parked` | `conflict`, a newline, then conflict paths one per line |
+
+## `finish_landed_tasks`
+
+| Moment | Phase | Detail |
+|--------|-------|--------|
+| Before `update_fn` | `update` | empty |
+| `update_fn` or commit fails for that member | `update` | `failed`; other ready members continue in ascending task id order |
+| Member cleared after update and commit (or skip) | `done` | empty, or `not committing` when commit was skipped (`skipCommit` or equivalent) |
+
+Parked records are not finished here and do not emit these phases.
 
 ## Tests
 
-`tests/test_parallel_schedule.py` uses a fake hook and no Rich console: `implementing` arrives before `wait` returns, then `waiting to verify` and `verifying` with the log name; a member that is already `ready-to-land` does not emit `implementing`; a breach emits `parked` with `breach` and the path; callers that omit the hook keep the previous batch results.
+`tests/test_parallel_schedule.py` uses fake hooks without Rich: batch path (`implementing` before `wait`, breach `parked`, omitted hook unchanged); landing conflict emits `parked` with `conflict` and paths and does not emit `update`; finish emits `update` then `done`, `not committing` on skip, and `update`/`failed` on a raising `update_fn` while the next member still gets `update`.
