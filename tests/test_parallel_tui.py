@@ -10,6 +10,9 @@ from pathlib import Path
 
 from rich.console import Console
 
+from cursor_sdk import ModelSelection
+
+from cyclopsctl.sdk_bridge import make_session_factory
 from cyclopsctl.tasks.types import NextTaskResult
 from cyclopsctl.tui import (
     RichCycleLogger,
@@ -397,6 +400,35 @@ def test_rich_logger_note_parallel_phase(tmp_path: Path):
     pane = state.parallel_panes[6]
     assert pane.phase == "verifying"
     assert pane.log_name == "verify-task-6-cycle-1.log"
+
+
+def test_make_session_honors_per_session_on_activity():
+    default_calls: list[str] = []
+    member_calls: list[str] = []
+    root = Path(".")
+    make_session = make_session_factory(
+        project_root=root,
+        api_key=None,
+        on_activity=default_calls.append,
+        on_plan_update=None,
+        budget=None,
+        stop_requested=None,
+    )
+    model = ModelSelection(id="composer-2.5")
+    member_session = make_session(
+        model=model,
+        project_root=root,
+        on_activity=member_calls.append,
+    )
+    default_session = make_session(model=model)
+
+    member_session.emit_activity_line("Shell · member")
+    assert member_calls == ["Shell · member"]
+    assert default_calls == []
+
+    default_session.emit_activity_line("Shell · main")
+    assert default_calls == ["Shell · main"]
+    assert member_calls == ["Shell · member"]
 
 
 def test_ready_to_land_from_the_start_marks_implementation_done():
