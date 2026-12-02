@@ -465,6 +465,24 @@ class RunDashboardState:
     parallel_verification_due: bool = False
     parallel_queue: TaskQueueSnapshot | None = None
     parallel_panes: dict[int, ParallelPaneState] = field(default_factory=dict)
+    clean_main_task_ids: list[int] = field(default_factory=list)
+    clean_main_completed_cycles: int = 0
+
+    def begin_clean_main(
+        self,
+        cycle_number: int,
+        total_cycles: int,
+        completed_cycles: int,
+        task_ids: Sequence[int],
+    ) -> None:
+        """Single-column view while the dirty-checkout cleanup agent runs."""
+        self.cycle_number = cycle_number
+        self.total_cycles = total_cycles
+        self.clean_main_completed_cycles = completed_cycles
+        self.clean_main_task_ids = [int(task_id) for task_id in task_ids]
+        self.phase = "clean-main"
+        now = time.monotonic()
+        self.begin_active_phase(now)
 
     def begin_parallel(
         self,
@@ -488,6 +506,10 @@ class RunDashboardState:
         self.parallel_queue = queue
         if queue is not None:
             self.queue_strip.apply_snapshot(queue)
+        self.clean_main_task_ids = []
+        self.clean_main_completed_cycles = 0
+        self.clear_activity()
+        self.clear_agent_plan()
 
     def end_parallel(self) -> None:
         """Clear batch panes and restore the idle single-column dashboard."""
@@ -1044,9 +1066,12 @@ def render_heartbeat(
     new activity has arrived for at least ``idle_threshold`` seconds. This keeps
     a slow-but-alive run (e.g. a long test suite) from looking hung.
     """
+    active_phases = ACTIVE_RUN_PHASES
+    if state.phase == "clean-main":
+        active_phases = ACTIVE_RUN_PHASES | frozenset({"clean-main"})
     return render_idle_heartbeat(
         phase=state.phase,
-        active_phases=ACTIVE_RUN_PHASES,
+        active_phases=active_phases,
         last_activity_monotonic=state.last_activity_monotonic,
         phase_started_monotonic=state.phase_started_monotonic,
         now=now,
@@ -1329,11 +1354,22 @@ def render_dashboard(
     """Build the Rich renderable for the current dashboard state."""
     if state.parallel_active:
         return _render_parallel_dashboard(state, console_width=console_width, now=now)
-    header = Text.assemble(
-        ("Cursor Cyclopsctl", "bold"),
-        ("  ·  ", "dim"),
-        (f"Cycle {state.cycle_number}/{state.total_cycles}", "cyan"),
-    )
+    clean_main = state.phase == "clean-main"
+    if clean_main:
+        ids = ", ".join(str(task_id) for task_id in state.clean_main_task_ids)
+        header = Text.assemble(
+            ("Cursor Cyclopsctl", "bold"),
+            ("  ·  ", "dim"),
+            (f"Cycle {state.cycle_number}/{state.total_cycles}", "cyan"),
+            ("  ·  ", "dim"),
+            (f"Tasks {ids}", "bold"),
+        )
+    else:
+        header = Text.assemble(
+            ("Cursor Cyclopsctl", "bold"),
+            ("  ·  ", "dim"),
+            (f"Cycle {state.cycle_number}/{state.total_cycles}", "cyan"),
+        )
 
     progress = Progress(
         TextColumn("[progress.description]{task.description}"),
@@ -1341,17 +1377,23 @@ def render_dashboard(
         TaskProgressColumn(),
         expand=True,
     )
-    completed = max(0, state.cycle_number - 1)
-    if state.phase == "complete":
-        completed = state.cycle_number
+    if clean_main:
+        completed = max(0, state.clean_main_completed_cycles)
+    else:
+        completed = max(0, state.cycle_number - 1)
+        if state.phase == "complete":
+            completed = state.cycle_number
     progress.add_task(
         "Overall progress",
         total=max(state.total_cycles, 1),
-        completed=min(completed, state.total_cycles),
+        completed=min(completed, max(state.total_cycles, 0)),
     )
 
     task_line = Text()
-    if state.next_task_id is not None:
+    if clean_main:
+        ids = ", ".join(str(task_id) for task_id in state.clean_main_task_ids)
+        task_line.append(f"Tasks {ids}", style="bold")
+    elif state.next_task_id is not None:
         task_line.append(f"Task {state.next_task_id}", style="bold")
         if state.next_task_title:
             task_line.append(f" — {state.next_task_title}", style="dim")
@@ -1382,17 +1424,20 @@ def render_dashboard(
     steps = Table(show_header=False, box=None, padding=(0, 1))
     steps.add_column(width=2)
     steps.add_column()
-    for key, label in STEP_DEFINITIONS:
-        if key in OPTIONAL_STEPS and not state.suite_seen:
-            continue
-        if state.cloud_cycle and key in LOCAL_CYCLE_STEPS:
-            continue
-        if not state.cloud_cycle and key in CLOUD_CYCLE_STEPS:
-            continue
-        status = state.step_status.get(key, StepStatus.PENDING)
-        if key == "suite":
-            label = format_suite_step_label(state, now=now)
-        steps.add_row(_step_icon(status), label)
+    if clean_main:
+        steps.add_row(_step_icon(StepStatus.RUNNING), "Clean main checkout")
+    else:
+        for key, label in STEP_DEFINITIONS:
+            if key in OPTIONAL_STEPS and not state.suite_seen:
+                continue
+            if state.cloud_cycle and key in LOCAL_CYCLE_STEPS:
+                continue
+            if not state.cloud_cycle and key in CLOUD_CYCLE_STEPS:
+                continue
+            status = state.step_status.get(key, StepStatus.PENDING)
+            if key == "suite":
+                label = format_suite_step_label(state, now=now)
+            steps.add_row(_step_icon(status), label)
 
     sections: list[RenderableType] = [
         progress,
@@ -1416,14 +1461,12 @@ def render_dashboard(
     if queue_strip is not None:
         sections.append(queue_strip)
         sections.append(Text(""))
-    sections.extend(
-        [
-        task_line if state.next_task_id is not None else Text("Waiting for next task…", style="dim"),
-        Text(""),
-        meta,
-        Text(""),
-        ]
-    )
+    if clean_main or state.next_task_id is not None:
+        sections.extend([task_line, Text(""), meta, Text("")])
+    else:
+        sections.extend(
+            [Text("Waiting for next task…", style="dim"), Text(""), meta, Text("")]
+        )
     cloud_checks = render_cloud_check_section(state.cloud_checks)
     if cloud_checks is not None:
         sections.append(cloud_checks)

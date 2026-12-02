@@ -312,6 +312,58 @@ def test_member_plan_and_empty_pane_sections():
     assert state.agent_plan.items == []
 
 
+def test_begin_clean_main_single_column_before_split():
+    state = RunDashboardState()
+    state.begin_clean_main(1, 34, 0, [5, 6])
+    rendered = _render(state, 120)
+    assert "Cycle 1/34" in rendered
+    assert "Tasks 5, 6" in rendered
+    assert "clean-main" in rendered
+    assert "Clean main checkout" in rendered
+    assert "●" in rendered
+    assert "Task 5 —" not in rendered
+    assert "Resolve next task" not in rendered
+    assert "Implementation" not in rendered
+    assert "Snapshot handover" not in rendered
+    assert "Update phase" not in rendered
+    assert "Verify handover" not in rendered
+    assert "●5" not in rendered
+    assert state.parallel_active is False
+
+
+def test_begin_parallel_clears_clean_main_activity():
+    state = RunDashboardState()
+    state.begin_clean_main(1, 34, 0, [5, 6])
+    state.append_activity("Shell · git status")
+    mid = _render(state, 120)
+    assert "git status" in mid
+    state.begin_parallel(
+        1,
+        34,
+        0,
+        [
+            {"id": 5, "title": "Alpha pane", "model": "grok"},
+            {"id": 6, "title": "Beta pane", "model": "composer"},
+        ],
+        None,
+        False,
+    )
+    after = _render(state, 120)
+    assert "git status" not in after
+    assert "●5" in after
+
+
+def test_clean_main_heartbeat_idle_and_not_when_idle_panel():
+    state = RunDashboardState()
+    state.begin_clean_main(1, 34, 0, [5, 6])
+    rendered_active = _render(state, 80, now=time.monotonic() + 60)
+    assert "still running" in rendered_active
+
+    idle = RunDashboardState()
+    rendered_idle = _render(idle, 80, now=time.monotonic() + 60)
+    assert "still running" not in rendered_idle
+
+
 def test_ready_to_land_from_the_start_marks_implementation_done():
     state = RunDashboardState()
     state.begin_parallel(
