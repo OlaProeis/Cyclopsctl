@@ -15,7 +15,7 @@ The factory closes over run defaults (project root, API key, default activity/pl
 
 Callers pass `model` (required) and, for worktree agents, `project_root=<worktree>`. A cleanup agent on main omits `on_activity` / `on_plan_update` and keeps the single-column sinks.
 
-`loop.run_cycles` still uses an inline `CycleSession` lambda today; adopting `make_session_factory` there is follow-up loop work so parallel `start_agent` can pass per-member sinks.
+Parallel batch `start_agent` in `loop.py` passes per-member overrides from `ParallelMemberSinks` (`docs/runtime/parallel-member-sinks.md`). `run_cycles` still uses an inline `CycleSession` lambda; kwargs overrides follow the same pop semantics as this factory.
 
 ## `CycleSession.emit_activity_line`
 

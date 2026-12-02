@@ -433,6 +433,125 @@ def test_make_session_honors_per_session_on_activity():
     assert member_calls == ["Shell · member"]
 
 
+def test_member_sink_factory_emits_only_in_target_pane(tmp_path: Path) -> None:
+    from cyclopsctl.loop import parallel_member_sinks_for_logger
+
+    state = RunDashboardState()
+    state.begin_parallel(
+        1,
+        34,
+        0,
+        [
+            {"id": 5, "title": "Alpha pane", "model": "grok"},
+            {"id": 6, "title": "Beta pane", "model": "composer"},
+        ],
+        None,
+        False,
+    )
+    logger = RichCycleLogger(
+        state=state,
+        jsonl_path=tmp_path / "cycles.jsonl",
+        suppress_plain_logs=True,
+    )
+    sinks = parallel_member_sinks_for_logger(logger)
+    on_activity = sinks.activity_for(5)
+    on_plan = sinks.plan_for(5)
+    assert on_activity is not None
+    assert on_plan is not None
+
+    on_activity("Composing")
+    on_activity(" pane prose")
+    on_plan(
+        [{"id": "alpha", "content": "Sink-only plan", "status": "in_progress"}],
+        False,
+    )
+
+    rendered = _render(state, 80)
+    pane_5 = _pane_section(rendered, 5, next_task_id=6)
+    pane_6 = _pane_section(rendered, 6)
+    assert "Composing pane prose" in pane_5
+    assert "Sink-only plan" in pane_5
+    assert "Composing pane prose" not in pane_6
+    assert "Sink-only plan" not in pane_6
+    assert state.activity_lines == []
+    assert state.agent_plan.items == []
+
+
+def test_member_sink_start_agent_reuses_same_callbacks_for_verify_fix(
+    tmp_path: Path,
+) -> None:
+    from cyclopsctl.loop import parallel_member_sinks_for_logger
+
+    state = RunDashboardState()
+    state.begin_parallel(
+        1,
+        34,
+        0,
+        [{"id": 5, "title": "Alpha pane", "model": "grok"}],
+        None,
+        False,
+    )
+    logger = RichCycleLogger(
+        state=state,
+        jsonl_path=tmp_path / "cycles.jsonl",
+        suppress_plain_logs=True,
+    )
+    member_sinks = parallel_member_sinks_for_logger(logger)
+    make_session_calls: list[dict[str, Any]] = []
+
+    class Session:
+        agent_id = "agent-5"
+
+        def start_implementation(self, _prompt: str) -> None:
+            return None
+
+        def start_verify_fix(self, _prompt: str) -> None:
+            return None
+
+        def run_verify_fix(self, _prompt: str) -> None:
+            return None
+
+        def cancel_active_run(self) -> None:
+            return None
+
+    def make_session(**kwargs: Any) -> Session:
+        make_session_calls.append(kwargs)
+        return Session()
+
+    def start_agent(task_id: int, worktree: Path):
+        routing = SimpleNamespace(model=ModelSelection(id="composer-2.5"))
+        session = make_session(
+            model=routing.model,
+            project_root=worktree,
+            on_activity=member_sinks.activity_for(task_id),
+            on_plan_update=member_sinks.plan_for(task_id),
+        )
+
+        class _Handle:
+            def wait(self) -> None:
+                session.start_implementation("prompt")
+
+            def cancel(self) -> None:
+                session.cancel_active_run()
+
+            def run_verify_fix(self, fix_prompt: str) -> None:
+                if session.agent_id is None:
+                    session.start_verify_fix(fix_prompt)
+                else:
+                    session.run_verify_fix(fix_prompt)
+
+        return _Handle()
+
+    handle = start_agent(5, tmp_path / "wt-5")
+    handle.wait()
+    handle.run_verify_fix("fix")
+
+    assert len(make_session_calls) == 1
+    kwargs = make_session_calls[0]
+    assert kwargs["on_activity"] is member_sinks.activity_for(5)
+    assert kwargs["on_plan_update"] is member_sinks.plan_for(5)
+
+
 def test_ready_to_land_from_the_start_marks_implementation_done():
     state = RunDashboardState()
     state.begin_parallel(
