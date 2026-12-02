@@ -47,6 +47,9 @@ ACTIVITY_PANEL_HORIZONTAL_PADDING = 6
 # for long stretches (e.g. a slow test suite). A heartbeat reassures the
 # user that cyclopsctl has not hung during these windows.
 ACTIVE_RUN_PHASES = frozenset({"implementation", "verify-fix", "update", "cloud"})
+# Split panes use their own phase names. Heartbeat stays off for waiting,
+# ready-to-land, parked, and done.
+PANE_HEARTBEAT_PHASES = frozenset({"implementing", "verifying", "verify-fix", "update"})
 HEARTBEAT_IDLE_THRESHOLD_SECONDS = 15.0
 HEARTBEAT_REFRESH_PER_SECOND = 2
 
@@ -373,6 +376,18 @@ class ParallelPaneMember:
     model: str
 
 
+@dataclass
+class ParallelPaneState:
+    """Mutable phase, detail, and idle clock for one split pane."""
+
+    phase: str = "implementing"
+    detail: str = ""
+    log_name: str = ""
+    last_activity_monotonic: float | None = None
+    phase_started_monotonic: float | None = None
+    verify_started_monotonic: float | None = None
+
+
 def _coerce_parallel_member(raw: ParallelPaneMember | Mapping[str, Any]) -> ParallelPaneMember:
     if isinstance(raw, ParallelPaneMember):
         return raw
@@ -423,6 +438,7 @@ class RunDashboardState:
     parallel_completed_cycles: int = 0
     parallel_verification_due: bool = False
     parallel_queue: TaskQueueSnapshot | None = None
+    parallel_panes: dict[int, ParallelPaneState] = field(default_factory=dict)
 
     def begin_parallel(
         self,
@@ -440,6 +456,9 @@ class RunDashboardState:
         self.parallel_completed_cycles = completed_cycles
         self.parallel_members = [_coerce_parallel_member(member) for member in members]
         self.parallel_verification_due = verification_due
+        self.parallel_panes = {
+            member.id: ParallelPaneState() for member in self.parallel_members
+        }
         self.parallel_queue = queue
         if queue is not None:
             self.queue_strip.apply_snapshot(queue)
@@ -450,6 +469,7 @@ class RunDashboardState:
         self.parallel_members = []
         self.parallel_completed_cycles = 0
         self.parallel_verification_due = False
+        self.parallel_panes = {}
         self.parallel_queue = None
         self.cycle_number = 0
         self.total_cycles = 0
@@ -498,6 +518,28 @@ class RunDashboardState:
         """Clear heartbeat tracking once an active run phase finishes."""
         self.phase_started_monotonic = None
         self.last_activity_monotonic = None
+
+    def set_member_phase(self, task_id: int, phase: str, detail: str = "") -> None:
+        """Set one pane's phase and the detail string for that transition.
+
+        ``detail`` is one string. Parked is ``breach`` or ``conflict``, a newline,
+        then one repo-relative path per line. Verifying passes only the log file
+        name. ``done`` passes ``not committing`` or empty. Update failure passes
+        ``failed``. ``ready-to-land`` with ``verify-failed`` keeps the verification
+        step failed while the phase stays ``ready-to-land``.
+        """
+        pane = self.parallel_panes.get(int(task_id))
+        if pane is None:
+            return
+        now = time.monotonic()
+        pane.phase = phase
+        pane.detail = detail
+        pane.last_activity_monotonic = now
+        pane.phase_started_monotonic = now
+        if phase == "verifying" and detail:
+            pane.log_name = detail
+        if phase in {"verifying", "verify-fix"}:
+            pane.verify_started_monotonic = now
 
     def clear_activity(self) -> None:
         self.activity_lines.clear()
@@ -928,6 +970,31 @@ def render_agent_plan_section(
     return Group(Text("Agent plan", style="bold"), plan)
 
 
+def render_idle_heartbeat(
+    *,
+    phase: str,
+    active_phases: frozenset[str],
+    last_activity_monotonic: float | None,
+    phase_started_monotonic: float | None,
+    now: float | None = None,
+    idle_threshold: float = HEARTBEAT_IDLE_THRESHOLD_SECONDS,
+) -> Text | None:
+    """Build a 'still running' line when ``phase`` is active and has gone quiet."""
+    if phase not in active_phases:
+        return None
+    if last_activity_monotonic is None:
+        return None
+    current = time.monotonic() if now is None else now
+    idle = current - last_activity_monotonic
+    if idle < idle_threshold:
+        return None
+    message = f"still running - no new activity for {format_elapsed_short(idle)}"
+    if phase_started_monotonic is not None:
+        elapsed = current - phase_started_monotonic
+        message += f" ({format_elapsed_short(elapsed)} elapsed)"
+    return Text.assemble(("\u23f3 ", "yellow"), (message, "yellow"))
+
+
 def render_heartbeat(
     state: RunDashboardState,
     *,
@@ -940,19 +1007,14 @@ def render_heartbeat(
     new activity has arrived for at least ``idle_threshold`` seconds. This keeps
     a slow-but-alive run (e.g. a long test suite) from looking hung.
     """
-    if state.phase not in ACTIVE_RUN_PHASES:
-        return None
-    if state.last_activity_monotonic is None:
-        return None
-    current = time.monotonic() if now is None else now
-    idle = current - state.last_activity_monotonic
-    if idle < idle_threshold:
-        return None
-    message = f"still running - no new activity for {format_elapsed_short(idle)}"
-    if state.phase_started_monotonic is not None:
-        elapsed = current - state.phase_started_monotonic
-        message += f" ({format_elapsed_short(elapsed)} elapsed)"
-    return Text.assemble(("\u23f3 ", "yellow"), (message, "yellow"))
+    return render_idle_heartbeat(
+        phase=state.phase,
+        active_phases=ACTIVE_RUN_PHASES,
+        last_activity_monotonic=state.last_activity_monotonic,
+        phase_started_monotonic=state.phase_started_monotonic,
+        now=now,
+        idle_threshold=idle_threshold,
+    )
 
 
 def format_suite_step_label(state: RunDashboardState, *, now: float | None = None) -> str:
@@ -1000,6 +1062,83 @@ def _dashboard_content_width(console_width: int) -> int:
     return max(20, console_width - 4)
 
 
+def _parked_detail(detail: str) -> tuple[str, list[str]]:
+    """Split a parked detail into reason and repo-relative paths."""
+    lines = detail.splitlines()
+    if not lines:
+        return "", []
+    reason = lines[0].strip()
+    paths = [line.strip() for line in lines[1:] if line.strip()]
+    return reason, paths
+
+
+def _pane_phase_text(pane: ParallelPaneState) -> Text:
+    text = Text(pane.phase)
+    if pane.phase == "parked":
+        reason, paths = _parked_detail(pane.detail)
+        if reason:
+            text.append(f" · {reason}")
+        for path in paths:
+            text.append(f"\n{path}")
+    elif pane.phase == "verifying" and pane.log_name:
+        text.append(f" · {pane.log_name}")
+    elif pane.phase == "done" and pane.detail == "not committing":
+        text.append(" · not committing")
+    return text
+
+
+def _pane_suite_label(pane: ParallelPaneState, *, now: float | None) -> str:
+    """Running verification label: elapsed since this pane entered the suite, plus the log name."""
+    label = "Full verification (cyclopsctl)"
+    if pane.phase in {"verifying", "verify-fix"} and pane.verify_started_monotonic is not None:
+        current = time.monotonic() if now is None else now
+        label += f" · running {format_elapsed_short(current - pane.verify_started_monotonic)}"
+    if pane.log_name:
+        label += f" · {pane.log_name}"
+    return label
+
+
+def _pane_step_rows(
+    pane: ParallelPaneState,
+    *,
+    verification_due: bool,
+    now: float | None,
+) -> list[tuple[StepStatus, str]]:
+    """Implementation, optional verification, and optional update for one pane."""
+    impl = StepStatus.RUNNING if pane.phase == "implementing" else StepStatus.DONE
+    rows: list[tuple[StepStatus, str]] = [(impl, "Implementation")]
+
+    reason, _paths = _parked_detail(pane.detail) if pane.phase == "parked" else ("", [])
+    show_suite = verification_due and pane.phase != "implementing"
+    if show_suite:
+        if pane.phase == "waiting to verify":
+            suite = StepStatus.PENDING
+        elif pane.phase in {"verifying", "verify-fix"}:
+            suite = StepStatus.RUNNING
+        elif pane.phase == "parked" and reason == "breach":
+            suite = StepStatus.FAILED
+        elif pane.phase == "ready-to-land" and pane.detail == "verify-failed":
+            suite = StepStatus.FAILED
+        else:
+            suite = StepStatus.DONE
+        rows.append((suite, _pane_suite_label(pane, now=now)))
+
+    show_update = pane.phase in {"ready-to-land", "update", "done"} or (
+        pane.phase == "parked" and reason == "conflict"
+    )
+    if show_update:
+        if pane.phase == "update" and pane.detail == "failed":
+            update = StepStatus.FAILED
+        elif pane.phase == "update":
+            update = StepStatus.RUNNING
+        elif pane.phase == "done":
+            update = StepStatus.DONE
+        else:
+            update = StepStatus.PENDING
+        rows.append((update, "Update"))
+    return rows
+
+
 def _parallel_pane_heading(member: ParallelPaneMember, inner_width: int) -> Text:
     heading = Text(no_wrap=True, overflow="ellipsis")
     heading.append(f"Task {member.id} — ", style="bold")
@@ -1008,29 +1147,70 @@ def _parallel_pane_heading(member: ParallelPaneMember, inner_width: int) -> Text
     return heading
 
 
-def _render_parallel_pane(member: ParallelPaneMember, pane_width: int) -> Panel:
+def _render_parallel_pane(
+    member: ParallelPaneMember,
+    pane: ParallelPaneState,
+    pane_width: int,
+    *,
+    verification_due: bool,
+    now: float | None,
+) -> Panel:
     inner_width = max(8, pane_width - 4)
     meta = Table.grid(padding=(0, 2))
     meta.add_column(style="dim", no_wrap=True)
-    meta.add_column(no_wrap=True, overflow="ellipsis")
+    meta.add_column(overflow="ellipsis")
     meta.add_row("Model", member.model or "—")
-    meta.add_row("Phase", "implementing")
-    body = Group(_parallel_pane_heading(member, inner_width), meta)
-    return Panel(body, border_style="cyan", width=pane_width)
+    meta.add_row("Phase", _pane_phase_text(pane))
+
+    steps = Table(show_header=False, box=None, padding=(0, 1))
+    steps.add_column(width=2)
+    steps.add_column(overflow="fold")
+    for status, label in _pane_step_rows(pane, verification_due=verification_due, now=now):
+        steps.add_row(_step_icon(status), label)
+
+    parts: list[RenderableType] = [
+        _parallel_pane_heading(member, inner_width),
+        meta,
+        Text(""),
+        Text("Steps", style="bold"),
+        steps,
+    ]
+    heartbeat = render_idle_heartbeat(
+        phase=pane.phase,
+        active_phases=PANE_HEARTBEAT_PHASES,
+        last_activity_monotonic=pane.last_activity_monotonic,
+        phase_started_monotonic=pane.phase_started_monotonic,
+        now=now,
+    )
+    if heartbeat is not None:
+        parts.extend([Text(""), heartbeat])
+    return Panel(Group(*parts), border_style="cyan", width=pane_width)
 
 
 def _render_parallel_panes(
-    members: Sequence[ParallelPaneMember],
+    state: RunDashboardState,
     console_width: int,
+    *,
+    now: float | None,
 ) -> RenderableType:
     """One bordered pane per member: stacked below 110 columns, equal width at 110+."""
+    members = state.parallel_members
     if not members:
         return Text("")
     content_width = _dashboard_content_width(console_width)
     stack = console_width < PARALLEL_PANE_ROW_MIN_WIDTH
     count = len(members)
     pane_width = content_width if stack else max(12, content_width // count)
-    panes = [_render_parallel_pane(member, pane_width) for member in members]
+    panes = [
+        _render_parallel_pane(
+            member,
+            state.parallel_panes.get(member.id, ParallelPaneState()),
+            pane_width,
+            verification_due=state.parallel_verification_due,
+            now=now,
+        )
+        for member in members
+    ]
     if stack or count == 1:
         return Group(*panes)
     row = Table.grid(expand=True, padding=(0, 0))
@@ -1044,6 +1224,7 @@ def _render_parallel_dashboard(
     state: RunDashboardState,
     *,
     console_width: int | None,
+    now: float | None = None,
 ) -> RenderableType:
     """Split header, shared progress, warnings, queue strip, and empty panes."""
     ids = ", ".join(str(member.id) for member in state.parallel_members)
@@ -1083,7 +1264,7 @@ def _render_parallel_dashboard(
     if queue_strip is not None:
         sections.extend([queue_strip, Text("")])
     width = 80 if console_width is None else console_width
-    sections.append(_render_parallel_panes(state.parallel_members, width))
+    sections.append(_render_parallel_panes(state, width, now=now))
     return Panel(Group(*sections), title=header, border_style="blue")
 
 
@@ -1095,7 +1276,7 @@ def render_dashboard(
 ) -> RenderableType:
     """Build the Rich renderable for the current dashboard state."""
     if state.parallel_active:
-        return _render_parallel_dashboard(state, console_width=console_width)
+        return _render_parallel_dashboard(state, console_width=console_width, now=now)
     header = Text.assemble(
         ("Cursor Cyclopsctl", "bold"),
         ("  ·  ", "dim"),

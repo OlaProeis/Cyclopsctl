@@ -1,8 +1,9 @@
-"""Split-dashboard header and empty panes."""
+"""Split-dashboard header, pane phases, and heartbeats."""
 
 from __future__ import annotations
 
 import io
+import time
 
 from rich.console import Console
 
@@ -25,9 +26,9 @@ def _task(task_id: int) -> NextTaskResult:
     )
 
 
-def _render(state: RunDashboardState, width: int) -> str:
+def _render(state: RunDashboardState, width: int, *, now: float | None = None) -> str:
     console = Console(width=width, record=True, file=io.StringIO())
-    console.print(render_dashboard(state, console_width=width))
+    console.print(render_dashboard(state, console_width=width, now=now))
     return console.export_text()
 
 
@@ -144,3 +145,119 @@ def test_progress_uses_completed_cycles_not_member_phase():
     rendered = _render(state, 80)
     assert "6%" in rendered
     assert "12%" not in rendered
+
+
+def _batch(state: RunDashboardState, *, verification_due: bool) -> None:
+    state.begin_parallel(
+        1,
+        34,
+        0,
+        [
+            {"id": 5, "title": "Alpha pane", "model": "grok"},
+            {"id": 6, "title": "Beta pane", "model": "composer"},
+        ],
+        None,
+        verification_due,
+    )
+
+
+def test_verifying_pane_shows_log_and_running_step_while_peer_waits():
+    state = RunDashboardState()
+    _batch(state, verification_due=True)
+    state.set_member_phase(5, "waiting to verify", "")
+    state.set_member_phase(6, "verifying", "verify-task-6-cycle-1.log")
+    rendered = _render(state, 160)
+    assert "waiting to verify" in rendered
+    assert "verify-task-6-cycle-1.log" in rendered
+    running = [line for line in rendered.splitlines() if "Full verification" in line and "●" in line]
+    assert running
+
+
+def test_breach_park_shows_reason_and_path_without_update():
+    state = RunDashboardState()
+    _batch(state, verification_due=True)
+    state.set_member_phase(5, "parked", "breach\nsrc/cyclopsctl/tui.py")
+    state.set_member_phase(6, "implementing", "")
+    rendered = _render(state, 120)
+    assert "breach" in rendered
+    assert "src/cyclopsctl/tui.py" in rendered
+    assert "✗" in rendered
+    # Breach hides Update. The peer is still implementing, so Update is absent.
+    assert "Update" not in rendered
+
+
+def test_verify_failed_conflict_park_and_not_committing():
+    state = RunDashboardState()
+    state.begin_parallel(
+        1,
+        2,
+        0,
+        [{"id": 5, "title": "Alpha", "model": "grok"}],
+        None,
+        True,
+    )
+    state.set_member_phase(5, "ready-to-land", "verify-failed")
+    failed = _render(state, 80)
+    assert "ready-to-land" in failed
+    verify_lines = [line for line in failed.splitlines() if "Full verification" in line]
+    impl_lines = [line for line in failed.splitlines() if "Implementation" in line]
+    assert verify_lines and all("✗" in line for line in verify_lines)
+    assert impl_lines and all("✓" in line and "●" not in line for line in impl_lines)
+
+    state.set_member_phase(5, "parked", "conflict\nsrc/cyclopsctl/loop.py")
+    conflict = _render(state, 80)
+    assert "conflict" in conflict
+    assert "✓" in conflict
+    assert "○" in conflict
+    update_lines = [line for line in conflict.splitlines() if "Update" in line]
+    assert update_lines
+    assert all("●" not in line for line in update_lines)
+
+    state.set_member_phase(5, "done", "not committing")
+    done = _render(state, 80)
+    assert "not committing" in done
+    assert "✓" in done
+
+
+def test_heartbeat_only_for_active_pane_phases():
+    state = RunDashboardState()
+    state.begin_parallel(
+        1,
+        2,
+        0,
+        [{"id": 5, "title": "Alpha", "model": "grok"}],
+        None,
+        True,
+    )
+    active = {"implementing", "verifying", "verify-fix", "update"}
+    quiet = {"waiting to verify", "ready-to-land", "parked", "done"}
+    for phase in active | quiet:
+        detail = ""
+        if phase == "verifying":
+            detail = "verify-task-5-cycle-1.log"
+        elif phase == "parked":
+            detail = "breach\nsrc/cyclopsctl/tui.py"
+        state.set_member_phase(5, phase, detail)
+        rendered = _render(state, 80, now=time.monotonic() + 60)
+        if phase in active:
+            assert "still running" in rendered
+        else:
+            assert "still running" not in rendered
+
+
+def test_ready_to_land_from_the_start_marks_implementation_done():
+    state = RunDashboardState()
+    state.begin_parallel(
+        1,
+        2,
+        0,
+        [{"id": 5, "title": "Alpha", "model": "grok"}],
+        None,
+        False,
+    )
+    state.set_member_phase(5, "ready-to-land", "")
+    rendered = _render(state, 80)
+    assert "Full verification" not in rendered
+    impl = [line for line in rendered.splitlines() if "Implementation" in line]
+    assert impl
+    assert all("✓" in line and "●" not in line for line in impl)
