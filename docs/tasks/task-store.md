@@ -49,7 +49,7 @@ Controlled exceptions (not silent fallbacks on required reads):
 
 ## Schema
 
-`tasks.json` top level is tag-keyed. Each tag entry has a `tasks` array. Task objects use these fields: `id`, `title`, `description`, `details`, `testStrategy`, `priority`, `dependencies`, `status`, `complexity`, and optional extras such as `updatedAt` and `phase` (non-empty string when present; validated by `validate_stored_task_optional_fields` — see `docs/tasks/task-phase-field.md`). Tasks are flat — there is no `subtasks` field or nesting.
+`tasks.json` top level is tag-keyed. Each tag entry has a `tasks` array. Task objects use these fields: `id`, `title`, `description`, `details`, `testStrategy`, `priority`, `dependencies`, `status`, `complexity`, and optional extras such as `updatedAt`, `phase` (non-empty string when present), and `attempt` (integer `>= 1` when present), validated by `validate_stored_task_optional_fields` — see `docs/tasks/task-phase-field.md` and `docs/tasks/task-attempt-field.md`. Tasks are flat — there is no `subtasks` field or nesting.
 
 **Older flat shape migration:** `load_tasks_document` accepts an older flat
 `{"tasks": [...]}` document (written by pre-tag versions or by an agent that saved

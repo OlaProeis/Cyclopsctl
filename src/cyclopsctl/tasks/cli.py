@@ -282,6 +282,15 @@ def _task_show_detail(task: dict[str, Any], *, tag: str | None = None) -> TaskSh
         phase_text = str(phase_raw).strip()
         phase = phase_text if phase_text else None
 
+    attempt: int | None = None
+    attempt_raw = task.get("attempt")
+    if (
+        isinstance(attempt_raw, int)
+        and not isinstance(attempt_raw, bool)
+        and attempt_raw >= 1
+    ):
+        attempt = attempt_raw
+
     executor = _task_executor(task)
     executor_reason: str | None = None
     needs_repo = False
@@ -319,6 +328,7 @@ def _task_show_detail(task: dict[str, Any], *, tag: str | None = None) -> TaskSh
             else None
         ),
         phase=phase,
+        attempt=attempt,
         executor=executor,
         executor_reason=executor_reason,
         needs_repo=needs_repo,
@@ -836,8 +846,12 @@ def format_show_plain(detail: TaskShowDetail) -> str:
         f"Complexity: {detail.complexity}",
         f"Dependencies: {', '.join(detail.dependencies) if detail.dependencies else '(none)'}",
     ]
+    insert_at = 2
     if detail.phase:
-        lines.insert(2, f"Phase: {detail.phase}")
+        lines.insert(insert_at, f"Phase: {detail.phase}")
+        insert_at += 1
+    if detail.attempt is not None:
+        lines.insert(insert_at, f"attempt: {detail.attempt}")
     if detail.description:
         lines.append(f"Description: {detail.description}")
     if detail.details:

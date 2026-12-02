@@ -72,6 +72,7 @@ class TaskShowDetail:
     # Never executed by the implementation agent.
     manual_verification: str | None = None
     phase: str | None = None
+    attempt: int | None = None
     executor: str | None = None
     executor_reason: str | None = None
     needs_repo: bool = False

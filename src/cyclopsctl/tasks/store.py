@@ -246,6 +246,27 @@ def validate_stored_task_paths(
             )
 
 
+def optional_task_attempt_from_raw(
+    raw: Any,
+    *,
+    task_id: int | str,
+) -> int:
+    """Validate ``attempt`` when present on a persisted task (must be int >= 1)."""
+    if isinstance(raw, bool) or isinstance(raw, float):
+        raise TaskStoreValidationError(
+            f"task {task_id} attempt must be an integer >= 1"
+        )
+    if not isinstance(raw, int):
+        raise TaskStoreValidationError(
+            f"task {task_id} attempt must be an integer >= 1"
+        )
+    if raw < 1:
+        raise TaskStoreValidationError(
+            f"task {task_id} attempt must be an integer >= 1"
+        )
+    return raw
+
+
 def optional_task_phase_from_raw(
     raw: Any,
     *,
@@ -267,6 +288,8 @@ def validate_stored_task_optional_fields(
 ) -> None:
     """Validate optional fields on a task record persisted in ``tasks.json``."""
     label = _task_id_str(task)
+    if "attempt" in task:
+        optional_task_attempt_from_raw(task.get("attempt"), task_id=label)
     if "phase" in task:
         phase = optional_task_phase_from_raw(task.get("phase"), task_id=label)
         if phase is None:
