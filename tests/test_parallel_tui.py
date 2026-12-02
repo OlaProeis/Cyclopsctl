@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import io
+import json
+import logging
 import time
+from pathlib import Path
 
 from rich.console import Console
 
 from cyclopsctl.tasks.types import NextTaskResult
 from cyclopsctl.tui import (
+    RichCycleLogger,
     RunDashboardState,
     build_task_queue_snapshot,
     render_dashboard,
 )
+from cyclopsctl.logging import CycleLogger
 
 
 def _task(task_id: int) -> NextTaskResult:
@@ -362,6 +367,36 @@ def test_clean_main_heartbeat_idle_and_not_when_idle_panel():
     idle = RunDashboardState()
     rendered_idle = _render(idle, 80, now=time.monotonic() + 60)
     assert "still running" not in rendered_idle
+
+
+def test_plain_logger_note_parallel_phase(caplog):
+    logger = CycleLogger()
+    with caplog.at_level(logging.WARNING, logger="cyclopsctl.cycle"):
+        logger.note_parallel_phase(6, "verifying")
+    assert len(caplog.records) == 1
+    assert caplog.records[0].message == "parallel pane task=6 phase=verifying"
+
+
+def test_rich_logger_note_parallel_phase(tmp_path: Path):
+    jsonl = tmp_path / "cycles.jsonl"
+    state = RunDashboardState()
+    state.begin_parallel(
+        1,
+        34,
+        0,
+        [{"id": 6, "title": "Beta pane", "model": "composer"}],
+        None,
+        True,
+    )
+    logger = RichCycleLogger(state=state, jsonl_path=jsonl, suppress_plain_logs=True)
+    logger.note_parallel_phase(6, "verifying", "verify-task-6-cycle-1.log")
+
+    payload = json.loads(jsonl.read_text(encoding="utf-8").strip())
+    assert payload["event"] == "warning"
+    assert payload["message"] == "parallel pane task=6 phase=verifying"
+    pane = state.parallel_panes[6]
+    assert pane.phase == "verifying"
+    assert pane.log_name == "verify-task-6-cycle-1.log"
 
 
 def test_ready_to_land_from_the_start_marks_implementation_done():

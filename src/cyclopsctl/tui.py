@@ -25,7 +25,7 @@ from rich.text import Text
 
 from cyclopsctl.doctor import render_diagnostics_rich
 from cyclopsctl.interrupt import RunInterruptController
-from cyclopsctl.logging import CycleLogRecord, CycleLogger
+from cyclopsctl.logging import CycleLogRecord, CycleLogger, _iso_timestamp
 from cyclopsctl.runner import (
     ActivityCallback,
     DEFAULT_ACTIVITY_PROSE_DISPLAY_MAX_LEN,
@@ -963,6 +963,83 @@ class RichCycleLogger(CycleLogger):
                     self.state.operator_warnings = [self.state.verification_detail]
         self._refresh()
         super().log_cycle(record)
+
+    def note_parallel_phase(self, task_id: int, phase: str, detail: str = "") -> None:
+        line = f"parallel pane task={task_id} phase={phase}"
+        if self.jsonl_path is not None:
+            self._append_jsonl(
+                {
+                    "event": "warning",
+                    "timestamp": _iso_timestamp(),
+                    "message": line,
+                }
+            )
+        if not self.suppress_plain_logs:
+            self._logger.warning(line)
+        self.state.set_member_phase(task_id, phase, detail)
+        self._refresh()
+
+    def begin_parallel_dashboard(
+        self,
+        cycle_number: int,
+        total_cycles: int,
+        completed_cycles: int,
+        members: Sequence[ParallelPaneMember | Mapping[str, Any]],
+        queue: TaskQueueSnapshot | None,
+        verification_due: bool,
+    ) -> None:
+        self.state.begin_parallel(
+            cycle_number,
+            total_cycles,
+            completed_cycles,
+            members,
+            queue,
+            verification_due,
+        )
+        self._refresh()
+
+    def end_parallel_dashboard(self) -> None:
+        self.state.end_parallel()
+        self._refresh()
+
+    def begin_clean_main_dashboard(
+        self,
+        cycle_number: int,
+        total_cycles: int,
+        completed_cycles: int,
+        task_ids: Sequence[int],
+    ) -> None:
+        self.state.begin_clean_main(
+            cycle_number,
+            total_cycles,
+            completed_cycles,
+            task_ids,
+        )
+        self._refresh()
+
+
+def _plain_cycle_logger_note_parallel_phase(
+    self: CycleLogger,
+    task_id: int,
+    phase: str,
+    detail: str = "",
+) -> None:
+    del detail
+    self._logger.warning(f"parallel pane task={task_id} phase={phase}")
+
+
+def _plain_cycle_logger_parallel_dashboard_noop(
+    self: CycleLogger,
+    *args: Any,
+    **kwargs: Any,
+) -> None:
+    return None
+
+
+CycleLogger.note_parallel_phase = _plain_cycle_logger_note_parallel_phase  # type: ignore[method-assign]
+CycleLogger.begin_parallel_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
+CycleLogger.end_parallel_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
+CycleLogger.begin_clean_main_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
 
 
 def activity_panel_content_width(console_width: int) -> int:
