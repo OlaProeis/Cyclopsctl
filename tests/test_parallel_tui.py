@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from pathlib import Path
+from typing import Any
 
 from rich.console import Console
 
@@ -447,3 +448,122 @@ def test_ready_to_land_from_the_start_marks_implementation_done():
     impl = [line for line in rendered.splitlines() if "Implementation" in line]
     assert impl
     assert all("✓" in line and "●" not in line for line in impl)
+
+
+class _FakeParallelDashboardLog:
+    def __init__(self) -> None:
+        self.begin_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self.end_count = 0
+
+    def begin_parallel_dashboard(self, *args: Any, **kwargs: Any) -> None:
+        self.begin_calls.append((args, kwargs))
+
+    def end_parallel_dashboard(self) -> None:
+        self.end_count += 1
+
+
+def _bracket_members() -> list[dict[str, str | int]]:
+    return [
+        {"id": 5, "title": "Alpha pane", "model": "grok"},
+        {"id": 6, "title": "Beta pane", "model": "composer"},
+    ]
+
+
+def test_parallel_dashboard_brackets_begin_and_end_on_success():
+    from cyclopsctl.loop import _parallel_dashboard_brackets_batch
+
+    log = _FakeParallelDashboardLog()
+    ran = False
+
+    def run_batch() -> None:
+        nonlocal ran
+        ran = True
+
+    _parallel_dashboard_brackets_batch(
+        log,  # type: ignore[arg-type]
+        dry_run=False,
+        task_ids=(5, 6),
+        cycle_number=1,
+        total_cycles=34,
+        completed_cycles=0,
+        members=_bracket_members(),
+        queue_snapshot=None,
+        verification_due=False,
+        run_batch=run_batch,
+    )
+    assert ran
+    assert len(log.begin_calls) == 1
+    args, _kwargs = log.begin_calls[0]
+    assert args[0] == 1
+    assert args[1] == 34
+    assert [member["id"] for member in args[3]] == [5, 6]
+    assert log.end_count == 1
+
+
+def test_parallel_dashboard_brackets_end_after_batch_raises():
+    from cyclopsctl.loop import _parallel_dashboard_brackets_batch
+
+    log = _FakeParallelDashboardLog()
+
+    def run_batch() -> None:
+        raise RuntimeError("batch failed")
+
+    try:
+        _parallel_dashboard_brackets_batch(
+            log,  # type: ignore[arg-type]
+            dry_run=False,
+            task_ids=(5, 6),
+            cycle_number=1,
+            total_cycles=34,
+            completed_cycles=0,
+            members=_bracket_members(),
+            queue_snapshot=None,
+            verification_due=False,
+            run_batch=run_batch,
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected RuntimeError")
+    assert len(log.begin_calls) == 1
+    assert log.end_count == 1
+
+
+def test_parallel_dashboard_skips_begin_for_dry_run():
+    from cyclopsctl.loop import _parallel_dashboard_brackets_batch
+
+    log = _FakeParallelDashboardLog()
+    _parallel_dashboard_brackets_batch(
+        log,  # type: ignore[arg-type]
+        dry_run=True,
+        task_ids=(5, 6),
+        cycle_number=1,
+        total_cycles=34,
+        completed_cycles=0,
+        members=_bracket_members(),
+        queue_snapshot=None,
+        verification_due=False,
+        run_batch=lambda: None,
+    )
+    assert log.begin_calls == []
+    assert log.end_count == 0
+
+
+def test_parallel_dashboard_skips_begin_for_one_member_batch():
+    from cyclopsctl.loop import _parallel_dashboard_brackets_batch
+
+    log = _FakeParallelDashboardLog()
+    _parallel_dashboard_brackets_batch(
+        log,  # type: ignore[arg-type]
+        dry_run=False,
+        task_ids=(9,),
+        cycle_number=1,
+        total_cycles=34,
+        completed_cycles=0,
+        members=[{"id": 9, "title": "Solo", "model": "grok"}],
+        queue_snapshot=None,
+        verification_due=False,
+        run_batch=lambda: None,
+    )
+    assert log.begin_calls == []
+    assert log.end_count == 0

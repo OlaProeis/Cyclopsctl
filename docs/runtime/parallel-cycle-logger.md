@@ -1,6 +1,6 @@
 # Parallel batch hooks on cycle loggers
 
-The run loop (tasks 9+) will drive the split through `CycleLogger` / `RichCycleLogger` instead of calling `RunDashboardState` directly. Today the hooks exist on the loggers; the batch scheduler does not call them yet.
+The run loop drives the split through `CycleLogger` / `RichCycleLogger` instead of calling `RunDashboardState` directly. Task 9 brackets `run_parallel_worktree_batch` with `begin_parallel_dashboard` / `end_parallel_dashboard` in `loop.py` (see `parallel-batch-dashboard.md`). Phase hooks from the batch scheduler call `note_parallel_phase` (tasks 7–8).
 
 ## Methods
 
@@ -17,11 +17,11 @@ The run loop (tasks 9+) will drive the split through `CycleLogger` / `RichCycleL
 
 `CycleLogger` is defined in `cyclopsctl.logging`. Parallel plain hooks are bound onto that class when `cyclopsctl.tui` loads (after `RichCycleLogger` is defined), so `managed_cycle_display` and Rich tests see one API without editing `logging.py`. Import `cyclopsctl.tui` (or anything that imports it) before using the new methods on a bare `CycleLogger` instance in tests.
 
-## Wiring (planned)
+## Wiring
 
-- Task 9 (`loop.py`): `begin_parallel_dashboard` / `end_parallel_dashboard` around `run_parallel_worktree_batch`.
-- Tasks 7–8 (`parallel_schedule.py`): optional phase hook calls `note_parallel_phase` on the run logger.
+- `loop.py` — `_parallel_dashboard_brackets_batch` around `run_parallel_worktree_batch` only (`parallel-batch-dashboard.md`).
+- `parallel_schedule.py` — optional `on_phase` hook calls `note_parallel_phase` on the run logger when the loop passes it in (follow-up tasks).
 
 ## Tests
 
-`tests/test_parallel_tui.py` — plain warning line and Rich JSONL + pane phase for `note_parallel_phase`.
+`tests/test_parallel_tui.py` — plain warning line and Rich JSONL + pane phase for `note_parallel_phase`; `-k parallel_dashboard` for the batch bracket helper.
