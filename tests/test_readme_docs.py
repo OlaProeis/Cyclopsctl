@@ -122,6 +122,11 @@ def test_docs_index_links_iteration_overview() -> None:
     assert "iterate stop" in overview
 
 
+def test_readme_documents_iterate_status_command() -> None:
+    text = README.read_text(encoding="utf-8")
+    assert "cyclopsctl iterate status" in text
+
+
 def test_readme_documents_commit_per_task_and_parallel_agents() -> None:
     text = README.read_text(encoding="utf-8")
     assert "commit_per_task" in text

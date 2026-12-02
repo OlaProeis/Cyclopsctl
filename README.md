@@ -162,7 +162,7 @@ Task state lives under `.cyclopsctl/tasks/` (with a `tasks.json.lock` sidecar so
 | `cyclopsctl doctor` / `check` | Preflight diagnostics: API key, SDK bridge, queue/handover drift, stale workflow templates, missing `[resources]` on heavy build systems, oversized `ai-context.md`, cloud-queue notes |
 | `cyclopsctl tasks` | Task queue CRUD: `list`, `list pending` / `done`, `show`, `next`, `set-status`, `tags`, `use-tag` (phase-aware when `phases.json` defines the tag) |
 | `cyclopsctl phases` | Phase gates on phased tags: `status`, `decide --id Gx --decision continue\|stop`, `reopen --id Gx` |
-| `cyclopsctl iterate` | Scored-loop tags: `status [--format json]`, `stop [--yes]` (halt loop, restore winning tree; no API key) |
+| `cyclopsctl iterate status` | Scored-loop progress and winning ref (`--format json`); `cyclopsctl iterate stop [--yes]` halts the loop and restores the winning worktree without moving `HEAD` (no API key) |
 | `cyclopsctl memory` | Project facts: `add --task-id N --text "…"`, `list [--task N] [--tag T]` |
 | `cyclopsctl status` | Crash-recovery state (pid, phase, tag) and run history summary |
 | `cyclopsctl models` | List Cursor models and routing preset availability |

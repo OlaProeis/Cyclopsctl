@@ -94,6 +94,21 @@ A **`cyclopsctl run`** that stops with **exit code 6** means one or more **cloud
 
 After parse, bootstrap/init may print `Cloud assessment: …` and per-cloud-task reason lines — read these before starting a run.
 
+## Iteration mode (scored loop)
+
+A plain PRD does not start a scored loop. Parse asks only when the PRD describes iteration (an `Iteration` or `Score loop` heading, or phrases such as `leaderboard` or `best score`; wording is in `prd.example.md`). The question defaults to **no**. `--iterate` creates scaffold tasks plus an objective in `.cyclopsctl/tasks/objectives.json`; `--no-iterate` parses without a loop. `--yes` does not answer. Non-interactive parse without a stored answer stops and names `--iterate` / `--no-iterate`.
+
+**Scaffold vs attempt:** parse writes **scaffold** tasks (no `attempt` field) and one objective; later **attempt** tasks (with `attempt` ≥ 1) come from the planner after each measurement. Scaffold tasks use the normal implement → verify → update cycle. Attempt tasks skip verify/update for that task; one measurement runs after the whole attempt round.
+
+After each score, a result that is not a new best may **restore** the project worktree from the winning tree (`best.tree`) without moving **HEAD** or the index — secrets and `.cyclopsctl` stay untouched. Ctrl+C does not restore. `cyclopsctl iterate stop` can halt the loop and restore the winning tree when set.
+
+| User intent | Command |
+|-------------|---------|
+| Score, caps, winning ref | `cyclopsctl iterate status [--format json] --project-root {{PROJECT_ROOT}}` |
+| Halt loop and restore winner | `cyclopsctl iterate stop [--yes] --project-root {{PROJECT_ROOT}}` |
+
+No `CURSOR_API_KEY` required for `iterate status` or `iterate stop`. Operator hub: `docs/tasks/iteration.md` in the cyclopsctl repo.
+
 ## Pipeline desk (Windows)
 
 The **pipeline desk** supervises multiple phase rows (PRD + tag + routing + cycles) from one TUI. State lives under `.cyclopsctl/desk/` (`queue.json`, run registration, stop files).
