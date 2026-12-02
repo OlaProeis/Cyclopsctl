@@ -1,6 +1,6 @@
 # Parallel pane phases
 
-`RunDashboardState.set_member_phase(task_id, phase, detail)` updates one split pane. Unknown task ids are ignored. The batch loop does not call this yet. Activity bodies, agent plans, and `clean-main` stay empty.
+`RunDashboardState.set_member_phase(task_id, phase, detail)` updates one split pane. Unknown task ids are ignored. The batch loop does not call this yet. Per-pane activity and plans use `append_member_activity` and `set_member_plan` (`docs/runtime/parallel-pane-activity.md`).
 
 `detail` is one string:
 

@@ -24,7 +24,7 @@ When the split is on, `render_dashboard` draws:
 4. The queue strip with every member id marked current (`●`). The single-task strip still marks one id. Pass `current_ids` to `format_queue_strip_line` / `render_queue_strip_section`.
 5. One bordered pane per member, in batch order: `Task {id} — {title}` (single line, ellipsis), `Model`, and `Phase`. New panes start in `implementing`. Phase, steps, and the per-pane heartbeat are `set_member_phase` (`docs/runtime/parallel-pane-phases.md`).
 
-Below 110 console columns (`PARALLEL_PANE_ROW_MIN_WIDTH`) panes stack full width. At 110 and above they share the row equally. Activity and plans stay empty until a later task.
+Below 110 console columns (`PARALLEL_PANE_ROW_MIN_WIDTH`) panes stack full width. At 110 and above they share the row equally. Per-pane activity and plans are documented in `docs/runtime/parallel-pane-activity.md`.
 
 ## Tests
 

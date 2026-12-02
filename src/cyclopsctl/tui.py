@@ -376,9 +376,33 @@ class ParallelPaneMember:
     model: str
 
 
+def _append_activity_to_buffer(
+    activity_lines: list[str],
+    line: str,
+    *,
+    max_lines: int = DEFAULT_ACTIVITY_BUFFER_SIZE,
+) -> None:
+    if not line:
+        return
+    if (
+        activity_lines
+        and is_prose_activity_line(line)
+        and is_prose_activity_line(activity_lines[-1])
+    ):
+        activity_lines[-1] = merge_prose_activity(
+            activity_lines[-1],
+            line,
+        )
+    else:
+        activity_lines.append(line)
+    overflow = len(activity_lines) - max_lines
+    if overflow > 0:
+        del activity_lines[:overflow]
+
+
 @dataclass
 class ParallelPaneState:
-    """Mutable phase, detail, and idle clock for one split pane."""
+    """Mutable phase, detail, idle clock, activity, and plan for one split pane."""
 
     phase: str = "implementing"
     detail: str = ""
@@ -386,6 +410,8 @@ class ParallelPaneState:
     last_activity_monotonic: float | None = None
     phase_started_monotonic: float | None = None
     verify_started_monotonic: float | None = None
+    activity_lines: list[str] = field(default_factory=list)
+    agent_plan: AgentPlanState = field(default_factory=AgentPlanState)
 
 
 def _coerce_parallel_member(raw: ParallelPaneMember | Mapping[str, Any]) -> ParallelPaneMember:
@@ -553,22 +579,33 @@ class RunDashboardState:
         *,
         max_lines: int = DEFAULT_ACTIVITY_BUFFER_SIZE,
     ) -> None:
-        if not line:
+        _append_activity_to_buffer(self.activity_lines, line, max_lines=max_lines)
+
+    def append_member_activity(self, task_id: int, line: str) -> None:
+        """Record one activity line inside a split pane; never touches the single-column buffer."""
+        if not self.parallel_active:
             return
-        if (
-            self.activity_lines
-            and is_prose_activity_line(line)
-            and is_prose_activity_line(self.activity_lines[-1])
-        ):
-            self.activity_lines[-1] = merge_prose_activity(
-                self.activity_lines[-1],
-                line,
-            )
-        else:
-            self.activity_lines.append(line)
-        overflow = len(self.activity_lines) - max_lines
-        if overflow > 0:
-            del self.activity_lines[:overflow]
+        pane = self.parallel_panes.get(int(task_id))
+        if pane is None:
+            return
+        _append_activity_to_buffer(pane.activity_lines, line)
+        pane.last_activity_monotonic = time.monotonic()
+
+    def set_member_plan(
+        self,
+        task_id: int,
+        plan: Sequence[Mapping[str, Any]],
+        *,
+        merge: bool,
+    ) -> None:
+        """Apply a TodoWrite plan inside one split pane; never touches the shared plan list."""
+        if not self.parallel_active:
+            return
+        pane = self.parallel_panes.get(int(task_id))
+        if pane is None:
+            return
+        pane.agent_plan.apply_todo_write(plan, merge=merge)
+        pane.last_activity_monotonic = time.monotonic()
 
     def reset_steps(self) -> None:
         for key, _ in STEP_DEFINITIONS:
@@ -1175,6 +1212,21 @@ def _render_parallel_pane(
         Text("Steps", style="bold"),
         steps,
     ]
+    agent_plan = render_agent_plan_section(pane.agent_plan)
+    if agent_plan is not None:
+        parts.extend([Text(""), agent_plan])
+    if pane.activity_lines:
+        activity = Text()
+        for visual_line in render_activity_visual_lines(
+            pane.activity_lines,
+            width=inner_width,
+            max_visual_lines=DEFAULT_ACTIVITY_BUFFER_SIZE,
+        ):
+            if visual_line:
+                activity.append(visual_line)
+                activity.append("\n")
+        if activity.plain:
+            parts.extend([Text(""), Text("Recent activity", style="bold"), activity])
     heartbeat = render_idle_heartbeat(
         phase=pane.phase,
         active_phases=PANE_HEARTBEAT_PHASES,

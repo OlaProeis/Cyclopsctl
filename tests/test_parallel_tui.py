@@ -245,6 +245,73 @@ def test_heartbeat_only_for_active_pane_phases():
             assert "still running" not in rendered
 
 
+def _pane_section(rendered: str, task_id: int, *, next_task_id: int | None = None) -> str:
+    """Slice rendered dashboard text for one stacked pane (narrow console)."""
+    start = rendered.index(f"Task {task_id}")
+    end = len(rendered)
+    if next_task_id is not None:
+        end = rendered.index(f"Task {next_task_id}", start + 1)
+    return rendered[start:end]
+
+
+def test_member_activity_stays_in_its_pane():
+    state = RunDashboardState()
+    state.begin_parallel(
+        1,
+        34,
+        0,
+        [
+            {"id": 5, "title": "Alpha pane", "model": "grok"},
+            {"id": 6, "title": "Beta pane", "model": "composer"},
+        ],
+        None,
+        False,
+    )
+    state.append_member_activity(5, "Read · alpha.py")
+    state.append_member_activity(6, "Composing")
+    state.append_member_activity(6, " summary text")
+    rendered = _render(state, 80)
+    pane_5 = _pane_section(rendered, 5, next_task_id=6)
+    pane_6 = _pane_section(rendered, 6)
+    assert "Read · alpha.py" in pane_5
+    assert "Read · alpha.py" not in pane_6
+    assert "Composing summary text" in pane_6
+    assert "Composing summary text" not in pane_5
+    assert state.activity_lines == []
+
+
+def test_member_plan_and_empty_pane_sections():
+    state = RunDashboardState()
+    state.begin_parallel(
+        1,
+        34,
+        0,
+        [
+            {"id": 5, "title": "Alpha pane", "model": "grok"},
+            {"id": 6, "title": "Beta pane", "model": "composer"},
+        ],
+        None,
+        False,
+    )
+    state.set_member_plan(
+        6,
+        [{"id": "beta", "content": "Wire pane plan", "status": "in_progress"}],
+        merge=False,
+    )
+    state.append_member_activity(6, "Shell · pytest")
+    rendered = _render(state, 80)
+    pane_5 = _pane_section(rendered, 5, next_task_id=6)
+    pane_6 = _pane_section(rendered, 6)
+    assert "Agent plan" not in pane_5
+    assert "Recent activity" not in pane_5
+    assert "Wire pane plan" in pane_6
+    assert "Agent plan" in pane_6
+    assert "Recent activity" in pane_6
+    assert "Shell · pytest" in pane_6
+    assert "Wire pane plan" not in pane_5
+    assert state.agent_plan.items == []
+
+
 def test_ready_to_land_from_the_start_marks_implementation_done():
     state = RunDashboardState()
     state.begin_parallel(
