@@ -30,4 +30,4 @@ Non-boolean flags or an invalid `prdSha256` raise `PrdCapabilityError`. `refresh
 
 ## Tests
 
-`tests/test_prd_capabilities.py` — legacy v1 entries without `allowIteration`, round-trip save, and invalid `allowIteration` type.
+`tests/test_prd_capabilities.py` — legacy v1 entries without `allowIteration`, round-trip save, and invalid `allowIteration` type. Matrix: `docs/testing/prd-capabilities-tests.md`.

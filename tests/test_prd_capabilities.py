@@ -60,6 +60,37 @@ def test_tests_must_pass_does_not_match_iteration() -> None:
     assert scan.iteration is False
 
 
+def test_score_loop_heading_is_detected() -> None:
+    scan = scan_prd_text("# PRD\n\n## Score loop\n\nImprove each round.\n")
+    assert scan.iteration is True
+    assert "Score loop" in scan.iteration_evidence
+
+
+@pytest.mark.parametrize(
+    "body,needle",
+    [
+        ("Track the best score over time.\n", "best score"),
+        ("We run a score loop until done.\n", "score loop"),
+        ("Keep improving until the score stabilizes.\n", "until the score"),
+        ("Tune until the metric is flat.\n", "until the metric"),
+        ("We maximize the score each attempt.\n", "maximize the score"),
+        ("We minimise the metric each attempt.\n", "minimise the metric"),
+        ("We minimize the metric over runs.\n", "minimize the metric"),
+    ],
+)
+def test_iteration_keyword_line_patterns_match(body: str, needle: str) -> None:
+    scan = scan_prd_text(f"# PRD\n\n{body}")
+    assert scan.iteration is True
+    assert needle in scan.iteration_evidence
+
+
+def test_fenced_iteration_keyword_lines_are_ignored() -> None:
+    scan = scan_prd_text(
+        "# PRD\n\n```\nbest score\nleaderboard\nmaximize the score\n```\n\nShip.\n"
+    )
+    assert scan.iteration is False
+
+
 def test_phases_heading_is_detected() -> None:
     scan = scan_prd_text("# PRD\n\n## Phases\n\n1. orient\n2. build\n")
     assert scan.phases is True
@@ -265,6 +296,40 @@ def test_iteration_noninteractive_names_flags(tmp_path: Path) -> None:
             stdin_is_tty=False,
         )
     assert "--no-iterate" in str(exc.value)
+
+
+def test_noninteractive_phases_and_iteration_name_iterate_flags(
+    tmp_path: Path,
+) -> None:
+    prd = _write_prd(
+        tmp_path,
+        "# PRD\n\n## Phases\n\n- orient\n\n## Iteration\n\nA leaderboard.\n",
+    )
+    with pytest.raises(PrdCapabilityError, match="--iterate") as exc:
+        resolve_prd_capabilities(
+            tmp_path,
+            prd,
+            tag="master",
+            stdin_is_tty=False,
+        )
+    msg = str(exc.value)
+    assert "--no-iterate" in msg
+    assert "--phases" in msg
+
+
+def test_iteration_yes_prints_three_clause_stderr_line(tmp_path: Path) -> None:
+    prd = _write_prd(tmp_path, "# PRD\n\n## Iteration\n\n")
+    lines: list[str] = []
+    choice = resolve_prd_capabilities(
+        tmp_path,
+        prd,
+        tag="master",
+        stdin_is_tty=True,
+        input_fn=lambda _prompt: "y",
+        console=lines.append,
+    )
+    assert choice.allow_iteration is True
+    assert lines == ["PRD capabilities: phases off, cloud marking off, iteration on."]
 
 
 def test_iteration_flags_force_without_a_match_or_prompt(tmp_path: Path) -> None:
@@ -648,6 +713,9 @@ def test_capability_flags_default_to_unset() -> None:
     assert decline.allow_iteration is False
     yes_only = parser.parse_args(["bootstrap", "--yes"])
     assert yes_only.allow_iteration is None
+    yes_init = parser.parse_args(["init", "--yes", "--iterate"])
+    assert yes_init.yes is True
+    assert yes_init.allow_iteration is True
     with pytest.raises(SystemExit):
         parser.parse_args(["bootstrap", "--phases", "--no-phases"])
     with pytest.raises(SystemExit):

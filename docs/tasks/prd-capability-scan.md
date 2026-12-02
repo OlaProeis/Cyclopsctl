@@ -23,8 +23,8 @@ Bare `score` alone does not match. Phrases such as "The tests must pass" do not 
 
 ## Operator flow
 
-Phases, cloud, and iteration each prompt from their scan signal. The iteration question, `allow_iteration`, and the third stderr clause are in `docs/tasks/iteration-capability-prompt.md`. Stored fields are in `docs/tasks/capability-choices.md`. CLI flags for iteration are not on the parser yet.
+Phases, cloud, and iteration each prompt from their scan signal. The iteration question, `allow_iteration`, and the third stderr clause are in `docs/tasks/iteration-capability-prompt.md`. Stored fields are in `docs/tasks/capability-choices.md`. CLI flags are in `docs/cli/iteration-capability-flags.md`.
 
 ## Tests
 
-`tests/test_prd_capabilities.py` — phase and cloud cases plus iteration heading, fenced ignore, `leaderboard`, and non-matches for bare `score` and "The tests must pass".
+`tests/test_prd_capabilities.py` — phase and cloud cases; iteration heading, `Score loop` heading, parametrized keyword lines, fenced ignore for headings and keywords, and non-matches for bare `score` and "The tests must pass". Full iteration PRD map: `docs/testing/prd-capabilities-tests.md`.

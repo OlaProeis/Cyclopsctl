@@ -24,6 +24,6 @@ The pipeline desk’s add-row flow calls `resolve_prd_capabilities` with TTY `in
 
 ## Tests
 
-`tests/test_prd_capabilities.py` — argparse group on launch/init/bootstrap, mutual exclusion with `--iterate` + `--no-iterate`, and `--yes` leaving `allow_iteration` unset.
+`tests/test_prd_capabilities.py` — argparse group on launch/init/bootstrap, mutual exclusion with `--iterate` + `--no-iterate`, and `--yes` leaving `allow_iteration` unset. Matrix: `docs/testing/prd-capabilities-tests.md`.
 
 `tests/test_launcher.py` / `tests/test_bootstrap.py` — mocked resolver receives `allow_iteration=True/False` from config when the entry point runs the parse pipeline.

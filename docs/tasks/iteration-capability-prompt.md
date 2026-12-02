@@ -28,4 +28,4 @@ PRD capabilities: phases off, cloud marking off, iteration off.
 
 ## Tests
 
-`tests/test_prd_capabilities.py` (`-k iteration`): prompt text, default no, stored reuse, non-TTY error, and the three-clause line.
+`tests/test_prd_capabilities.py` (`-k iteration`): prompt text, default no, stored reuse, non-TTY error (including combined with phases), three-clause off/on lines, and flag forcing. Matrix: `docs/testing/prd-capabilities-tests.md`.
