@@ -2,15 +2,59 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from cyclopsctl.tasks.paths import paths_overlap
 
 TOPIC_ID_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 _KNOWN_FRONTMATTER_KEYS = frozenset({"id", "description", "paths", "tags"})
 
 _DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
+
+TOPIC_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "this",
+        "that",
+        "from",
+        "into",
+        "when",
+        "only",
+        "not",
+        "are",
+        "was",
+        "were",
+        "you",
+        "your",
+        "have",
+        "has",
+        "had",
+        "will",
+        "can",
+        "all",
+        "any",
+        "its",
+        "per",
+        "via",
+        "than",
+        "then",
+        "also",
+        "such",
+        "each",
+        "other",
+        "but",
+        "about",
+    }
+)
+
+_NON_WORD_RE = re.compile(r"[^\w\s-]+", re.UNICODE)
 
 
 @dataclass(frozen=True)
@@ -143,6 +187,113 @@ def load_all_topics(topics_dir: Path) -> list[TopicFile]:
     for path in sorted(topics_dir.glob("*.md")):
         results.append(load_topic(path))
     return results
+
+
+def resolve_topics(
+    task_paths: list[str],
+    task_title: str,
+    task_description: str,
+    task_details: str,
+    topics_dir: Path,
+    topics_per_task: int,
+    topic_max_chars: int,
+    topics_max_chars: int,
+    *,
+    task_id: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return topic ids to attach and ids that matched but did not fit."""
+    all_topics = load_all_topics(topics_dir)
+    dropped: list[str] = []
+    ranked: list[tuple[int, str, TopicFile]] = []
+
+    text_tokens = set(
+        _text_tokens(" ".join((task_title, task_description, task_details)))
+    )
+
+    for topic in all_topics:
+        if topic.error is not None:
+            if topic.id:
+                dropped.append(topic.id)
+            continue
+        if task_paths:
+            overlap_count = sum(
+                1 for path in task_paths if paths_overlap(path, topic.paths)
+            )
+            if overlap_count == 0:
+                continue
+            ranked.append((overlap_count, topic.id, topic))
+        else:
+            if not _fallback_topic_matches(topic, text_tokens):
+                continue
+            score = _fallback_token_score(topic, text_tokens)
+            ranked.append((score, topic.id, topic))
+
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+
+    selected: list[str] = []
+    selected_char_counts: list[int] = []
+    chars_used = 0
+
+    for _score, topic_id, topic in ranked:
+        if topic.char_count > topic_max_chars:
+            dropped.append(topic_id)
+            continue
+        if len(selected) >= topics_per_task:
+            dropped.append(topic_id)
+            continue
+        if chars_used + topic.char_count > topics_max_chars:
+            dropped.append(topic_id)
+            continue
+        selected.append(topic_id)
+        selected_char_counts.append(topic.char_count)
+        chars_used += topic.char_count
+
+    matched_or_dropped = bool(ranked) or bool(dropped)
+    if matched_or_dropped:
+        task_label = task_id if task_id is not None else "?"
+        chars_part = "+".join(str(n) for n in selected_char_counts) or "0"
+        dropped_part = ",".join(dropped)
+        logging.info(
+            "Attached topics task=%s ids=%s chars=%s dropped=%s",
+            task_label,
+            ",".join(selected),
+            chars_part,
+            dropped_part,
+        )
+
+    return selected, dropped
+
+
+def _is_stopword(token: str) -> bool:
+    return token in TOPIC_STOPWORDS or token.isdigit()
+
+
+def _text_tokens(text: str) -> list[str]:
+    lowered = text.lower()
+    cleaned = _NON_WORD_RE.sub(" ", lowered)
+    return [part for part in cleaned.split() if part]
+
+
+def _description_overlap_count(topic: TopicFile, text_tokens: set[str]) -> int:
+    desc_tokens = [
+        token for token in _text_tokens(topic.description) if not _is_stopword(token)
+    ]
+    return sum(1 for token in desc_tokens if token in text_tokens)
+
+
+def _fallback_topic_matches(topic: TopicFile, text_tokens: set[str]) -> bool:
+    for tag in topic.tags:
+        if tag in text_tokens:
+            return True
+    return _description_overlap_count(topic, text_tokens) >= 2
+
+
+def _fallback_token_score(topic: TopicFile, text_tokens: set[str]) -> int:
+    score = _description_overlap_count(topic, text_tokens)
+    for tag in topic.tags:
+        if tag in text_tokens and not _is_stopword(tag):
+            score += 1
+    return score
 
 
 def _error_stub(

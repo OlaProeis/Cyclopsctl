@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
-from cyclopsctl.topics import load_all_topics, load_topic, parse_topic_frontmatter
+import pytest
+
+from cyclopsctl.topics import (
+    load_all_topics,
+    load_topic,
+    parse_topic_frontmatter,
+    resolve_topics,
+)
 
 _WELL_FORMED = """\
 ---
@@ -180,3 +188,323 @@ def test_load_topic_round_trip(tmp_path: Path) -> None:
     topic = load_topic(path)
     assert topic.error is None
     assert topic.id == "desk"
+
+
+def _write_topic(
+    topics_dir: Path,
+    topic_id: str,
+    *,
+    description: str,
+    paths: list[str],
+    tags: list[str] | None = None,
+    body: str = "Body.\n",
+) -> None:
+    tags_line = ""
+    if tags:
+        tags_line = f"\ntags: {', '.join(tags)}"
+    text = f"""\
+---
+id: {topic_id}
+description: {description}
+paths: {', '.join(paths)}{tags_line}
+---
+
+{body}"""
+    (topics_dir / f"{topic_id}.md").write_text(text, encoding="utf-8")
+
+
+def test_resolve_path_overlap_selects_matching_topic_only(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(
+        topics_dir,
+        "alpha",
+        description="Alpha module",
+        paths=["src/cyclopsctl/desk.py"],
+    )
+    _write_topic(
+        topics_dir,
+        "beta",
+        description="Beta module",
+        paths=["src/cyclopsctl/loop.py"],
+    )
+    selected, dropped = resolve_topics(
+        ["src/cyclopsctl/desk.py"],
+        "",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=10_000,
+        topics_max_chars=10_000,
+    )
+    assert selected == ["alpha"]
+    assert dropped == []
+
+
+def test_resolve_ranks_by_path_overlap_count(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(
+        topics_dir,
+        "b-wide",
+        description="Two paths",
+        paths=["src/a.py", "src/b.py"],
+    )
+    _write_topic(
+        topics_dir,
+        "a-narrow",
+        description="One path",
+        paths=["src/a.py"],
+    )
+    selected, dropped = resolve_topics(
+        ["src/a.py", "src/b.py"],
+        "",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=10_000,
+        topics_max_chars=10_000,
+    )
+    assert selected == ["b-wide", "a-narrow"]
+    assert dropped == []
+
+
+def test_resolve_topics_per_task_limit_moves_second_to_dropped(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(topics_dir, "one", description="One", paths=["src/x.py"])
+    _write_topic(topics_dir, "two", description="Two", paths=["src/x.py"])
+    selected, dropped = resolve_topics(
+        ["src/x.py"],
+        "",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=1,
+        topic_max_chars=10_000,
+        topics_max_chars=10_000,
+    )
+    assert selected == ["one"]
+    assert dropped == ["two"]
+
+
+def test_resolve_topic_over_per_file_char_limit_dropped(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    big_body = "x" * 500
+    _write_topic(
+        topics_dir,
+        "big",
+        description="Big body",
+        paths=["src/match.py"],
+        body=big_body,
+    )
+    _write_topic(
+        topics_dir,
+        "small",
+        description="Small",
+        paths=["src/match.py"],
+        body="ok\n",
+    )
+    selected, dropped = resolve_topics(
+        ["src/match.py"],
+        "",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=200,
+        topics_max_chars=10_000,
+    )
+    assert selected == ["small"]
+    assert "big" in dropped
+
+
+def test_resolve_topics_max_chars_budget_drops_remaining_matches(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    pad = "y" * 80
+    _write_topic(
+        topics_dir,
+        "first",
+        description="First",
+        paths=["src/shared.py"],
+        body=f"{pad}\n",
+    )
+    _write_topic(
+        topics_dir,
+        "second",
+        description="Second",
+        paths=["src/shared.py"],
+        body=f"{pad}\n",
+    )
+    first_chars = load_topic(topics_dir / "first.md").char_count
+    second_chars = load_topic(topics_dir / "second.md").char_count
+    budget = first_chars + second_chars - 10
+    selected, dropped = resolve_topics(
+        ["src/shared.py"],
+        "",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=10_000,
+        topics_max_chars=budget,
+    )
+    assert selected == ["first"]
+    assert dropped == ["second"]
+
+
+def test_resolve_with_paths_ignores_tag_only_match(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(
+        topics_dir,
+        "tagged",
+        description="Tagged only",
+        paths=["src/other.py"],
+        tags=["desk"],
+    )
+    selected, dropped = resolve_topics(
+        ["src/cyclopsctl/desk.py"],
+        "desk",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=10_000,
+        topics_max_chars=10_000,
+    )
+    assert selected == []
+    assert dropped == []
+
+
+def test_resolve_empty_paths_tag_match(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(
+        topics_dir,
+        "desk",
+        description="Desk queue",
+        paths=["src/cyclopsctl/desk.py"],
+        tags=["desk"],
+    )
+    selected, dropped = resolve_topics(
+        [],
+        "Improve desk queue",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=10_000,
+        topics_max_chars=10_000,
+    )
+    assert selected == ["desk"]
+    assert dropped == []
+
+
+def test_resolve_empty_paths_no_match_returns_empty_lists(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(
+        topics_dir,
+        "cloud",
+        description="Cloud executor",
+        paths=["src/cloud.py"],
+        tags=["cloud"],
+    )
+    selected, dropped = resolve_topics(
+        [],
+        "Unrelated work",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=10_000,
+        topics_max_chars=10_000,
+    )
+    assert selected == []
+    assert dropped == []
+
+
+def test_resolve_stopword_only_overlap_scores_zero_no_match(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(
+        topics_dir,
+        "weak",
+        description="the and for",
+        paths=["src/none.py"],
+    )
+    selected, dropped = resolve_topics(
+        [],
+        "the only",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=10_000,
+        topics_max_chars=10_000,
+    )
+    assert selected == []
+    assert dropped == []
+
+
+def test_resolve_errored_topic_goes_to_dropped(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    (topics_dir / "broken.md").write_text(
+        """\
+---
+id: broken
+description: Missing paths on purpose
+---
+
+Body
+""",
+        encoding="utf-8",
+    )
+    _write_topic(
+        topics_dir,
+        "good",
+        description="Good topic",
+        paths=["src/ok.py"],
+    )
+    selected, dropped = resolve_topics(
+        ["src/ok.py"],
+        "",
+        "",
+        "",
+        topics_dir,
+        topics_per_task=2,
+        topic_max_chars=10_000,
+        topics_max_chars=10_000,
+    )
+    assert selected == ["good"]
+    assert "broken" in dropped
+
+
+def test_resolve_logs_when_topics_attached_or_dropped(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(topics_dir, "alpha", description="Alpha", paths=["src/a.py"])
+    with caplog.at_level(logging.INFO):
+        resolve_topics(
+            ["src/a.py"],
+            "",
+            "",
+            "",
+            topics_dir,
+            topics_per_task=2,
+            topic_max_chars=10_000,
+            topics_max_chars=10_000,
+            task_id="42",
+        )
+    assert any(
+        "Attached topics task=42" in record.getMessage() for record in caplog.records
+    )
