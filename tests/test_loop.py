@@ -1381,3 +1381,156 @@ def test_warn_complexity_report_stays_quiet_without_tasks(
     with caplog.at_level(logging.WARNING):
         _warn_complexity_report(_config(project_tree, cycles=1), router, CycleLogger())
     assert "Complexity report is missing" not in caplog.text
+
+
+def _topic_file(topic_id: str, paths: list[str], body: str) -> str:
+    joined = ", ".join(paths)
+    return (
+        "---\n"
+        f"id: {topic_id}\n"
+        f"description: Notes for {topic_id}\n"
+        f"paths: {joined}\n"
+        "tags: sample\n"
+        "---\n"
+        f"{body}\n"
+    )
+
+
+def _attached_section(text: str) -> str:
+    import re
+
+    match = re.search(
+        r"^## Attached topics\n+(.*?)(?=^## |\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None
+    return match.group(1)
+
+
+def test_cycle_writes_attached_topics_and_refreshes_them_in_place(project_tree: Path):
+    from cyclopsctl.tasks.parse_prd import parse_tasks_payload
+    from cyclopsctl.tasks.store import TaskStore, construct_task_from_llm_response
+
+    parsed = parse_tasks_payload(
+        {
+            "tasks": [
+                {
+                    "id": 1,
+                    "title": "Parsed",
+                    "description": "desc",
+                    "details": "details",
+                    "testStrategy": "pytest",
+                    "priority": "high",
+                    "dependencies": [],
+                    "status": "pending",
+                    "paths": ["src/parsed.py"],
+                    "topics": ["from-model"],
+                }
+            ]
+        }
+    )
+    assert "topics" not in parsed[0]
+    assert "topics" not in construct_task_from_llm_response(
+        {"id": 1, "title": "Parsed", "topics": ["from-model"]}
+    )
+
+    store = TaskStore(project_tree)
+    tasks = store.load_tag_tasks("master")
+    for task in tasks:
+        if task["id"] == 8:
+            task["paths"] = ["src/alpha.py"]
+            task["description"] = "alpha work"
+            task["details"] = "edit the alpha module"
+        elif task["id"] == 9:
+            task["paths"] = ["src/beta.py"]
+            task["description"] = "beta work"
+            task["details"] = "edit the beta module"
+        elif task["id"] == 10:
+            task["paths"] = ["src/missing.py"]
+            task["description"] = "unmatched work"
+            task["details"] = "no topic covers this"
+    store.save_tag_tasks(tasks, tag="master")
+
+    topics_dir = project_tree / "ai-context" / "topics"
+    topics_dir.mkdir(parents=True)
+    secret = "TOPIC_BODY_SECRET"
+    (topics_dir / "alpha.md").write_text(
+        _topic_file("alpha", ["src/alpha.py"], secret),
+        encoding="utf-8",
+    )
+    beta_path = topics_dir / "beta.md"
+    beta_path.write_text(
+        _topic_file("beta", ["src/beta.py"], secret),
+        encoding="utf-8",
+    )
+    (project_tree / "ai-context.md").write_text(
+        "# Policy\n\n## Start here\n\nRead this.\n\n"
+        "## Rules (DO NOT UPDATE)\n\nKeep the rules.\n\n"
+        "## Implementation Phase Rules\n\nImplement the task.\n\n"
+        "## Update Phase Rules\n\nAdvance the handover.\n\n"
+        "## Conventions\n\nKeep it small.\n\n## Later\n\nEnd.\n",
+        encoding="utf-8",
+    )
+
+    cfg = _config(project_tree, cycles=1)
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(project_tree),
+    )
+
+    stored = {
+        task["id"]: task.get("topics")
+        for task in TaskStore(project_tree).load_tag_tasks("master")
+    }
+    assert stored[8] == ["alpha"]
+    assert stored[9] == ["beta"]
+    handover = (project_tree / "current-handover-prompt.md").read_text(encoding="utf-8")
+    section = _attached_section(handover)
+    assert "beta" in section
+    assert secret not in handover
+    assert "Do not open them during implementation." in section
+    ai_context = (project_tree / "ai-context.md").read_text(encoding="utf-8")
+    assert "cyclopsctl:topic-index" in ai_context
+    assert "`alpha`" in ai_context
+
+    beta_path.write_text(
+        _topic_file("beta", ["src/gone.py"], secret),
+        encoding="utf-8",
+    )
+    seen: list[str] = []
+    from cyclopsctl import loop as loop_mod
+
+    real_capture = loop_mod.capture_pre_update_snapshot
+
+    def _capture(path: Path, **kwargs):
+        if path.name == "current-handover-prompt.md":
+            seen.append(path.read_text(encoding="utf-8"))
+        return real_capture(path, **kwargs)
+
+    with patch.object(loop_mod, "capture_pre_update_snapshot", _capture):
+        run_cycles(
+            cfg,
+            get_next_task_fn=scripted_next_task(9, 10),
+            router=_router(),
+            session_factory=_make_session_factory(project_tree),
+        )
+
+    assert seen
+    refreshed = _attached_section(seen[0])
+    assert "No topic file matched this task." in refreshed
+    assert "beta" not in refreshed
+    assert "Do not open them during implementation." not in refreshed
+    stored = {
+        task["id"]: task.get("topics")
+        for task in TaskStore(project_tree).load_tag_tasks("master")
+    }
+    assert stored[9] == []
+    final_handover = (project_tree / "current-handover-prompt.md").read_text(encoding="utf-8")
+    final_section = _attached_section(final_handover)
+    assert "No topic file matched this task." in final_section
+    assert secret not in final_handover
+    assert stored[10] == []
+    assert "# Task ID: 10" in final_handover

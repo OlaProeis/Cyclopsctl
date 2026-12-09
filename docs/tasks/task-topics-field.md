@@ -1,6 +1,6 @@
 # Optional `topics` on task records
 
-Task objects in `.cyclopsctl/tasks/tasks.json` may carry an optional **`topics`** array of string ids referring to `ai-context/topics/<id>.md` files. Missing `topics` means the field has not been set yet (cyclopsctl’s resolve step is the only writer). An empty list means resolve ran and nothing matched. Parse and replan model output must not persist topic ids — see stripping below. Topic resolution, handover injection, and prompt injection are later tasks.
+Task objects in `.cyclopsctl/tasks/tasks.json` may carry an optional **`topics`** array of string ids referring to `ai-context/topics/<id>.md` files. Missing `topics` means the field has not been set yet. An empty list means resolve ran and nothing matched. The run loop is the writer (`assign_task_topics`); see `docs/workflow/handover-attached-topics.md`. Parse and replan model output must not persist topic ids — see stripping below.
 
 ## Model
 
@@ -26,6 +26,7 @@ Task objects in `.cyclopsctl/tasks/tasks.json` may carry an optional **`topics`*
 | `validate_stored_task_topics` | Type check (list of strings) |
 | `validate_stored_task_optional_fields` | Calls `validate_stored_task_topics` when `topics` is present |
 | `strip_llm_authored_task_fields` / `construct_task_from_llm_response` | Remove `topics` from a task dict produced by parse/replan JSON before persistence |
+| `assign_task_topics` | Write the resolved id list onto one task (false when the task is absent) |
 
 `save_tag_tasks` does **not** strip `topics` — only the LLM sanitizer drops them so a later resolve step can write ids without losing them on every save.
 
@@ -40,6 +41,7 @@ Plain show reads `topics` from the stored task dict passed into `format_show_pla
 ## Related
 
 - Topic files and `resolve_topics` — `docs/workflow/topic-files.md`, `docs/workflow/topic-selection.md`
+- Handover section and loop wiring — `docs/workflow/handover-attached-topics.md`
 - Product rules for when ids are written — `docs/prd-context.md` (Attached topics)
 
 ## Tests

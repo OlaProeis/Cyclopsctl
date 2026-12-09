@@ -1,6 +1,6 @@
 # Topic selection (`resolve_topics`)
 
-Cyclopsctl picks which `ai-context/topics/<id>.md` files attach to a task before handover render and cycle start. This step is **selection only**: it does not write `topics` on the task record, compose prompts, or inject bodies (see `docs/prd-context.md` for the full cycle).
+Cyclopsctl picks which `ai-context/topics/<id>.md` files attach to a task. This module is **selection only**. The run loop stores the returned ids and writes the handover section (`docs/workflow/handover-attached-topics.md`). Prompt composition inlines bodies from those stored ids.
 
 ## Module
 
