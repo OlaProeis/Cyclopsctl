@@ -1534,3 +1534,118 @@ def test_cycle_writes_attached_topics_and_refreshes_them_in_place(project_tree: 
     assert secret not in final_handover
     assert stored[10] == []
     assert "# Task ID: 10" in final_handover
+
+
+def test_run_cycles_context_review_clean_after_completed_task(
+    project_tree: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = _config(project_tree, cycles=1)
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(
+            project_tree,
+            on_update=lambda _p: (project_tree / "current-handover-prompt.md").write_text(
+                "# Task ID: 9\n\nDone.\n",
+                encoding="utf-8",
+            ),
+        ),
+    )
+    out = capsys.readouterr().out
+    assert "context review: clean" in out
+
+
+def test_run_cycles_context_review_no_completed_tasks(
+    project_tree: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (project_tree / "current-handover-prompt.md").write_text(
+        "# Task ID: 0\n\nQueue complete.\n",
+        encoding="utf-8",
+    )
+    cfg = _config(project_tree, cycles=1)
+    run_cycles(
+        cfg,
+        get_next_task_fn=lambda _root, tag=None: _empty_queue(),
+        list_pending_tasks_fn=lambda _root, tag=None: [],
+        router=_router(),
+        session_factory=_make_session_factory(project_tree),
+    )
+    assert capsys.readouterr().out.strip().endswith("context review: no completed tasks")
+
+
+def test_run_cycles_dry_run_skips_context_review(
+    project_tree: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = _config(project_tree, cycles=1, dry_run=True)
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8),
+        router=_router(),
+        session_factory=_make_session_factory(project_tree),
+    )
+    assert "context review:" not in capsys.readouterr().out
+
+
+def test_run_cycles_context_review_agent_failure_preserves_exit(
+    project_tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock, patch
+
+    from cyclopsctl.cli import main
+    from cyclopsctl.context_review import Finding
+
+    monkeypatch.setenv("CURSOR_API_KEY", "test-api-key")
+
+    def _raise_review(*_args, **_kwargs):
+        raise RuntimeError("review agent blew up")
+
+    def _index_finding(*_args, **_kwargs):
+        return [Finding("index", "topic index block is missing")]
+
+    monkeypatch.setattr("cyclopsctl.context_review.run_review_agent", _raise_review)
+    monkeypatch.setattr("cyclopsctl.context_review.run_mechanical_check", _index_finding)
+
+    orig_run_cycles = run_cycles
+
+    def _run_cycles_with_fake_session(config, **kwargs):
+        kwargs.setdefault(
+            "session_factory",
+            _make_session_factory(
+                project_tree,
+                on_update=lambda _p: (project_tree / "current-handover-prompt.md").write_text(
+                    "# Task ID: 9\n\nDone.\n",
+                    encoding="utf-8",
+                ),
+            ),
+        )
+        kwargs.setdefault("get_next_task_fn", scripted_next_task(8, 9))
+        kwargs.setdefault("router", _router())
+        return orig_run_cycles(config, **kwargs)
+
+    monkeypatch.setattr("cyclopsctl.cli.run_cycles", _run_cycles_with_fake_session)
+
+    with patch("cyclopsctl.cli.managed_sdk_bridge") as mock_bridge:
+        mock_bridge.return_value.__enter__ = MagicMock(return_value=None)
+        mock_bridge.return_value.__exit__ = MagicMock(return_value=False)
+        code = main(
+            [
+                "run",
+                "--cycles",
+                "1",
+                "--project-root",
+                str(project_tree),
+                "--first-prompt",
+                str(project_tree / "prompts" / "first.md"),
+                "--current-handover",
+                str(project_tree / "current-handover-prompt.md"),
+                "--update-handover",
+                str(project_tree / "update-handover-prompt.md"),
+            ]
+        )
+
+    assert code == 0

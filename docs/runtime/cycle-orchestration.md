@@ -24,6 +24,8 @@ The local path stops on the first error (`AgentRunError`, store, prompt, session
 
 After each verified cycle, `write_next_handover` syncs `current-handover-prompt.md` from `cyclopsctl tasks next` (phase-aware when `phases.json` defines the tag).
 
+When the cycle loop finishes without raising, `run_cycles` runs end-of-run context review (`_run_end_context_review`): mechanical check, one stdout summary line, and optional review agent per `[memory] review`. Skipped on `--dry-run`; does not use a cycle slot or change exit code on review failure. See `docs/workflow/context-review.md`.
+
 ## Phased tags
 
 When `phases.json` has an entry for the active tag and no task is eligible, `loop.py` runs **phase steps** without consuming a `--cycles` slot: gate replan after a passed gate, gate evaluation, stuck replan, or a phase stop (`waiting` / `failed` / `error` / stuck cap). Gate evaluation uses mechanical commands, skipped-task rules, and protected-file checks (`docs/tasks/gate-evaluate.md`). A current uncleared gate prevents a false empty-queue stop (`docs/tasks/phase-queue-hold.md`).
