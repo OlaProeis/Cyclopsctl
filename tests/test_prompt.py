@@ -254,3 +254,112 @@ def test_compose_agent_prompt_logs_attachment_hash(tmp_path: Path, caplog):
 
     assert any("Attached ai-context path=" in r.message for r in caplog.records)
     assert any("hash=" in r.message for r in caplog.records)
+
+
+def _write_desk_topic(tmp_path: Path, body: str) -> None:
+    topics = tmp_path / "ai-context" / "topics"
+    topics.mkdir(parents=True)
+    topics.joinpath("desk.md").write_text(
+        "---\n"
+        "id: desk\n"
+        "description: Desk topic\n"
+        "paths: src/cyclopsctl/desk.py\n"
+        "---\n"
+        f"{body}",
+        encoding="utf-8",
+    )
+
+
+def test_compose_agent_prompt_policy_form_keeps_allowlist_only(tmp_path: Path):
+    ai_path = tmp_path / "ai-context.md"
+    ai_path.write_text(
+        "# AI Context\n\n"
+        "## Rules (DO NOT UPDATE)\n\n"
+        "Follow the rules.\n\n"
+        "## Architecture & Data Model\n\n"
+        "SECRET ARCH\n\n"
+        "## Start here\n\n"
+        "Read topics.\n",
+        encoding="utf-8",
+    )
+    composed, _attachment = compose_agent_prompt("# Task ID: 8\n", ai_path)
+
+    assert AI_CONTEXT_SECTION_HEADER in composed
+    assert "## Rules (DO NOT UPDATE)" in composed
+    assert "## Start here" in composed
+    assert "## Architecture & Data Model" not in composed
+    assert "SECRET ARCH" not in composed
+
+
+def test_compose_agent_prompt_legacy_policy_matches_memory_strip(tmp_path: Path):
+    from cyclopsctl.memory import strip_project_memory_section
+
+    ai_path = tmp_path / "ai-context.md"
+    raw = (
+        "# Rules\n\n"
+        "Follow conventions.\n\n"
+        "## Architecture & Data Model\n\n"
+        "Keep this heading.\n\n"
+        "## Project Memory\n\n"
+        "- Old bullet.\n"
+    )
+    ai_path.write_text(raw, encoding="utf-8", newline="\n")
+    body = "# Task ID: 15\n\nImplement task.\n"
+    composed, _attachment = compose_agent_prompt(body, ai_path)
+    stored = ai_path.read_bytes().decode("utf-8")
+    policy = strip_project_memory_section(stored).rstrip()
+    assert f"{AI_CONTEXT_SECTION_HEADER}\n\n{policy}\n\n{PROMPT_SECTION_SEPARATOR}\n\n{body}" == composed
+    assert "## Architecture & Data Model" in composed
+    assert "Old bullet." not in composed
+
+
+def test_compose_agent_prompt_includes_topic_body_once(tmp_path: Path):
+    ai_path = tmp_path / "ai-context.md"
+    ai_path.write_text("# Rules\n\nFollow conventions.\n", encoding="utf-8")
+    handover = "# Task ID: 8\n\nUNIQUE_HANDOVER_MARKER implement desk.\n"
+    topic_body = "Desk owns the pipeline session.\n"
+    _write_desk_topic(tmp_path, topic_body)
+
+    composed, _attachment = compose_agent_prompt(
+        handover,
+        ai_path,
+        topic_ids=["desk", "desk"],
+    )
+
+    topic_heading = "## Topic: desk"
+    assert composed.count(topic_heading) == 1
+    assert composed.count(topic_body.strip()) == 1
+    start = composed.index(topic_heading)
+    end = composed.index(PROMPT_SECTION_SEPARATOR)
+    topic_section = composed[start:end]
+    assert topic_body.strip() in topic_section
+    assert handover not in topic_section
+    assert "UNIQUE_HANDOVER_MARKER" not in topic_section
+    assert "# Attached topics" in composed
+    assert composed.index("# Attached topics") < composed.index(PROMPT_SECTION_SEPARATOR)
+
+
+def test_compose_agent_prompt_omits_topics_and_facts_when_absent(tmp_path: Path):
+    ai_path = tmp_path / "ai-context.md"
+    ai_path.write_text("# Rules\n\nFollow conventions.\n", encoding="utf-8")
+    composed, _attachment = compose_agent_prompt("# Task ID: 8\n", ai_path, topic_ids=[])
+    assert "# Attached topics" not in composed
+    assert "# Project Facts" not in composed
+
+
+def test_compose_agent_prompt_disabled_skips_topics_and_facts(tmp_path: Path):
+    ai_path = tmp_path / "ai-context.md"
+    ai_path.write_text("# Rules\n\n## Start here\n\nGo.\n", encoding="utf-8")
+    _write_desk_topic(tmp_path, "Desk body.\n")
+    message = "Update only this message.\n"
+    composed, _attachment = compose_agent_prompt(
+        message,
+        ai_path,
+        attach_ai_context=False,
+        topic_ids=["desk"],
+        facts_section="# Project Facts\n\n- (always) Keep writes atomic.\n",
+    )
+    assert composed == message
+    assert "# AI Context" not in composed
+    assert "# Attached topics" not in composed
+    assert "# Project Facts" not in composed

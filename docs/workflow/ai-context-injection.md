@@ -6,12 +6,18 @@ The cyclopsctl prepends `ai-context.md` to **implementation** prompts only. Hand
 
 ## Prompt shape
 
-**Implementation** (`compose_agent_prompt(..., attach_ai_context=True)`):
+**Implementation** (`compose_agent_prompt(..., attach_ai_context=True)`). Full rules: `docs/workflow/prompt-composition.md`.
 
 ```
 # AI Context
 
-<ai-context file contents, with the ## Project Memory section omitted>
+<extract_policy output>
+
+# Attached topics
+
+## Topic: <id>
+
+<body>
 
 # Project Facts
 
@@ -21,6 +27,8 @@ The cyclopsctl prepends `ai-context.md` to **implementation** prompts only. Hand
 
 <current-handover body>
 ```
+
+`# Attached topics` is omitted when the task has no topic ids. `# Project Facts` is omitted when no facts are selected. `# AI Context` is the policy extract, not the raw file.
 
 Facts live in `.cyclopsctl/memory/facts.jsonl`. The first run copies existing `## Project Memory` bullets into that file (tagged `imported`) and does not edit `ai-context.md`. Injection keeps facts tagged `always`, facts for the current task and its dependencies, then token overlap with the task title, description, and details. The attachment is capped at 12 facts and 6000 characters. Update agents append with `cyclopsctl memory add` and must not shrink the file. Cyclopsctl also appends facts itself (runtime events, same-agent nudge) — see `docs/workflow/memory-automation.md`.
 
