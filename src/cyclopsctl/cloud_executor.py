@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 from cyclopsctl.config import DEFAULT_RETRY_BACKOFF_SECONDS, CloudConfig
 from cyclopsctl.git_summary import _is_orchestrator_state_line
 from cyclopsctl.state import write_atomic
+from cyclopsctl.tasks.backend import CloudBriefInjection, prepend_cloud_brief_context
 from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR, default_result_path
 from cyclopsctl.tasks.store import TaskStore
 from cyclopsctl.verification import verification_command_from_handover
@@ -689,6 +690,7 @@ def build_brief(
     commit: str | None = None,
     verification_command: str | None = None,
     readme_relpath: str = "README.md",
+    brief_injection: CloudBriefInjection | None = None,
 ) -> str:
     """Assemble the markdown prompt for a cloud agent (no absolute local paths)."""
     root = cloud_paths.project_root.resolve()
@@ -751,6 +753,16 @@ def build_brief(
     text = "\n\n".join(parts).strip() + "\n"
     if root_str in text:
         text = text.replace(root_str, "")
+    if brief_injection is not None:
+        text = prepend_cloud_brief_context(
+            text,
+            project_root=cloud_paths.project_root,
+            tag=tag,
+            task=task,
+            injection=brief_injection,
+        )
+        if root_str in text:
+            text = text.replace(root_str, "")
     return text
 
 
@@ -851,6 +863,7 @@ def build_create_kwargs(
             auto_create_pr=False,
             work_on_current_branch=False,
         ),
+        "setting_sources": [],
     }
     return kwargs
 
@@ -1242,12 +1255,20 @@ def _read_or_rewrite_brief(
     store: TaskStore,
     paths: CloudPaths,
     record: CloudTaskRecord,
+    *,
+    brief_injection: CloudBriefInjection | None = None,
 ) -> str:
     brief_path = paths.project_root / paths.brief_path(task.get("id"))
     if brief_path.is_file():
         return brief_path.read_text(encoding="utf-8")
     commit = record.commit if bool(task.get("needsRepo")) else None
-    brief = build_brief(task, store, paths, commit=commit)
+    brief = build_brief(
+        task,
+        store,
+        paths,
+        commit=commit,
+        brief_injection=brief_injection,
+    )
     write_brief(brief_path, brief)
     return brief
 
@@ -1300,12 +1321,19 @@ def _launch_saved_attempt(
     cloud_options_cls: Callable[..., Any] | None,
     reraise_gone: bool = False,
     stop_requested: StopRequestedFn | None = None,
+    brief_injection: CloudBriefInjection | None = None,
 ) -> CloudOutcome:
     """Create an agent for an already-saved attempt, send the brief, and poll."""
     task_id = task.get("id")
     commit = repo_info.head_sha if repo_info is not None and bool(task.get("needsRepo")) else None
     deadline = started_at + cloud_config.timeout_seconds
-    brief = build_brief(task, store, paths, commit=commit)
+    brief = build_brief(
+        task,
+        store,
+        paths,
+        commit=commit,
+        brief_injection=brief_injection,
+    )
     write_brief(paths.project_root / paths.brief_path(task_id), brief)
 
     def _fail(exc: BaseException) -> CloudOutcome:
@@ -1470,6 +1498,7 @@ def _continue_open_attempt(
     repository_cls: Callable[..., Any] | None,
     cloud_options_cls: Callable[..., Any] | None,
     stop_requested: StopRequestedFn | None = None,
+    brief_injection: CloudBriefInjection | None = None,
 ) -> CloudOutcome | PreconditionFailure:
     started_at = _monotonic_started_at(record, clock)
     if clock() - started_at >= cloud_config.timeout_seconds:
@@ -1529,7 +1558,14 @@ def _continue_open_attempt(
                 backoff_seconds=backoff_seconds,
                 stop_requested=stop_requested,
             )
-        brief = _read_or_rewrite_brief(task, tag, store, paths, record)
+        brief = _read_or_rewrite_brief(
+            task,
+            tag,
+            store,
+            paths,
+            record,
+            brief_injection=brief_injection,
+        )
         sent = call_with_retry(
             lambda: sdk.send(agent, brief),
             deadline=deadline,
@@ -1581,6 +1617,7 @@ def _continue_open_attempt(
         cloud_options_cls=cloud_options_cls,
         reraise_gone=True,
         stop_requested=stop_requested,
+        brief_injection=brief_injection,
     )
 
 
@@ -1601,6 +1638,7 @@ def run_cloud_attempt(
     repository_cls: Callable[..., Any] | None = None,
     cloud_options_cls: Callable[..., Any] | None = None,
     stop_requested: StopRequestedFn | None = None,
+    brief_injection: CloudBriefInjection | None = None,
 ) -> CloudOutcome:
     """Start a fresh cloud attempt and poll it. Does not change task status.
 
@@ -1631,6 +1669,7 @@ def run_cloud_attempt(
         repository_cls=repository_cls,
         cloud_options_cls=cloud_options_cls,
         stop_requested=stop_requested,
+        brief_injection=brief_injection,
     )
 
 
@@ -1651,6 +1690,7 @@ def execute_cloud_task(
     repository_cls: Callable[..., Any] | None = None,
     cloud_options_cls: Callable[..., Any] | None = None,
     stop_requested: StopRequestedFn | None = None,
+    brief_injection: CloudBriefInjection | None = None,
 ) -> CloudOutcome | PreconditionFailure:
     """Reattach an open cloud attempt, or start one after preconditions pass.
 
@@ -1683,6 +1723,7 @@ def execute_cloud_task(
                 repository_cls=repository_cls,
                 cloud_options_cls=cloud_options_cls,
                 stop_requested=stop_requested,
+                brief_injection=brief_injection,
             )
         except KeyboardInterrupt:
             raise
@@ -1716,6 +1757,7 @@ def execute_cloud_task(
         repository_cls=repository_cls,
         cloud_options_cls=cloud_options_cls,
         stop_requested=stop_requested,
+        brief_injection=brief_injection,
     )
 
 

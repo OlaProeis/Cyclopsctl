@@ -1,6 +1,6 @@
 # Cloud executor brief assembly
 
-Markdown prompt written to `.cyclopsctl/cloud/briefs/<tag>/<task-id>.md` before a cloud agent run. Built from the task record and done cloud dependency results only — no SDK calls in this step.
+Markdown prompt written to `.cyclopsctl/cloud/briefs/<tag>/<task-id>.md` before a cloud agent run. Built from the task record and done cloud dependency results; optional **context injection** prepends policy, topic bodies, and facts for live cloud cycles (see `cloud-brief-context-injection.md`). No SDK calls in this assembly step.
 
 ## API
 
@@ -8,7 +8,7 @@ Markdown prompt written to `.cyclopsctl/cloud/briefs/<tag>/<task-id>.md` before 
 
 | Function | Role |
 |----------|------|
-| `build_brief(task, store, cloud_paths, *, commit=None, verification_command=None, readme_relpath="README.md")` | Assemble brief text |
+| `build_brief(task, store, cloud_paths, *, commit=None, verification_command=None, readme_relpath="README.md", brief_injection=None)` | Assemble brief text; optional `CloudBriefInjection` prepends ai-context blocks |
 | `write_brief(path, text)` | Atomic write (same pattern as `write_result`) |
 
 `task` is the in-memory task dict (include `needsRepo` and cloud fields as you intend the brief to reflect; store normalization during save can strip `needsRepo` when `executor` is unset).
