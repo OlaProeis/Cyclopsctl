@@ -85,6 +85,17 @@ class MemoryConfig:
     nudge_min_complexity: int = DEFAULT_MEMORY_NUDGE_MIN_COMPLEXITY
     # Record runtime observations (budget breaches, drops, fallbacks) as facts.
     auto_runtime_facts: bool = True
+    # Allowlisted ai-context.md body size; doctor warns above this (text still sent).
+    policy_max_chars: int = 8000
+    # One topic file cap (frontmatter included); over this the file is not inlined.
+    topic_max_chars: int = 4000
+    # How many matching topics a task receives.
+    topics_per_task: int = 2
+    # Sum of inlined topic bodies attached to a task.
+    topics_max_chars: int = 8000
+    # End-of-run context review: auto | always | off (always behaves as auto).
+    review: str = "auto"
+    review_timeout_seconds: int = 600
 
 
 def _parse_strict_bool(key: str, raw: Any) -> bool:
@@ -111,7 +122,17 @@ def parse_memory_config(
     if section_raw is not None and not isinstance(section_raw, dict):
         raise ConfigError("memory section must be a TOML table")
     section: Mapping[str, Any] = section_raw or {}
-    allowed = {"nudge", "nudge_min_complexity", "auto_runtime_facts"}
+    allowed = {
+        "nudge",
+        "nudge_min_complexity",
+        "auto_runtime_facts",
+        "policy_max_chars",
+        "topic_max_chars",
+        "topics_per_task",
+        "topics_max_chars",
+        "review",
+        "review_timeout_seconds",
+    }
     unknown = sorted(set(section) - allowed)
     if unknown:
         raise ConfigError(
@@ -147,10 +168,67 @@ def parse_memory_config(
             raise ConfigError(
                 f"memory.nudge_min_complexity must be between 1 and 10 (got: {nudge_min_complexity})"
             )
+
+    def _parse_memory_int_at_least_one(field: str, raw: Any, default: int) -> int:
+        if raw is None:
+            return default
+        key = f"memory.{field}"
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{key} must be an integer >= 1 (got: {raw!r})") from exc
+        if value < 1:
+            raise ConfigError(f"{key} must be at least 1 (got: {value})")
+        return value
+
+    policy_max_chars = _parse_memory_int_at_least_one(
+        "policy_max_chars", _pick_key("policy_max_chars"), defaults.policy_max_chars
+    )
+    topic_max_chars = _parse_memory_int_at_least_one(
+        "topic_max_chars", _pick_key("topic_max_chars"), defaults.topic_max_chars
+    )
+    topics_max_chars = _parse_memory_int_at_least_one(
+        "topics_max_chars", _pick_key("topics_max_chars"), defaults.topics_max_chars
+    )
+    review_timeout_seconds = _parse_memory_int_at_least_one(
+        "review_timeout_seconds",
+        _pick_key("review_timeout_seconds"),
+        defaults.review_timeout_seconds,
+    )
+    topics_raw = _pick_key("topics_per_task")
+    if topics_raw is None:
+        topics_per_task = defaults.topics_per_task
+    else:
+        try:
+            topics_per_task = int(topics_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"memory.topics_per_task must be an integer 1-5 (got: {topics_raw!r})"
+            ) from exc
+        if not 1 <= topics_per_task <= 5:
+            raise ConfigError(
+                f"memory.topics_per_task must be between 1 and 5 (got: {topics_per_task})"
+            )
+    review_raw = _pick_key("review")
+    if review_raw is None:
+        review = defaults.review
+    else:
+        if not isinstance(review_raw, str):
+            raise ConfigError(f"memory.review must be auto, always, or off (got: {review_raw!r})")
+        review = review_raw.strip().lower()
+        if review not in {"auto", "always", "off"}:
+            raise ConfigError(f"memory.review must be auto, always, or off (got: {review_raw!r})")
+
     return MemoryConfig(
         nudge=nudge,
         nudge_min_complexity=nudge_min_complexity,
         auto_runtime_facts=auto_runtime_facts,
+        policy_max_chars=policy_max_chars,
+        topic_max_chars=topic_max_chars,
+        topics_per_task=topics_per_task,
+        topics_max_chars=topics_max_chars,
+        review=review,
+        review_timeout_seconds=review_timeout_seconds,
     )
 
 

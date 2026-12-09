@@ -21,11 +21,33 @@ Because `select_facts` prefers `source_task` matches, these facts appear automat
 
 ## Configuration
 
+`MemoryConfig` in `config.py` is loaded from `[memory]` in `cyclopsctl.toml` (and from `cyclopsctl.toml.example` as commented defaults). Unknown keys or wrong types fail at config load.
+
+| Key | Default | Validation | Role |
+|-----|---------|------------|------|
+| `nudge` | `true` | boolean | Same-agent fact follow-up after update when no fact was added |
+| `nudge_min_complexity` | `5` | int 1–10 | Minimum complexity score before a nudge runs |
+| `auto_runtime_facts` | `true` | boolean | Orchestrator runtime observations appended to `facts.jsonl` |
+| `policy_max_chars` | `8000` | int ≥ 1 | Allowlisted `ai-context.md` body; doctor warns above this (text still sent) |
+| `topic_max_chars` | `4000` | int ≥ 1 | Per-topic file cap (frontmatter included); over limit, file is not inlined |
+| `topics_per_task` | `2` | int 1–5 | How many matching topics a task may receive |
+| `topics_max_chars` | `8000` | int ≥ 1 | Sum cap for inlined topic bodies on one task |
+| `review` | `"auto"` | `auto` / `always` / `off` | End-of-run context review agent (see context PRD) |
+| `review_timeout_seconds` | `600` | int ≥ 1 | Wall clock for that review agent |
+
+The six keys after `auto_runtime_facts` are parsed and validated today; topic selection, doctor policy sizing, and the review loop consume them in later tasks (`docs/prd-context.md`).
+
 ```toml
 [memory]
 nudge = true
 nudge_min_complexity = 5
 auto_runtime_facts = true
+policy_max_chars = 8000
+topic_max_chars = 4000
+topics_per_task = 2
+topics_max_chars = 8000
+review = "auto"
+review_timeout_seconds = 600
 ```
 
 ## Deduplication
@@ -58,5 +80,6 @@ cyclopsctl memory list --tag runtime   # runtime-generated facts only
 
 ## Tests
 
-- `tests/test_auto_memory.py` — config, dedup, runtime facts, nudge sent/skipped/failure, CLI filters
+- `tests/test_auto_memory.py` — original `[memory]` keys, dedup, runtime facts, nudge sent/skipped/failure, CLI filters
+- `tests/test_config.py` — defaults and validation for `policy_max_chars`, topic caps, `review`, `review_timeout_seconds`
 - `tests/test_memory.py` — fact store, selection, import

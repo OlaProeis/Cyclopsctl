@@ -194,10 +194,26 @@ strict_handover = false
 #                         same-agent follow-up asking for 1-3 durable facts
 #   auto_runtime_facts:   record budget breaches, run drops, model fallbacks and
 #                         handover-restore violations as facts automatically
+#   policy_max_chars:     allowlisted ai-context.md; over this, doctor warns (text
+#                         is still sent)
+#   topic_max_chars:      one topic file, frontmatter included; over this, the file
+#                         is not inlined
+#   topics_per_task:      how many matching topics a task receives
+#   topics_max_chars:     sum of the inlined topic bodies
+#   review:               auto starts the review agent only when the mechanical check
+#                         has findings; off prints findings and starts no agent;
+#                         always is accepted and behaves as auto
+#   review_timeout_seconds: wall clock for the end-of-run context review agent
 # [memory]
 # nudge = true
 # nudge_min_complexity = 5
 # auto_runtime_facts = true
+# policy_max_chars = 8000
+# topic_max_chars = 4000
+# topics_per_task = 2
+# topics_max_chars = 8000
+# review = "auto"
+# review_timeout_seconds = 600
 
 # Durable logs (optional). Everything under .cyclopsctl/logs/ by default:
 #   cycles.jsonl     one JSON record per cycle start/completion/warning/error

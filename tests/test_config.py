@@ -13,6 +13,7 @@ from cyclopsctl.config import (
     CloudConfig,
     ConfigError,
     DeskConfig,
+    MemoryConfig,
     PhasesRunConfig,
     build_doctor_config,
     build_run_config,
@@ -24,6 +25,7 @@ from cyclopsctl.config import (
     parse_cloud_config,
     parse_desk_config,
     parse_git_config,
+    parse_memory_config,
     parse_parallel_config,
     parse_phases_run_config,
     GitConfig,
@@ -57,6 +59,54 @@ def _base_cli(root: Path) -> dict:
         "current_handover": root / "current-handover-prompt.md",
         "update_handover": root / "update-handover-prompt.md",
     }
+
+
+def test_memory_config_new_keys_default_when_absent():
+    cfg = parse_memory_config({}, {})
+    assert cfg == MemoryConfig()
+    assert cfg.policy_max_chars == 8000
+    assert cfg.topic_max_chars == 4000
+    assert cfg.topics_per_task == 2
+    assert cfg.topics_max_chars == 8000
+    assert cfg.review == "auto"
+    assert cfg.review_timeout_seconds == 600
+
+
+def test_memory_config_new_keys_load_from_toml():
+    cfg = parse_memory_config(
+        {},
+        {
+            "memory": {
+                "policy_max_chars": 9000,
+                "topic_max_chars": 3000,
+                "topics_per_task": 5,
+                "topics_max_chars": 7000,
+                "review": "off",
+                "review_timeout_seconds": 120,
+            }
+        },
+    )
+    assert cfg.policy_max_chars == 9000
+    assert cfg.topic_max_chars == 3000
+    assert cfg.topics_per_task == 5
+    assert cfg.topics_max_chars == 7000
+    assert cfg.review == "off"
+    assert cfg.review_timeout_seconds == 120
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        {"policy_max_chars": "big"},
+        {"topics_per_task": 0},
+        {"topics_per_task": 6},
+        {"review": "bad"},
+        {"review_timeout_seconds": 0},
+    ],
+)
+def test_memory_config_rejects_invalid_new_keys(section: dict):
+    with pytest.raises(ConfigError):
+        parse_memory_config({}, {"memory": section})
 
 
 def test_build_run_config_valid_cli(project_tree: Path):
