@@ -12,7 +12,7 @@ The same policy appears in every shipped update handover template:
 | `src/cyclopsctl/templates/update-handover-prompt.md` | Short template copied at init |
 | `src/cyclopsctl/templates/workflow-update-handover-prompt.md` | PRD-aware generation (`{{PROJECT_ROOT}}`, `{{TEST_CMD}}`) |
 
-Each template includes **Cyclopsctl owns status and commits**: do not run `cyclopsctl tasks set-status` or `git commit`. Final checks confirm the agent did not run those commands.
+Each template includes **Cyclopsctl owns status and commits**: do not run `cyclopsctl tasks set-status` or `git commit`. Step 1 also documents topic editing beside `memory add` (`ai-context/topics/<id>.md`, at most one new topic, no topic index edits in `ai-context.md`) so hand-run updates match cyclopsctl’s `## Topics for this task` block (`update-phase-topics.md`). Final checks confirm the agent did not run those commands.
 
 ## Implementation-phase prompt
 

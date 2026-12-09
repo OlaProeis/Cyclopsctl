@@ -24,6 +24,14 @@ cyclopsctl memory add --text "<durable fact>" --tag <area> --task-id <current-ta
 - Add at most a few facts (new modules, patterns, gotchas).
 - Use tag `always` only for facts every task needs.
 - Facts are not the changelog. `CHANGELOG.md` is the next step.
+- Add a fact only for a gotcha that is not already a sentence in an attached topic.
+
+**Topics** (`ai-context/topics/`):
+
+- Edit `ai-context/topics/<id>.md` only to fix a sentence this task made false.
+- Create at most one new topic, and only for a stable area no current topic's paths cover.
+- A topic is not a copy of the doc you just wrote. One line may name the doc path.
+- Do not edit the topic index in `ai-context.md`. Cyclopsctl rewrites it after this step.
 - Never edit Rules (DO NOT UPDATE), Implementation Phase Rules, or Update Phase Rules.
 
 ## 2. Changelog and README

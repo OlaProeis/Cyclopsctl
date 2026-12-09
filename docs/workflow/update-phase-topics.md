@@ -22,6 +22,15 @@ When `topics` is unset, empty, or unreadable, the id line is: `No topic was atta
 
 The bullet list matches the context PRD: at most one new topic, no topic index edits in `ai-context.md`, no changes to Rules / Implementation Phase Rules / Update Phase Rules.
 
+## Hand-run updates (templates)
+
+Cyclopsctl-driven cycles inject that guidance via `compose_update_phase_message`. The same rules also live in step 1 of both update-handover **source** templates so a manual update phase matches automation:
+
+- `src/cyclopsctl/templates/update-handover-prompt.md`
+- `src/cyclopsctl/templates/workflow-update-handover-prompt.md`
+
+Wording aligns with `_UPDATE_TOPICS_GUIDANCE` in `loop.py`. Workflow generation copies the PRD-aware template into project `update-handover-prompt.md`; refresh stale copies via `workflow-refresh.md`. Golden output: `tests/fixtures/workflow_gen/expected/python-update-handover-prompt.md`.
+
 ## Wiring
 
 - **Update:** `loop._run_single_cycle` reads `config.update_handover_text()`, calls `compose_update_phase_message(..., _stored_topic_ids(config, selected_task))`, and sends the result through `_agent_prompt(..., attach_ai_context=False)` so policy, bodies, and facts are not duplicated.
