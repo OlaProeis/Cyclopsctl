@@ -7,9 +7,22 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from cyclopsctl.prompt import is_policy_form
 from cyclopsctl.tasks.paths import paths_overlap
 
 TOPIC_ID_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+TOPIC_INDEX_START = "<!-- cyclopsctl:topic-index -->"
+TOPIC_INDEX_END = "<!-- /cyclopsctl:topic-index -->"
+_TOPIC_INDEX_BLOCK_RE = re.compile(
+    rf"{re.escape(TOPIC_INDEX_START)}.*?{re.escape(TOPIC_INDEX_END)}",
+    re.DOTALL,
+)
+_TOPIC_INDEX_READ_RE = re.compile(
+    rf"{re.escape(TOPIC_INDEX_START)}\n?(.*?){re.escape(TOPIC_INDEX_END)}",
+    re.DOTALL,
+)
+_CONVENTIONS_HEADING_RE = re.compile(r"^## Conventions\s*$", re.MULTILINE)
 
 _KNOWN_FRONTMATTER_KEYS = frozenset({"id", "description", "paths", "tags"})
 
@@ -187,6 +200,76 @@ def load_all_topics(topics_dir: Path) -> list[TopicFile]:
     for path in sorted(topics_dir.glob("*.md")):
         results.append(load_topic(path))
     return results
+
+
+def read_topic_index(text: str) -> str | None:
+    """Return inner lines between topic-index markers, or ``None`` when absent."""
+    match = _TOPIC_INDEX_READ_RE.search(text)
+    if match is None:
+        return None
+    inner = match.group(1)
+    if inner.endswith("\n"):
+        inner = inner[:-1]
+    return inner
+
+
+def _format_topic_index_line(topic: TopicFile) -> str:
+    paths_part = ", ".join(f"`{path}`" for path in topic.paths)
+    return f"- `{topic.id}` — {topic.description}. Paths: {paths_part}"
+
+
+def generate_topic_index_block(topics: list[TopicFile]) -> str:
+    """Build the full topic-index HTML comment block from topic frontmatter."""
+    valid = sorted(
+        (topic for topic in topics if topic.error is None),
+        key=lambda topic: topic.id,
+    )
+    inner_lines = [_format_topic_index_line(topic) for topic in valid]
+    if inner_lines:
+        inner = "\n".join(inner_lines)
+        return f"{TOPIC_INDEX_START}\n{inner}\n{TOPIC_INDEX_END}"
+    return f"{TOPIC_INDEX_START}\n{TOPIC_INDEX_END}"
+
+
+def write_topic_index(text: str, valid_topics: list[TopicFile]) -> str:
+    """Replace or insert the topic-index block in ``ai-context`` markdown text."""
+    block = generate_topic_index_block(valid_topics)
+    if _TOPIC_INDEX_BLOCK_RE.search(text):
+        return _TOPIC_INDEX_BLOCK_RE.sub(block, text, count=1)
+    if not is_policy_form(text):
+        return text
+    return _insert_topic_index_after_conventions(text, block)
+
+
+def rewrite_topic_index_file(ai_context_path: Path, topics_dir: Path) -> bool:
+    """Regenerate the topic-index block on disk when content would change."""
+    if not ai_context_path.is_file():
+        return False
+    original = ai_context_path.read_text(encoding="utf-8")
+    topics = load_all_topics(topics_dir)
+    updated = write_topic_index(original, topics)
+    if updated == original:
+        return False
+    ai_context_path.write_text(updated, encoding="utf-8")
+    return True
+
+
+def _insert_topic_index_after_conventions(text: str, block: str) -> str:
+    match = _CONVENTIONS_HEADING_RE.search(text)
+    if match is None:
+        stripped = text.rstrip("\n")
+        suffix = "\n" if stripped else ""
+        return f"{stripped}{suffix}\n\n{block}\n"
+    section_start = match.end()
+    rest = text[section_start:]
+    next_heading = re.search(r"^## .+$", rest, re.MULTILINE)
+    if next_heading is None:
+        stripped = text.rstrip("\n")
+        return f"{stripped}\n\n{block}\n"
+    insert_at = section_start + next_heading.start()
+    before = text[:insert_at].rstrip("\n")
+    after = text[insert_at:]
+    return f"{before}\n\n{block}\n\n{after}"
 
 
 def resolve_topics(

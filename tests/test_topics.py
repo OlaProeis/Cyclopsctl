@@ -8,10 +8,17 @@ from pathlib import Path
 import pytest
 
 from cyclopsctl.topics import (
+    TOPIC_INDEX_END,
+    TOPIC_INDEX_START,
+    TopicFile,
+    generate_topic_index_block,
     load_all_topics,
     load_topic,
     parse_topic_frontmatter,
+    read_topic_index,
+    rewrite_topic_index_file,
     resolve_topics,
+    write_topic_index,
 )
 
 _WELL_FORMED = """\
@@ -484,6 +491,175 @@ Body
     )
     assert selected == ["good"]
     assert "broken" in dropped
+
+
+def _topic_file(
+    topic_id: str,
+    description: str,
+    paths: list[str],
+    *,
+    error: str | None = None,
+) -> TopicFile:
+    return TopicFile(
+        id=topic_id,
+        description=description,
+        paths=paths,
+        tags=[],
+        body="",
+        char_count=0,
+        error=error,
+    )
+
+
+def test_read_topic_index_returns_inner_content_when_markers_present() -> None:
+    text = "\n".join(
+        [
+            "# AI Context",
+            TOPIC_INDEX_START,
+            "- `desk` — Desk queue. Paths: `src/a.py`",
+            TOPIC_INDEX_END,
+        ]
+    )
+    assert read_topic_index(text) == "- `desk` — Desk queue. Paths: `src/a.py`"
+
+
+def test_read_topic_index_returns_none_when_markers_absent() -> None:
+    assert read_topic_index("# AI Context\n\nNo markers.\n") is None
+
+
+def test_generate_topic_index_block_matches_documented_format() -> None:
+    topics = [
+        _topic_file("beta", "Beta module", ["src/b.py"]),
+        _topic_file("alpha", "Alpha module", ["src/a.py", "src/c.py"]),
+        _topic_file("bad", "Broken", [], error="invalid"),
+    ]
+    block = generate_topic_index_block(topics)
+    assert block == "\n".join(
+        [
+            TOPIC_INDEX_START,
+            "- `alpha` — Alpha module. Paths: `src/a.py`, `src/c.py`",
+            "- `beta` — Beta module. Paths: `src/b.py`",
+            TOPIC_INDEX_END,
+        ]
+    )
+
+
+def _minimal_policy_form(*, conventions_body: str = "modularity", include_markers: bool = False) -> str:
+    lines = [
+        "# AI Context",
+        "",
+        "## Start here",
+        "",
+        "topic one",
+        "",
+        "## Conventions",
+        "",
+        conventions_body,
+        "",
+        "## Tech Stack",
+        "",
+        "Python",
+        "",
+    ]
+    if include_markers:
+        stack_idx = lines.index("## Tech Stack")
+        lines[stack_idx:stack_idx] = [
+            TOPIC_INDEX_START,
+            "- old line",
+            TOPIC_INDEX_END,
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def test_write_topic_index_replaces_existing_markers_on_policy_form() -> None:
+    text = _minimal_policy_form(include_markers=True)
+    topics = [_topic_file("desk", "Desk queue", ["src/desk.py"])]
+    out = write_topic_index(text, topics)
+    assert "- old line" not in out
+    assert "- `desk` — Desk queue. Paths: `src/desk.py`" in out
+    assert read_topic_index(out) == "- `desk` — Desk queue. Paths: `src/desk.py`"
+
+
+def test_write_topic_index_inserts_after_conventions_when_markers_missing() -> None:
+    text = _minimal_policy_form()
+    topics = [_topic_file("loop", "Run loop", ["src/loop.py"])]
+    out = write_topic_index(text, topics)
+    conv_idx = out.index("## Conventions")
+    stack_idx = out.index("## Tech Stack")
+    between = out[conv_idx:stack_idx]
+    assert TOPIC_INDEX_START in between
+    assert "- `loop` — Run loop. Paths: `src/loop.py`" in between
+
+
+def test_write_topic_index_appends_at_end_when_no_conventions_heading() -> None:
+    text = "\n".join(
+        [
+            "# AI Context",
+            "",
+            "## Start here",
+            "",
+            "only start",
+            "",
+        ]
+    )
+    topics = [_topic_file("solo", "Solo topic", ["src/solo.py"])]
+    out = write_topic_index(text, topics)
+    assert out.endswith(
+        "\n".join(
+            [
+                TOPIC_INDEX_START,
+                "- `solo` — Solo topic. Paths: `src/solo.py`",
+                TOPIC_INDEX_END,
+                "",
+            ]
+        )
+    )
+
+
+def test_write_topic_index_leaves_old_form_unchanged_without_markers() -> None:
+    text = "\n".join(
+        [
+            "# AI Context",
+            "",
+            "## Conventions",
+            "",
+            "legacy",
+            "",
+        ]
+    )
+    topics = [_topic_file("x", "X", ["src/x.py"])]
+    assert write_topic_index(text, topics) == text
+
+
+def test_rewrite_topic_index_file_writes_when_changed(tmp_path: Path) -> None:
+    ai_context = tmp_path / "ai-context.md"
+    ai_context.write_text(_minimal_policy_form(), encoding="utf-8")
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(topics_dir, "alpha", description="Alpha", paths=["src/a.py"])
+    assert rewrite_topic_index_file(ai_context, topics_dir) is True
+    assert "- `alpha` — Alpha. Paths: `src/a.py`" in ai_context.read_text(encoding="utf-8")
+
+
+def test_rewrite_topic_index_file_false_when_unchanged(tmp_path: Path) -> None:
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    _write_topic(topics_dir, "alpha", description="Alpha", paths=["src/a.py"])
+    text = write_topic_index(
+        _minimal_policy_form(),
+        [load_topic(topics_dir / "alpha.md")],
+    )
+    ai_context = tmp_path / "ai-context.md"
+    ai_context.write_text(text, encoding="utf-8")
+    assert rewrite_topic_index_file(ai_context, topics_dir) is False
+
+
+def test_rewrite_topic_index_file_false_when_file_missing(tmp_path: Path) -> None:
+    ai_context = tmp_path / "missing.md"
+    topics_dir = tmp_path / "topics"
+    topics_dir.mkdir()
+    assert rewrite_topic_index_file(ai_context, topics_dir) is False
 
 
 def test_resolve_logs_when_topics_attached_or_dropped(
