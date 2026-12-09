@@ -27,7 +27,9 @@ Denied paths are omitted from both the stage list and the breach list:
 
 ## Allowlist when `paths` is non-empty
 
-A changed path may be staged when it equals a task path or sits under one (`src` allows `src/app.py`; a sibling file does not), or when it is under `docs/`, or when it is exactly `ai-context.md`, `CHANGELOG.md`, or `README.md`, or when it is a companion lockfile of a manifest in the list. Anything else is a breach. A breach does not widen this list. The local cycle asks once for the extra file to be moved back, or reopens the done dependency that owns it (`path-breach-repair.md`).
+A changed path may be staged when it equals a task path or sits under one (`src` allows `src/app.py`; a sibling file does not), or when it is under `docs/`, or when it is exactly `ai-context.md`, `CHANGELOG.md`, or `README.md`, or when it matches `ai-context/topics/<id>.md` with `<id>` satisfying `topics.TOPIC_ID_PATTERN` (lowercase alphanumeric segments separated by hyphens), or when it is a companion lockfile of a manifest in the list. Any other path under `ai-context/` (for example `ai-context/notes.md` or `ai-context/index.md`) is a breach when not on the task list. A breach does not widen this list. The local cycle asks once for the extra file to be moved back, or reopens the done dependency that owns it (`path-breach-repair.md`).
+
+`_is_bookkeeping` encodes the topic path rule via `_is_ai_context_topic_bookkeeping`. Update-phase agents write topic files on the main checkout; implementation agents must not edit them.
 
 When `paths` is missing or empty, every changed path outside the denylist is staged and nothing is a breach.
 
