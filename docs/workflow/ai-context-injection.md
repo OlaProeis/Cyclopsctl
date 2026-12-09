@@ -74,7 +74,7 @@ After handover verification each cycle, `verify_ai_context_after_update()` (`src
 |-----------|---------|
 | File missing after update (existed before, or `--require-ai-context`) | Fail (`AiContextVerificationError`) |
 | Protected sections missing (`Rules (DO NOT UPDATE)`, `Implementation Phase Rules`, `Update Phase Rules`) | Fail |
-| Destructive shrink (≥40% fewer lines when prior size ≥80 lines) | Fail |
+| Destructive shrink (≥40% fewer lines when prior size ≥80 lines) | Fail — for policy-form files, counts use `extract_policy` line totals, not whole-file size; see `docs/workflow/ai-context-post-update-verify.md` |
 | Soft max exceeded (~1000 lines) | Warn only |
 
 ## Errors

@@ -38,6 +38,61 @@ _MINIMAL_AI_CONTEXT = """\
 """
 
 
+def _policy_form_ai_context(*, include_where_things_live: bool = True) -> str:
+    convention_pad = "\n".join(f"- convention bullet {i}" for i in range(75))
+    parts = [
+        "# AI Context",
+        "",
+        "## Rules (DO NOT UPDATE)",
+        "- rule one",
+        "",
+        "## Implementation Phase Rules",
+        "- implement only",
+        "",
+        "## Update Phase Rules",
+        "- update only",
+        "",
+        "## Conventions",
+        convention_pad,
+        "",
+        "## Architecture & Data Model",
+        "ARCH ONLY NOT IN POLICY",
+        "",
+    ]
+    if include_where_things_live:
+        parts.extend(
+            [
+                "## Where Things Live",
+                "WHERE ONLY NOT IN POLICY",
+                "",
+            ]
+        )
+    parts.extend(
+        [
+            "## Start here",
+            "- topic ref",
+            "",
+        ]
+    )
+    return "\n".join(parts) + "\n"
+
+
+def _without_h2_section(text: str, heading: str) -> str:
+    needle = f"## {heading}"
+    lines = text.splitlines()
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        if lines[index].strip() == needle:
+            index += 1
+            while index < len(lines) and not lines[index].startswith("## "):
+                index += 1
+            continue
+        out.append(lines[index])
+        index += 1
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
 def _snap(
     *,
     task_id: int | None = 8,
@@ -376,6 +431,58 @@ def test_verify_ai_context_fails_when_file_deleted(tmp_path: Path):
 
     with pytest.raises(AiContextVerificationError, match="missing or unreadable"):
         verify_ai_context_after_update(before)
+
+
+def test_verify_ai_context_policy_form_deleting_where_things_live_passes(
+    tmp_path: Path,
+):
+    path = tmp_path / "ai-context.md"
+    before_text = _policy_form_ai_context(include_where_things_live=True)
+    path.write_text(before_text, encoding="utf-8")
+    before = capture_ai_context_snapshot(path)
+
+    after_text = _without_h2_section(before_text, "Where Things Live")
+    path.write_text(after_text, encoding="utf-8")
+
+    result = verify_ai_context_after_update(before)
+    assert result.warnings == ()
+
+
+def test_verify_ai_context_policy_form_deleting_implementation_rules_fails(
+    tmp_path: Path,
+):
+    path = tmp_path / "ai-context.md"
+    before_text = _policy_form_ai_context()
+    path.write_text(before_text, encoding="utf-8")
+    before = capture_ai_context_snapshot(path)
+
+    after_text = _without_h2_section(before_text, "Implementation Phase Rules")
+    path.write_text(after_text, encoding="utf-8")
+
+    with pytest.raises(AiContextVerificationError, match="protected section"):
+        verify_ai_context_after_update(before)
+
+
+def test_verify_ai_context_policy_form_dropping_excluded_section_not_shrink_fail(
+    tmp_path: Path,
+):
+    """Whole-file line count can fall ≥40% when only non-policy sections go away."""
+    path = tmp_path / "ai-context.md"
+    arch_pad = "\n".join(f"- arch-only line {i}" for i in range(120))
+    before_text = _policy_form_ai_context()
+    before_text = before_text.replace(
+        "ARCH ONLY NOT IN POLICY",
+        arch_pad,
+    )
+    path.write_text(before_text, encoding="utf-8")
+    before = capture_ai_context_snapshot(path)
+    assert before.line_count >= 80
+
+    after_text = _without_h2_section(before_text, "Architecture & Data Model")
+    path.write_text(after_text, encoding="utf-8")
+
+    result = verify_ai_context_after_update(before)
+    assert result.warnings == ()
 
 
 def test_verify_ai_context_warns_when_over_soft_max(tmp_path: Path):

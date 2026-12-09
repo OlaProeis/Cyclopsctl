@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cyclopsctl.prompt import HandoverSnapshot, PromptError, snapshot_handover
+from cyclopsctl.prompt import (
+    HandoverSnapshot,
+    PromptError,
+    extract_policy,
+    is_policy_form,
+    snapshot_handover,
+)
 from cyclopsctl.task_selection import TaskSelectionError
 from cyclopsctl.tasks.cli import TasksCliError
 from cyclopsctl.tasks.types import NextTaskLookup
@@ -234,6 +240,20 @@ def _missing_protected_markers(raw: str) -> list[str]:
     return [marker for marker in AI_CONTEXT_PROTECTED_MARKERS if marker not in raw]
 
 
+def _shrink_check_line_counts(
+    before: AiContextSnapshot,
+    after_raw: str,
+    after_whole_line_count: int,
+) -> tuple[int, int]:
+    """Line counts used for the 40% shrink guard (policy-form uses extract_policy)."""
+    if not before.missing and is_policy_form(before.raw):
+        return (
+            _ai_context_line_count(extract_policy(before.raw, -1)),
+            _ai_context_line_count(extract_policy(after_raw, -1)),
+        )
+    return before.line_count, after_whole_line_count
+
+
 def verify_ai_context_after_update(
     before: AiContextSnapshot,
     *,
@@ -266,6 +286,9 @@ def verify_ai_context_after_update(
         ) from exc
 
     after_lines = _ai_context_line_count(raw)
+    before_shrink_lines, after_shrink_lines = _shrink_check_line_counts(
+        before, raw, after_lines
+    )
     missing = _missing_protected_markers(raw)
     if missing:
         raise AiContextVerificationError(
@@ -276,12 +299,13 @@ def verify_ai_context_after_update(
 
     if (
         not before.missing
-        and before.line_count >= AI_CONTEXT_SHRINK_MIN_PRIOR_LINES
-        and after_lines < before.line_count * (1.0 - AI_CONTEXT_SHRINK_RATIO)
+        and before_shrink_lines >= AI_CONTEXT_SHRINK_MIN_PRIOR_LINES
+        and after_shrink_lines
+        < before_shrink_lines * (1.0 - AI_CONTEXT_SHRINK_RATIO)
     ):
         raise AiContextVerificationError(
             "ai-context shrank destructively after update "
-            f"(before={before.line_count} lines, after={after_lines} lines, "
+            f"(before={before_shrink_lines} lines, after={after_shrink_lines} lines, "
             f"path={path}). Whole-project memory must not be rewritten for "
             "the current phase alone."
         )
