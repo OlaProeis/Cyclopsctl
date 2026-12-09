@@ -369,6 +369,59 @@ def test_cli_list_shows_phase_in_table_and_json(project_root: Path, capsys):
     assert "phase" not in by_id["8"]
 
 
+def test_cli_show_includes_topics_when_set(project_root: Path, capsys):
+    task = _sample_task(12, title="Topics show")
+    task["topics"] = ["desk", "phases"]
+    _seed_tasks(project_root, [task])
+
+    code = main(
+        [
+            "tasks",
+            "show",
+            "12",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "topics: desk, phases" in captured.out
+    assert captured.out.count("topics:") == 1
+
+    code = main(
+        [
+            "tasks",
+            "show",
+            "12",
+            "--format",
+            "json",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert payload["task"]["topics"] == ["desk", "phases"]
+
+
+def test_cli_show_omits_topics_line_when_unset(project_root: Path, capsys):
+    _seed_tasks(project_root, [_sample_task(13, title="No topics")])
+
+    code = main(
+        [
+            "tasks",
+            "show",
+            "13",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "topics:" not in captured.out
+
+
 def test_cli_show_includes_phase_when_set(project_root: Path, capsys):
     _seed_tasks(
         project_root,

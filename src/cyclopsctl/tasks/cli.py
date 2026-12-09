@@ -344,6 +344,8 @@ def _show_task_record(task: dict[str, Any]) -> dict[str, Any]:
     deps = payload.get("dependencies")
     if isinstance(deps, list):
         payload["dependencies"] = [str(dep) for dep in deps]
+    if "topics" not in payload:
+        payload["topics"] = None
     return payload
 
 
@@ -838,7 +840,20 @@ def format_next_plain(lookup: NextTaskLookup) -> str:
     return f"Next task: {task.task_id} — {task.title} [{task.status}]"
 
 
-def format_show_plain(detail: TaskShowDetail) -> str:
+def _format_topics_line(task_record: dict[str, Any] | None) -> str | None:
+    if task_record is None:
+        return None
+    topics_raw = task_record.get("topics")
+    if not isinstance(topics_raw, list) or not topics_raw:
+        return None
+    return f"topics: {', '.join(str(topic_id) for topic_id in topics_raw)}"
+
+
+def format_show_plain(
+    detail: TaskShowDetail,
+    *,
+    task_record: dict[str, Any] | None = None,
+) -> str:
     lines = [
         f"Task {detail.task_id}: {detail.title}",
         f"Status: {detail.status}",
@@ -860,6 +875,9 @@ def format_show_plain(detail: TaskShowDetail) -> str:
         lines.append(f"Test strategy: {detail.test_strategy}")
     if detail.paths:
         lines.append(f"Paths: {', '.join(detail.paths)}")
+    topics_line = _format_topics_line(task_record)
+    if topics_line is not None:
+        lines.append(topics_line)
     if detail.executor is not None:
         lines.append(f"Executor: {detail.executor}")
         if detail.executor_reason is not None:
@@ -1046,7 +1064,7 @@ def run_show(args: argparse.Namespace) -> int:
     if args.format == "json":
         _emit_output(format_show_json(detail, task_record=task))
     else:
-        _emit_output(format_show_plain(detail))
+        _emit_output(format_show_plain(detail, task_record=task))
     return 0
 
 

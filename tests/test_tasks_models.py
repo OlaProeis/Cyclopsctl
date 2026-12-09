@@ -13,7 +13,9 @@ from cyclopsctl.tasks.models import (
     DEFAULT_ANALYZE_MODEL,
     DEFAULT_MAX_TASKS,
     DEFAULT_PARSE_MODEL,
+    KNOWN_OPTIONAL_FIELDS,
     detect_sonnet_model,
+    load_task_record,
     resolve_analyze_model,
     resolve_parse_model,
 )
@@ -171,3 +173,17 @@ def test_resolve_analyze_model_auto_uses_composer_listing():
 
     selection = resolve_analyze_model("auto", list_models=list_models)
     assert selection.id == "composer-2.5"
+
+
+def test_known_optional_fields_includes_topics():
+    assert "topics" in KNOWN_OPTIONAL_FIELDS
+
+
+def test_load_task_record_topics_missing_is_none():
+    record = load_task_record({"id": 1, "title": "One"})
+    assert record.topics is None
+
+
+def test_load_task_record_topics_list():
+    record = load_task_record({"id": 1, "title": "One", "topics": ["desk"]})
+    assert record.topics == ["desk"]

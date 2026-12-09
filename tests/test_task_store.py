@@ -15,6 +15,7 @@ from cyclopsctl.tasks.store import (
     TaskStoreCorruptError,
     TaskStoreNotFoundError,
     TaskStoreValidationError,
+    construct_task_from_llm_response,
     ensure_native_layout,
     load_complexity_report,
     load_tag_state,
@@ -30,6 +31,7 @@ from cyclopsctl.tasks.store import (
     set_current_tag,
     validate_no_circular_dependencies,
     validate_stored_task_paths,
+    validate_stored_task_topics,
 )
 
 
@@ -379,3 +381,35 @@ def test_saved_json_is_pretty_printed(project_root: Path):
     parsed = json.loads(raw)
     assert raw.endswith("\n")
     assert parsed["master"]["tasks"][0]["title"] == "Sample"
+
+
+def test_construct_task_from_llm_response_strips_topics(project_root: Path) -> None:
+    path = project_root / ".cyclopsctl/tasks/tasks.json"
+    path.parent.mkdir(parents=True)
+    parse_task = _sample_task(1)
+    parse_task["topics"] = ["desk", "phases"]
+    saved = construct_task_from_llm_response(parse_task)
+    save_tag_tasks(path, [saved], merge=False)
+    loaded = load_tag_tasks(path, tag="master")[0]
+    assert "topics" not in loaded
+
+
+def test_tasks_document_round_trip_with_topics(project_root: Path) -> None:
+    path = project_root / ".cyclopsctl/tasks/tasks.json"
+    path.parent.mkdir(parents=True)
+    task = _sample_task(1)
+    task["topics"] = ["desk", "runtime"]
+    payload = {"master": {"tasks": [task]}}
+    save_tasks_document(path, payload)
+    loaded = load_tasks_document(path)
+    assert loaded["master"]["tasks"][0]["topics"] == ["desk", "runtime"]
+
+
+def test_validate_stored_task_topics_rejects_non_list() -> None:
+    with pytest.raises(TaskStoreValidationError, match="topics must be a list"):
+        validate_stored_task_topics("desk", task_id=1)
+
+
+def test_validate_stored_task_topics_rejects_non_string_entries() -> None:
+    with pytest.raises(TaskStoreValidationError, match=r"topics\[1\] must be a string"):
+        validate_stored_task_topics(["desk", 2], task_id=3)
