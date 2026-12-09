@@ -21,6 +21,10 @@ Callers that used to call `write_next_handover` from the loop (normal cycle, ite
 
 After handover alignment and before `capture_pre_update_snapshot`, `_refresh_attached_topics_before_snapshot` resolves again. When the ids differ from the stored `topics` list (including unset versus a new list), it updates the store and replaces only that section in the existing file. An unchanged list leaves the handover bytes alone.
 
+## Update-phase prompt
+
+The update agent receives topic **ids** again in `## Topics for this task` (not bodies). `loop.compose_update_phase_message` builds that block from stored `topics` after the update handover text. Details: `docs/workflow/update-phase-topics.md`.
+
 ## After the update phase
 
 When the update step finishes (including a degraded bookkeeping finish), `_refresh_topic_index` calls `rewrite_topic_index_file` so the topic-index comment in `ai-context.md` matches the topic files. See `docs/workflow/topic-index.md`.

@@ -35,6 +35,10 @@ Order is fixed. Empty blocks are omitted.
 
 ## Same-session follow-ups (`attach_ai_context=False`)
 
-Update, verify-fix, and fact-nudge messages return the message text only. Those callers may name topic ids in the message. They do not include a topic body.
+`compose_agent_prompt` returns the message body unchanged when `attach_ai_context=False` (no policy, topic bodies, or facts).
+
+The **update** send still augments the handover: `loop.compose_update_phase_message` appends `## Topics for this task` with comma-separated ids from the task record (or the no-attachment line) and the update-phase topic guidance. See `docs/workflow/update-phase-topics.md`.
+
+**Verify-fix** and **fact-nudge** use the raw prompt only; they must not include that block.
 
 Parallel member prompts still call `compose_agent_prompt` from `parallel_schedule.py` and do not pass stored topic ids yet.
