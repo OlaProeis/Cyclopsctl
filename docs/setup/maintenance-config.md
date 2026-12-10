@@ -1,0 +1,36 @@
+# Run-health maintenance TOML configuration
+
+Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between-cycle maintenance from `docs/prd-verification-health.md`. This task only loads and validates the table at config time; `RunHealthMonitor`, loop hooks, and `--no-maintenance` land in later tasks.
+
+## Configuration
+
+`cyclopsctl.toml.example` documents the commented `[maintenance]` table and also documents upcoming `[verification]` keys `flake_retry` and `escalate_new_regressions` (wired in `verification.py` in a later task).
+
+| Key | Default | Validation |
+|-----|---------|------------|
+| `enabled` | `true` | Strict TOML boolean (not `1` / `"true"` strings) |
+| `max_runs_per_invocation` | `2` | Integer `1`–`10` |
+| `cooldown_tasks` | `5` | Integer `0`–`50` |
+| `persistent_red_threshold` | `2` | Integer `2`–`10` |
+| `slowdown_ratio` | `2.0` | Finite float `1.25`–`10.0` (bools rejected) |
+| `slowdown_min_delta_seconds` | `120` | Integer `>= 0` |
+| `slowdown_consecutive` | `2` | Integer `2`–`10` |
+| `chronic_flake_count` | `3` | Integer `2`–`4` |
+| `model` | `""` | String when set (blank allowed; runtime preset wiring is later) |
+| `timeout_seconds` | `900` | Integer `>= 30` |
+
+`parse_maintenance_config()` in `config.py` reads the `[maintenance]` section from merged file config. A missing section returns `MaintenanceConfig()` defaults. Unknown keys or a non-table `[maintenance]` raise `ConfigError`.
+
+`MaintenanceConfig` is attached to `CyclopsctlConfig.maintenance` when `build_run_config` / `load_run_config` run.
+
+## Wiring
+
+| Consumer | Status |
+|----------|--------|
+| `parse_maintenance_config` / `MaintenanceConfig` on `CyclopsctlConfig` | Implemented in `config.py` |
+| `RunHealthMonitor`, `run_maintenance`, loop between-cycle hook | Planned — see `docs/prd-verification-health.md` |
+| CLI `--no-maintenance` on `run` / `launch` | Planned |
+
+## Tests
+
+`tests/test_config.py` — default `MaintenanceConfig`, valid overrides, unknown keys, strict `enabled`, bounds on numeric fields, non-finite `slowdown_ratio`, and `build_run_config` defaults when the section is omitted.
