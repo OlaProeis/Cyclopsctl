@@ -13,8 +13,16 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
-from cyclopsctl.cli import _build_parser, _dispatch_bare_argv_desk, _run_command, main
+from cyclopsctl.cli import (
+    _build_parser,
+    _dispatch_bare_argv_desk,
+    _log_and_exit,
+    _log_and_exit_agent_run,
+    _run_command,
+    main,
+)
 from cyclopsctl.loop import RunLoopResult
+from cyclopsctl.runner import AgentRunError, RunFailureKind
 
 
 def _run_args(root: Path):
@@ -50,6 +58,95 @@ def _patch_loaded_body(monkeypatch: pytest.MonkeyPatch) -> None:
         "cyclopsctl.cli.run_cycles",
         lambda *args, **kwargs: RunLoopResult(completed_cycles=0, empty_queue=True),
     )
+
+
+def test_log_and_exit_prints_recovery_diagnosis_halt(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cyclopsctl.cli.log_error", lambda *_a, **_k: None)
+    exc = RuntimeError("boom")
+    setattr(exc, "recovery_diagnosis", "halt reason")
+    setattr(exc, "recovery_action", "halt")
+    _log_and_exit(exc, message="failed")
+    err = capsys.readouterr().err
+    assert "  recovery diagnosis (halt): halt reason" in err
+    assert "cyclopsctl: error: boom" in err
+
+
+def test_log_and_exit_prints_recovery_diagnosis_capped(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cyclopsctl.cli.log_error", lambda *_a, **_k: None)
+    exc = RuntimeError("boom")
+    setattr(exc, "recovery_diagnosis", "attempt budget exhausted")
+    setattr(exc, "recovery_action", "capped")
+    _log_and_exit(exc, message="failed")
+    err = capsys.readouterr().err
+    assert "  recovery diagnosis (capped): attempt budget exhausted" in err
+
+
+def test_log_and_exit_omits_recovery_diagnosis_when_absent(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cyclopsctl.cli.log_error", lambda *_a, **_k: None)
+    _log_and_exit(RuntimeError("boom"), message="failed")
+    assert "recovery diagnosis" not in capsys.readouterr().err
+
+
+def test_log_and_exit_agent_run_prints_recovery_diagnosis_halt(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cyclopsctl.cli.log_error", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "cyclopsctl.failure_report.format_failure_report",
+        lambda *_a, **_k: "",
+    )
+    exc = AgentRunError("run failed", kind=RunFailureKind.RUN, exit_code=2)
+    setattr(exc, "recovery_diagnosis", "manual halt from recovery agent")
+    setattr(exc, "recovery_action", "halt")
+    _log_and_exit_agent_run(exc, project_root=tmp_path)
+    err = capsys.readouterr().err
+    assert "  recovery diagnosis (halt): manual halt from recovery agent" in err
+
+
+def test_log_and_exit_agent_run_prints_recovery_diagnosis_capped(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cyclopsctl.cli.log_error", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "cyclopsctl.failure_report.format_failure_report",
+        lambda *_a, **_k: "",
+    )
+    exc = AgentRunError("run failed", kind=RunFailureKind.RUN, exit_code=2)
+    setattr(exc, "recovery_diagnosis", "recovery capped diagnosis")
+    setattr(exc, "recovery_action", "capped")
+    _log_and_exit_agent_run(exc, project_root=tmp_path)
+    err = capsys.readouterr().err
+    assert "  recovery diagnosis (capped): recovery capped diagnosis" in err
+
+
+def test_log_and_exit_agent_run_omits_recovery_diagnosis_when_absent(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("cyclopsctl.cli.log_error", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "cyclopsctl.failure_report.format_failure_report",
+        lambda *_a, **_k: "",
+    )
+    _log_and_exit_agent_run(
+        AgentRunError("run failed", kind=RunFailureKind.RUN, exit_code=2),
+        project_root=tmp_path,
+    )
+    assert "recovery diagnosis" not in capsys.readouterr().err
 
 
 def test_run_command_desk_integration_call_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
