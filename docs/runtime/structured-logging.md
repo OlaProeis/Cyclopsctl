@@ -14,6 +14,7 @@ Event helpers (called from `loop.run_cycles`):
 | `log_run_complete` | After implementation and update `send`/`wait` |
 | `log_handover_snapshot` | Before and after update snapshots |
 | `log_verification_result` | After successful verification |
+| `log_suite_start` / `log_suite_result` | Orchestrator full-suite run start/end (`run_kind`: `initial` / `flake` / `fix`) |
 | `log_cycle` | Consolidated `CycleLogRecord` at cycle end |
 
 Module-level `log_warning` and `log_error` accept keyword context for actionable messages. `cli.py` calls `log_error` on configuration, agent, and orchestration failures. When a run's durable cycle log is active, a fatal `AgentRunError` is also appended to it (the handler forwards the run's `cycle_logger`).

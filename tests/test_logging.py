@@ -214,6 +214,33 @@ def test_jsonl_output_writes_structured_records(tmp_path: Path, caplog):
     assert payload["model_id"] == "composer-2.5"
 
 
+def test_suite_events_include_run_kind_in_jsonl(tmp_path: Path):
+    jsonl_path = tmp_path / "cycles.jsonl"
+    logger = CycleLogger(jsonl_path=jsonl_path)
+    log_file = tmp_path / "verify-cycle-1-fix1.log"
+    logger.log_suite_start(
+        cycle_number=1,
+        command="python -m pytest",
+        attempt=1,
+        log_path=log_file,
+        timeout_minutes=30,
+        run_kind="fix",
+    )
+    logger.log_suite_result(
+        cycle_number=1,
+        attempt=1,
+        passed=False,
+        detail="failed (exit 1)",
+        log_path=log_file,
+        run_kind="fix",
+    )
+    events = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert events[0]["event"] == "suite_start"
+    assert events[0]["run_kind"] == "fix"
+    assert events[1]["event"] == "suite_result"
+    assert events[1]["run_kind"] == "fix"
+
+
 def test_run_cycles_logs_snapshots_for_initial_cycle(project_tree: Path, caplog):
     cfg = _config(project_tree, cycles=1)
     (project_tree / "current-handover-prompt.md").unlink()

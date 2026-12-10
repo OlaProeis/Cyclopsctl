@@ -38,6 +38,7 @@ from cyclopsctl.tui import (
     format_launch_menu_plain,
     format_launch_overview_plain,
     format_queue_strip_line,
+    format_suite_step_label,
     managed_cycle_display,
     plan_callback_for_logger,
     render_activity_visual_lines,
@@ -397,7 +398,12 @@ def test_rich_logger_suite_failure_then_fix_and_rerun():
         cycle_number=2, command="cargo test", attempt=0, log_path=log_path, timeout_minutes=30
     )
     logger.log_suite_result(
-        cycle_number=2, attempt=0, passed=False, detail="failed (exit 101)", log_path=log_path
+        cycle_number=2,
+        attempt=0,
+        passed=False,
+        detail="failed (exit 101)",
+        log_path=log_path,
+        expect_fix=True,
     )
     # Still "running" from the step's point of view: a fix follow-up comes next.
     assert state.step_status["suite"] is StepStatus.RUNNING
@@ -419,9 +425,10 @@ def test_rich_logger_suite_failure_then_fix_and_rerun():
         attempt=1,
         log_path=Path("verify-cycle-2-fix1.log"),
         timeout_minutes=30,
+        run_kind="fix",
     )
     rendered = _render_to_text(state, now=50.0)
-    assert "re-run #1" in rendered
+    assert "fix #1 re-run" in rendered
     assert "verify-cycle-2-fix1.log" in rendered
 
     # Red after the last fix attempt with on_failure = "continue": the update
@@ -464,6 +471,59 @@ def test_suite_step_hidden_until_verification_starts():
     assert state.step_status["suite"] is StepStatus.PENDING
 
 
+def test_format_suite_step_label_run_kinds():
+    state = RunDashboardState()
+    assert format_suite_step_label(state, now=0.0) == "Full verification (cyclopsctl)"
+    state.suite_run_kind = "flake"
+    assert format_suite_step_label(state, now=0.0) == (
+        "Full verification (cyclopsctl) · flake re-run"
+    )
+    state.suite_run_kind = "fix"
+    state.suite_attempt = 2
+    assert format_suite_step_label(state, now=0.0) == (
+        "Full verification (cyclopsctl) · fix #2 re-run"
+    )
+
+
+def test_rich_logger_suite_failure_without_expect_fix_stays_on_verification():
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state, _monotonic=lambda: 1.0)
+    _start_cycle_and_finish_implementation(logger)
+    log_path = Path("verify.log")
+    logger.log_suite_start(
+        cycle_number=2,
+        command="python -m pytest",
+        attempt=0,
+        log_path=log_path,
+        timeout_minutes=30,
+    )
+    logger.log_suite_result(
+        cycle_number=2,
+        attempt=0,
+        passed=False,
+        detail="failed (exit 1)",
+        log_path=log_path,
+        run_kind="initial",
+        expect_fix=False,
+    )
+    assert state.phase == "verification"
+    assert state.step_status["suite"] is StepStatus.RUNNING
+
+
+def test_begin_maintenance_dashboard_renders_single_column_view():
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state, _monotonic=lambda: 0.0)
+    logger.begin_maintenance_dashboard(3, 10, 2, "persistent_red_suite")
+    rendered = _render_to_text(state, now=0.0)
+    assert "Cycle 3/10" in rendered
+    assert "Run-health maintenance" in rendered
+    assert "persistent_red_suite" in rendered
+    assert "maintenance" in rendered
+    assert "Run-health maintenance agent" in rendered
+    assert "Resolve next task" not in rendered
+    assert "Implementation" not in rendered
+
+
 def test_plain_logger_emits_suite_events_to_jsonl(tmp_path: Path):
     jsonl = tmp_path / "cycles.jsonl"
     logger = CycleLogger(jsonl_path=jsonl)
@@ -489,6 +549,32 @@ def test_plain_logger_emits_suite_events_to_jsonl(tmp_path: Path):
     assert events[1]["passed"] is False
     assert events[1]["elapsed_seconds"] == 1800.0
     assert events[1]["log_path"].endswith("verify-cycle-2.log")
+    assert events[0]["run_kind"] == "initial"
+    assert events[1]["run_kind"] == "initial"
+
+
+def test_plain_logger_suite_run_kind_in_jsonl(tmp_path: Path):
+    jsonl = tmp_path / "cycles.jsonl"
+    logger = CycleLogger(jsonl_path=jsonl)
+    logger.log_suite_start(
+        cycle_number=1,
+        command="pytest",
+        attempt=0,
+        log_path=tmp_path / "v.log",
+        timeout_minutes=5,
+        run_kind="flake",
+    )
+    logger.log_suite_result(
+        cycle_number=1,
+        attempt=0,
+        passed=True,
+        detail="passed",
+        log_path=tmp_path / "v.log",
+        run_kind="flake",
+    )
+    events = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
+    assert events[0]["run_kind"] == "flake"
+    assert events[1]["run_kind"] == "flake"
 
 
 def _render_to_text(state: RunDashboardState, *, now: float) -> str:

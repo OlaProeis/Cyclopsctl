@@ -273,6 +273,7 @@ class CycleLogger:
         attempt: int,
         log_path: Path,
         timeout_minutes: int,
+        run_kind: str = "initial",
         timestamp: datetime | None = None,
     ) -> None:
         """Orchestrator-owned verification (the full test suite) is starting."""
@@ -291,6 +292,7 @@ class CycleLogger:
                 "attempt": attempt,
                 "timeout_minutes": timeout_minutes,
                 "log_path": str(log_path),
+                "run_kind": run_kind,
             },
         )
 
@@ -303,9 +305,12 @@ class CycleLogger:
         detail: str,
         log_path: Path,
         elapsed_seconds: float | None = None,
+        run_kind: str = "initial",
+        expect_fix: bool = False,
         timestamp: datetime | None = None,
     ) -> None:
         """Orchestrator-owned verification finished (pass, fail, or timeout)."""
+        del expect_fix
         ts = timestamp or _utc_now()
         verdict = "passed" if passed else "failed"
         elapsed = "" if elapsed_seconds is None else f" after {elapsed_seconds:.0f}s"
@@ -320,6 +325,7 @@ class CycleLogger:
                 "detail": detail,
                 "elapsed_seconds": elapsed_seconds,
                 "log_path": str(log_path),
+                "run_kind": run_kind,
             },
         )
 
