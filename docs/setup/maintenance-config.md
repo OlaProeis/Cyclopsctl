@@ -1,6 +1,6 @@
 # Run-health maintenance TOML configuration
 
-Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between-cycle maintenance from `docs/prd-verification-health.md`. This task only loads and validates the table at config time; `RunHealthMonitor`, loop hooks, and `--no-maintenance` land in later tasks.
+Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between-cycle maintenance from `docs/prd-verification-health.md`. `MaintenanceConfig` is parsed at config time; `RunHealthMonitor` reads these thresholds (`docs/runtime/run-health-monitor.md`). Loop hooks, agent runner, and `--no-maintenance` land in later tasks.
 
 ## Configuration
 
@@ -28,7 +28,8 @@ Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between
 | Consumer | Status |
 |----------|--------|
 | `parse_maintenance_config` / `MaintenanceConfig` on `CyclopsctlConfig` | Implemented in `config.py` |
-| `RunHealthMonitor`, `run_maintenance`, loop between-cycle hook | Planned — see `docs/prd-verification-health.md` |
+| `RunHealthMonitor` (`maintenance.py`) | Implemented — `docs/runtime/run-health-monitor.md` |
+| `run_maintenance`, loop between-cycle hook | Planned — see `docs/prd-verification-health.md` |
 | CLI `--no-maintenance` on `run` / `launch` | Planned |
 
 ## Tests
