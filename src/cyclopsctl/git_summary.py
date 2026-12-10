@@ -116,6 +116,157 @@ def capture_worktree_fingerprint(
 _ORCHESTRATOR_STATE_PREFIXES: tuple[str, ...] = (".cyclopsctl/",)
 
 
+def _porcelain_path(porcelain_line: str) -> str:
+    path = porcelain_line[3:].strip().strip('"')
+    if " -> " in path:
+        path = path.split(" -> ", 1)[1].strip().strip('"')
+    return path.replace("\\", "/")
+
+
+_GIT_DIFF_EXCLUDE_CYCLOPSCTL: tuple[str, ...] = (".", ":(exclude).cyclopsctl")
+
+
+def _resolve_head_label(
+    project_root: Path,
+    *,
+    runner: RunFn,
+    timeout: float,
+) -> str | None:
+    """Return ``HEAD`` hash, ``UNBORN`` for an empty repo, or ``None`` when not in git."""
+    try:
+        inside = runner(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=project_root,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return None
+    try:
+        completed = runner(
+            ["git", "rev-parse", "HEAD"],
+            cwd=project_root,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode == 0:
+        head = completed.stdout.strip()
+        return head or "UNBORN"
+    return "UNBORN"
+
+
+def _git_diff_bytes(
+    project_root: Path,
+    *,
+    runner: RunFn,
+    timeout: float,
+    cached: bool,
+) -> bytes | None:
+    args = ["git", "diff", "--no-ext-diff"]
+    if cached:
+        args.append("--cached")
+    args.extend(["--", *_GIT_DIFF_EXCLUDE_CYCLOPSCTL])
+    try:
+        completed = runner(args, cwd=project_root, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    # Use bytes from stdout; runner uses text=True so encode back consistently.
+    return completed.stdout.encode("utf-8", errors="surrogateescape")
+
+
+def _untracked_content_lines(
+    project_root: Path,
+    porcelain_stdout: str,
+) -> list[str]:
+    lines: list[str] = []
+    for raw in porcelain_stdout.splitlines():
+        if len(raw) < 4 or not raw.startswith("??"):
+            continue
+        if _is_orchestrator_state_line(raw):
+            continue
+        rel = _porcelain_path(raw)
+        if rel.startswith(".cyclopsctl/"):
+            continue
+        file_path = project_root / rel
+        if file_path.is_file():
+            digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        else:
+            digest = "MISSING"
+        lines.append(f"{rel}\0{digest}")
+    lines.sort()
+    return lines
+
+
+def capture_worktree_content_digest(
+    project_root: Path,
+    *,
+    run_fn: RunFn | None = None,
+    timeout: float = 15.0,
+) -> str | None:
+    """Snapshot working-tree contents so content edits count even when status is unchanged."""
+    runner = run_fn or _default_run_fn
+    head = _resolve_head_label(project_root, runner=runner, timeout=timeout)
+    if head is None:
+        return None
+    try:
+        status_completed = runner(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=project_root,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if status_completed.returncode != 0:
+        return None
+    status_lines = sorted(
+        line
+        for line in status_completed.stdout.splitlines()
+        if line and not _is_orchestrator_state_line(line)
+    )
+    status_blob = "\n".join(status_lines)
+    diff_worktree = _git_diff_bytes(project_root, runner=runner, timeout=timeout, cached=False)
+    diff_cached = _git_diff_bytes(project_root, runner=runner, timeout=timeout, cached=True)
+    if diff_worktree is None or diff_cached is None:
+        return None
+    untracked_lines = _untracked_content_lines(project_root, status_completed.stdout)
+    untracked_blob = "\n".join(untracked_lines)
+    payload = (
+        f"HEAD:{head}\n".encode("utf-8")
+        + b"STATUS:\n"
+        + status_blob.encode("utf-8", errors="replace")
+        + b"\nDIFF_WORKTREE:\n"
+        + diff_worktree
+        + b"\nDIFF_CACHED:\n"
+        + diff_cached
+        + b"\nUNTRACKED:\n"
+        + untracked_blob.encode("utf-8", errors="replace")
+        + b"\n"
+    )
+    return hashlib.sha256(payload).hexdigest()
+
+
+def worktree_contents_changed_since(
+    project_root: Path,
+    before_digest: str | None,
+    *,
+    run_fn: RunFn | None = None,
+) -> bool | None:
+    """Return whether file contents differ from ``before_digest``.
+
+    ``None`` means unknown (missing baseline, not git, or git unavailable).
+    """
+    if before_digest is None:
+        return None
+    now = capture_worktree_content_digest(project_root, run_fn=run_fn)
+    if now is None:
+        return None
+    return now != before_digest
+
+
 def _is_orchestrator_state_line(porcelain_line: str) -> bool:
     """Ignore cyclopsctl's own state/history/memory writes under ``.cyclopsctl/``.
 
