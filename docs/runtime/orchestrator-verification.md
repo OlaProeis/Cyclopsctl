@@ -14,6 +14,8 @@ This document covers the pieces that close that loop.
 | `timeout_minutes` | `30` | `--verification-timeout-minutes` | Kill the run after this long; `0` disables |
 | `max_fix_attempts` | `1` | — | Same-agent fix follow-ups after a red run |
 | `on_failure` | `"continue"` | — | `continue`: task still marked done, runtime fact records the red suite; `stop`: raise `VerificationFailedError` |
+| `flake_retry` | `true` | — | Strict bool; `false` disables the immediate flake repeat once `loop.py` is wired (see `verification-failure-signatures.md`) |
+| `escalate_new_regressions` | `true` | — | Strict bool; recovery escalation for new regressions under `on_failure = "continue"` (loop wiring pending) |
 
 Flow inside `_run_single_cycle` (`loop.py`):
 
@@ -65,7 +67,7 @@ The handover renders the matching rule: with `run_by = "orchestrator"`, `render_
 
 | Module | Role |
 |--------|------|
-| `verification.py` | `VerificationConfig`, `parse_verification_config`, `run_verification_command`, `VerificationResult`, `build_verification_fix_prompt`, `VerificationFailedError` |
+| `verification.py` | `VerificationConfig`, `parse_verification_config`, `run_verification_command`, `VerificationResult`, `build_verification_fix_prompt`, `VerificationFailedError`, `extract_failure_signature`, `extract_failing_test_files` (see `verification-failure-signatures.md`) |
 | `host.py` | `memory_status`, resource summary helpers, memory-headroom constants and `wait_for_memory_headroom` (see `host-headroom.md`) |
 | `process_tree.py` | `snapshot_processes`, `descendant_pids`, `kill_descendants` |
 | `loop.py` | `_run_orchestrator_verification`, `_host_pressure_error` (`is_host_pressure`), `_resume_after_drop_note`, bridge-death counting and headroom wait import in `_run_cycle_with_retry` |

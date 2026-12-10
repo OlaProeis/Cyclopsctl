@@ -10,10 +10,13 @@ import pytest
 from cyclopsctl.budget import BudgetConfig
 from cyclopsctl.config import ConfigError, build_run_config, load_run_config
 from cyclopsctl.verification import (
+    FAILURE_SIGNATURE_LOG_TAIL_BYTES,
     VerificationConfig,
     VerificationConfigError,
     VerificationResult,
     build_verification_fix_prompt,
+    extract_failure_signature,
+    extract_failing_test_files,
     format_verification_summary,
     parse_verification_config,
     run_verification_command,
@@ -35,6 +38,8 @@ def test_defaults_orchestrator_owns_verification_every_cycle():
     assert cfg.timeout_seconds == 1800.0
     assert cfg.max_fix_attempts == 1
     assert cfg.on_failure == "continue"
+    assert cfg.flake_retry is True
+    assert cfg.escalate_new_regressions is True
     assert cfg.due(1) and cfg.due(7)
 
 
@@ -57,6 +62,20 @@ def test_cli_overrides_and_zero_timeout_disables():
     assert cfg.max_fix_attempts == 2
 
 
+def test_flake_and_escalation_flags_parse_and_override():
+    cfg = parse_verification_config(
+        {"verification_flake_retry": False},
+        {
+            "verification": {
+                "flake_retry": True,
+                "escalate_new_regressions": False,
+            }
+        },
+    )
+    assert cfg.flake_retry is False
+    assert cfg.escalate_new_regressions is False
+
+
 @pytest.mark.parametrize(
     "section",
     [
@@ -66,6 +85,9 @@ def test_cli_overrides_and_zero_timeout_disables():
         {"max_fix_attempts": -1},
         {"timeout_minutes": "soon"},
         {"unknown_key": 1},
+        {"flake_retry": 1},
+        {"flake_retry": "true"},
+        {"escalate_new_regressions": 0},
     ],
 )
 def test_invalid_values_rejected(section: dict):
@@ -133,6 +155,79 @@ def test_verify_fix_phase_uses_implementation_budget():
     assert budget.phase_timeout_minutes("verify-fix") == 90
     assert budget.phase_timeout_minutes("update") == 10
     assert budget.for_phase("verify-fix").deadline_seconds == 90 * 60
+
+
+# --- failure signatures ------------------------------------------------------
+
+
+def test_extract_failure_signature_pytest():
+    output = "FAILED tests/test_loop.py::test_cli_run_empty_queue_exits_zero\n"
+    sig, ids = extract_failure_signature(output)
+    assert ids == ("tests/test_loop.py::test_cli_run_empty_queue_exits_zero",)
+    assert sig is not None and len(sig) == 64
+
+
+def test_extract_failure_signature_multi_runner_and_stable_hash():
+    output = """
+test module::case ... FAILED
+--- FAIL: TestFoo (0.01s)
+FAIL src/foo.test.ts
+   × suite › case
+FAILED tests/test_a.py::test_one
+FAILED tests/test_b.py::test_two
+"""
+    sig, ids = extract_failure_signature(output)
+    assert ids == (
+        "TestFoo",
+        "module::case",
+        "src/foo.test.ts",
+        "suite › case",
+        "tests/test_a.py::test_one",
+        "tests/test_b.py::test_two",
+    )
+    again_sig, again_ids = extract_failure_signature(output)
+    assert again_sig == sig
+    assert again_ids == ids
+
+
+def test_extract_failure_signature_unknown_format_is_conservative():
+    assert extract_failure_signature("test_x FAILED\n1 failed") == (None, ())
+    assert extract_failure_signature("") == (None, ())
+
+
+def test_extract_failure_signature_prefers_log_file_with_tail_cap(tmp_path: Path):
+    log_path = tmp_path / "verify.log"
+    filler = "x" * (FAILURE_SIGNATURE_LOG_TAIL_BYTES + 100)
+    log_path.write_bytes(
+        (filler + "\nFAILED tests/only_in_log.py::test_tail\n").encode("utf-8")
+    )
+    sig, ids = extract_failure_signature("no structured ids here", log_path=log_path)
+    assert ids == ("tests/only_in_log.py::test_tail",)
+    assert sig is not None
+
+
+def test_extract_failure_signature_missing_log_falls_back_to_tail(tmp_path: Path):
+    log_path = tmp_path / "missing.log"
+    sig, ids = extract_failure_signature(
+        "FAILED tests/fallback.py::test_ok",
+        log_path=log_path,
+    )
+    assert ids == ("tests/fallback.py::test_ok",)
+    assert sig is not None
+
+
+def test_extract_failing_test_files_normalizes_paths():
+    failed = (
+        r"tests\test_e2e.py::test_foo[param]",
+        "src/foo.test.ts",
+        "module::case",
+        "src/nested/bar.spec.js",
+    )
+    assert extract_failing_test_files(failed) == (
+        "src/foo.test.ts",
+        "src/nested/bar.spec.js",
+        "tests/test_e2e.py",
+    )
 
 
 # --- runner ------------------------------------------------------------------

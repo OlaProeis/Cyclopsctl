@@ -18,12 +18,14 @@ runtime fact records the red suite) or stops (``on_failure = "stop"``).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,8 @@ DEFAULT_VERIFICATION_ON_FAILURE = "continue"
 
 # Characters of trailing output shown to the fix agent and kept in facts.
 OUTPUT_TAIL_CHARS = 6_000
+# Failure-signature parsing reads at most this much from a verification log file.
+FAILURE_SIGNATURE_LOG_TAIL_BYTES = 256 * 1024
 
 _VERIFICATION_KEYS: tuple[str, ...] = (
     "run_by",
@@ -49,6 +53,23 @@ _VERIFICATION_KEYS: tuple[str, ...] = (
     "timeout_minutes",
     "max_fix_attempts",
     "on_failure",
+    "flake_retry",
+    "escalate_new_regressions",
+)
+
+_RE_PYTEST_FAILED = re.compile(r"^FAILED\s+([^\s-]+)")
+_RE_CARGO_FAILED = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+FAILED$")
+_RE_GO_FAILED = re.compile(r"^---\s+FAIL:\s+(\S+)")
+_RE_JEST_FAILED = re.compile(r"^\s*(?:FAIL|×|✕)\s+(.+)$")
+
+_TEST_FILE_SUFFIXES: tuple[str, ...] = (
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".go",
+    ".rs",
 )
 
 
@@ -78,6 +99,8 @@ class VerificationConfig:
     timeout_minutes: int | None = DEFAULT_VERIFICATION_TIMEOUT_MINUTES
     max_fix_attempts: int = DEFAULT_VERIFICATION_MAX_FIX_ATTEMPTS
     on_failure: str = DEFAULT_VERIFICATION_ON_FAILURE
+    flake_retry: bool = True
+    escalate_new_regressions: bool = True
 
     @property
     def orchestrator_runs(self) -> bool:
@@ -124,6 +147,83 @@ def _parse_choice(key: str, raw: Any, choices: tuple[str, ...]) -> str:
             f"verification.{key} must be one of {', '.join(choices)} (got: {raw!r})"
         )
     return value
+
+
+def _parse_strict_bool(key: str, raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    raise VerificationConfigError(f"verification.{key} must be a boolean (got: {raw!r})")
+
+
+def _normalize_test_id(raw: str) -> str:
+    return raw.replace("\\", "/").strip()
+
+
+def _extract_test_ids_from_output(text: str) -> set[str]:
+    ids: set[str] = set()
+    for line in text.splitlines():
+        for pattern in (_RE_PYTEST_FAILED, _RE_CARGO_FAILED, _RE_GO_FAILED, _RE_JEST_FAILED):
+            match = pattern.match(line)
+            if match:
+                ids.add(_normalize_test_id(match.group(1)))
+                break
+    return ids
+
+
+def _verification_text_for_signature(output_tail: str, log_path: Path | None) -> str:
+    if log_path is not None and log_path.is_file():
+        try:
+            data = log_path.read_bytes()
+        except OSError:
+            return output_tail
+        return data[-FAILURE_SIGNATURE_LOG_TAIL_BYTES:].decode("utf-8", errors="replace")
+    return output_tail
+
+
+def extract_failure_signature(
+    output_tail: str,
+    *,
+    log_path: Path | None = None,
+) -> tuple[str | None, tuple[str, ...]]:
+    """Derive a stable hash and sorted failing test IDs from verification output."""
+    text = _verification_text_for_signature(output_tail, log_path)
+    test_ids = sorted(_extract_test_ids_from_output(text))
+    if not test_ids:
+        return None, ()
+    digest = hashlib.sha256("\n".join(test_ids).encode("utf-8")).hexdigest()
+    return digest, tuple(test_ids)
+
+
+def _looks_like_test_file_path(path: str) -> bool:
+    if "/" not in path:
+        return False
+    lowered = path.lower()
+    return any(lowered.endswith(suffix) for suffix in _TEST_FILE_SUFFIXES)
+
+
+def _file_path_from_runner_id(test_id: str) -> str | None:
+    normalized = _normalize_test_id(test_id)
+    if "::" in normalized:
+        candidate = normalized.split("::", 1)[0]
+        if _looks_like_test_file_path(candidate):
+            return candidate
+    if " › " in normalized:
+        head = normalized.split(" › ", 1)[0].strip()
+        if _looks_like_test_file_path(head):
+            return head
+    if _looks_like_test_file_path(normalized):
+        return normalized
+    return None
+
+
+def extract_failing_test_files(failed_tests: Sequence[str]) -> tuple[str, ...]:
+    """Repo-relative test file paths inferred from runner test IDs, when present."""
+    paths: set[str] = set()
+    for test_id in failed_tests:
+        path = _file_path_from_runner_id(test_id)
+        if path is not None:
+            paths.add(path)
+    return tuple(sorted(paths))
 
 
 def parse_verification_config(
@@ -190,6 +290,20 @@ def parse_verification_config(
         "on_failure", on_failure_raw, VERIFICATION_ON_FAILURE_CHOICES
     )
 
+    flake_raw = _pick("flake_retry")
+    flake_retry = (
+        defaults.flake_retry
+        if flake_raw is None
+        else _parse_strict_bool("flake_retry", flake_raw)
+    )
+
+    escalate_raw = _pick("escalate_new_regressions")
+    escalate_new_regressions = (
+        defaults.escalate_new_regressions
+        if escalate_raw is None
+        else _parse_strict_bool("escalate_new_regressions", escalate_raw)
+    )
+
     return VerificationConfig(
         run_by=run_by,
         command=command,
@@ -197,6 +311,8 @@ def parse_verification_config(
         timeout_minutes=timeout_minutes,
         max_fix_attempts=max_fix_attempts,
         on_failure=on_failure,
+        flake_retry=flake_retry,
+        escalate_new_regressions=escalate_new_regressions,
     )
 
 
@@ -510,6 +626,8 @@ __all__ = [
     "VerificationFailedError",
     "VerificationResult",
     "build_verification_fix_prompt",
+    "extract_failure_signature",
+    "extract_failing_test_files",
     "format_verification_summary",
     "parse_verification_config",
     "run_verification_command",

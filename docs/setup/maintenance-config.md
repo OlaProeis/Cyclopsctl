@@ -4,7 +4,7 @@ Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between
 
 ## Configuration
 
-`cyclopsctl.toml.example` documents the commented `[maintenance]` table and also documents upcoming `[verification]` keys `flake_retry` and `escalate_new_regressions` (wired in `verification.py` in a later task).
+`cyclopsctl.toml.example` documents the commented `[maintenance]` table and the `[verification]` keys `flake_retry` and `escalate_new_regressions` (parsed in `verification.py`; see `docs/runtime/verification-failure-signatures.md`).
 
 | Key | Default | Validation |
 |-----|---------|------------|
