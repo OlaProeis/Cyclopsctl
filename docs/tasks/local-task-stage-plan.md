@@ -9,6 +9,7 @@
 | Baseline porcelain | Tree state before the task's edits. |
 | Current porcelain | Tree state when planning the commit. |
 | Task `paths` | Optional allowlist. Missing or empty means every non-denied change may be staged. |
+| `extra_allowed_paths` | Optional union with `task.paths` for allow checks only; denylist still applies first. See `verify-fix-extra-allowed-paths.md`. |
 | Task id and title | Commit subject and trailer only. |
 
 Paths are compared with forward slashes the same way `cloud_executor._porcelain_path` reads a porcelain line (destination side of a rename). Gitignored files never appear in porcelain, so they are neither staged nor breaches.
@@ -50,6 +51,10 @@ A new file beside a listed file is a breach, including a new Rust module beside 
 | `Gemfile` | Sibling `Gemfile.lock`. |
 
 The denylist is unchanged and is applied first. A denied path is neither staged nor a breach on the main checkout.
+
+## Extra allowed paths (verify-fix)
+
+`plan_task_commit` accepts optional `extra_allowed_paths` so a later loop step can keep verified test/fixture edits that sit outside `task.paths`. Callers use `is_test_or_fixture_path` to decide which fix-turn paths qualify. Details: `verify-fix-extra-allowed-paths.md`.
 
 ## Commit text
 
