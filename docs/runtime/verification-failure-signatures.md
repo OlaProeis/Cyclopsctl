@@ -40,9 +40,28 @@ Given runner test IDs from `extract_failure_signature`, returns sorted unique re
 
 Cargo module paths, bare Go test names, and other IDs without a file path are omitted.
 
+## `build_verification_fix_prompt`
+
+Same-agent `verify-fix` follow-up text is built in `verification.py`. Callers pass the red `VerificationResult`, task id, and fix attempt counters as before.
+
+Optional keyword arguments (backward compatible when both default empty):
+
+| Parameter | When used |
+|-----------|-----------|
+| `new_failures` | Failing test IDs or paths introduced relative to a known baseline (loop wiring computes the set in a follow-up task). |
+| `preexisting_failures` | Baseline failures the agent must not spend this round fixing. |
+
+When `new_failures` is non-empty, the prompt inserts **before** the log tail:
+
+1. **New failures introduced by this task (fix these)** — bulleted list of each entry.
+2. A line that updating test or fixture files under `tests/` to match an intentional behavior change is allowed during `verify-fix`.
+3. **Pre-existing baseline failures (leave alone)** — only when `preexisting_failures` is also non-empty.
+
+When `new_failures` is empty, the prompt matches the legacy shape (rules block, full log path, output tail only). Loop tracking of `known_baseline_failures` and passing these lists from `loop.py` are out of scope for the prompt helper itself.
+
 ## Tests
 
-`tests/test_verification.py` covers config defaults and strict-bool rejection, each runner format, log tail cap, log missing fallback, and path normalization. `tests/test_config.py` loads `flake_retry` / `escalate_new_regressions` from a project-root TOML.
+`tests/test_verification.py` covers config defaults and strict-bool rejection, each runner format, log tail cap, log missing fallback, path normalization, and fix-prompt output (empty args unchanged; `new_failures` only; both failure lists). `tests/test_config.py` loads `flake_retry` / `escalate_new_regressions` from a project-root TOML.
 
 ## See also
 

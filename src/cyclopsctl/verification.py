@@ -588,16 +588,26 @@ def unique_verification_log_path(
     return base
 
 
+def _failure_list_section(title: str, failures: Sequence[str]) -> str:
+    lines = [title, ""]
+    for item in failures:
+        lines.append(f"- {item}")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def build_verification_fix_prompt(
     result: VerificationResult,
     *,
     task_id: int,
     attempt: int,
     max_attempts: int,
+    new_failures: Sequence[str] = (),
+    preexisting_failures: Sequence[str] = (),
 ) -> str:
     """Same-agent follow-up asking for a targeted fix of the red suite."""
     tail = result.output_tail.strip() or "(no output captured)"
-    return (
+    header = (
         "# Verification failed — fix attempt "
         f"{attempt}/{max_attempts} (Task {task_id})\n\n"
         f"cyclopsctl ran the project's full verification command after your "
@@ -609,7 +619,26 @@ def build_verification_fix_prompt(
         "- If a failure is pre-existing and unrelated to this task, say so explicitly in "
         "your final message and leave it alone.\n"
         "- Do not edit current-handover-prompt.md or update-handover-prompt.md.\n\n"
-        f"Full log: {result.log_path}\n\n"
+    )
+    regression_block = ""
+    if new_failures:
+        regression_block = _failure_list_section(
+            "**New failures introduced by this task (fix these)**",
+            new_failures,
+        )
+        regression_block += (
+            "Updating failing test or fixture files under `tests/` to match this task's "
+            "intentional behavior change is allowed during verify-fix.\n\n"
+        )
+        if preexisting_failures:
+            regression_block += _failure_list_section(
+                "**Pre-existing baseline failures (leave alone)**",
+                preexisting_failures,
+            )
+    return (
+        header
+        + regression_block
+        + f"Full log: {result.log_path}\n\n"
         "Tail of the output:\n"
         "```text\n"
         f"{tail}\n"

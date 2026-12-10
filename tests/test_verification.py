@@ -351,6 +351,57 @@ def test_log_path_and_fix_prompt(tmp_path: Path):
     assert "Do NOT run the full suite" in prompt
     assert "thread 'x' panicked" in prompt
     assert str(tmp_path / "v.log") in prompt
+    assert "New failures introduced by this task" not in prompt
+    assert "Pre-existing baseline failures" not in prompt
+
+
+def test_build_verification_fix_prompt_new_failures_only(tmp_path: Path):
+    result = VerificationResult(
+        command="python -m pytest",
+        exit_code=1,
+        duration_seconds=5.0,
+        log_path=tmp_path / "v.log",
+        output_tail="FAILED tests/test_foo.py::test_bar",
+    )
+    prompt = build_verification_fix_prompt(
+        result,
+        task_id=4,
+        attempt=1,
+        max_attempts=1,
+        new_failures=("tests/test_foo.py::test_bar",),
+    )
+    assert "**New failures introduced by this task (fix these)**" in prompt
+    assert "- tests/test_foo.py::test_bar" in prompt
+    assert "allowed during verify-fix" in prompt
+    assert "tests/`" in prompt
+    assert "Pre-existing baseline failures" not in prompt
+    tail_idx = prompt.index("Tail of the output:")
+    new_idx = prompt.index("New failures introduced")
+    assert new_idx < tail_idx
+
+
+def test_build_verification_fix_prompt_new_and_preexisting_failures(tmp_path: Path):
+    result = VerificationResult(
+        command="python -m pytest",
+        exit_code=1,
+        duration_seconds=5.0,
+        log_path=tmp_path / "v.log",
+        output_tail="mixed failures",
+    )
+    prompt = build_verification_fix_prompt(
+        result,
+        task_id=4,
+        attempt=2,
+        max_attempts=2,
+        new_failures=("tests/test_new.py::test_one",),
+        preexisting_failures=("tests/test_old.py::test_legacy",),
+    )
+    assert "- tests/test_new.py::test_one" in prompt
+    assert "**Pre-existing baseline failures (leave alone)**" in prompt
+    assert "- tests/test_old.py::test_legacy" in prompt
+    pre_idx = prompt.index("Pre-existing baseline failures")
+    tail_idx = prompt.index("Tail of the output:")
+    assert pre_idx < tail_idx
 
 
 # --- loop wiring ---------------------------------------------------------------
