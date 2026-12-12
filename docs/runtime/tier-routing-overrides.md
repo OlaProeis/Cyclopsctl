@@ -1,6 +1,6 @@
 # Tier routing types (`TierRoutingOverrides`)
 
-Typed config and decision fields in `src/cyclopsctl/routing.py` for capability-tier routing. Parsing of TOML keys is described in `docs/setup/tier-routing-config.md`; tier resolution and loop escalation are wired in later tasks.
+Typed config and decision fields in `src/cyclopsctl/routing.py` for capability-tier routing. Parsing of TOML keys is described in `docs/setup/tier-routing-config.md`. Tier resolution is `docs/runtime/tier-aware-routing.md`. Loop escalation is a later task.
 
 ## `TierRoutingOverrides`
 
@@ -36,7 +36,7 @@ Each cycle’s model choice includes optional tier metadata (defaults preserve e
 | `model_tier` | `ModelTier \| None` | Tier used for this decision |
 | `escalated_from` | `ModelTier \| None` | Prior tier when escalation bumped the run |
 
-Score-band routing does not set these until tier-aware `resolve_model_for_tier` lands in a later task.
+`ModelRouter.route` sets both fields. Custom `[[routing.rules]]` still resolve by score, then attach `model_tier` and `escalated_from`. The default path sets them inside `resolve_model_for_tier`. See `docs/runtime/tier-aware-routing.md`.
 
 ## Tests
 

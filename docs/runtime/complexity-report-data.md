@@ -33,9 +33,9 @@ Tier derivation for legacy rows uses the same bands as `legacy_score_to_tier` (s
 
 Each analysis entry may include any combination of `taskId`, `modelTier`, `complexityScore`, and `oversized`. Entries without a parseable `taskId` are skipped.
 
-## Out of scope (later model-tier tasks)
+## Routing consumption
 
-- `[routing]` tier overrides, `ModelRouter.route(..., min_tier=...)`, and runtime tier escalation still use scores or future wiring; this task does not change routing bands.
+`ModelRouter.route` reads `tier_for` and optional `min_tier` (`docs/runtime/tier-aware-routing.md`). This parser does not change score bands. Loop escalation is a later task.
 
 ## Tests
 
