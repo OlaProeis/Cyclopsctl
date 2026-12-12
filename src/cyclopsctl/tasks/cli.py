@@ -185,6 +185,8 @@ def _summary_task_dict(task: dict[str, Any]) -> dict[str, Any]:
         phase_text = str(phase).strip()
         if phase_text:
             payload["phase"] = phase_text
+    payload["model_tier"] = task.get("modelTier")
+    payload["oversized"] = bool(task.get("oversized", False))
     return payload
 
 
@@ -251,6 +253,8 @@ def task_to_next_result(task: dict[str, Any], *, tag: str) -> NextTaskResult:
             if summary.get("description") is not None
             else None
         ),
+        model_tier=task.get("modelTier"),
+        oversized=bool(task.get("oversized", False)),
     )
 
 
@@ -334,6 +338,8 @@ def _task_show_detail(task: dict[str, Any], *, tag: str | None = None) -> TaskSh
         needs_repo=needs_repo,
         result_path=result_path,
         paths=paths,
+        model_tier=task.get("modelTier"),
+        oversized=bool(task.get("oversized", False)),
     )
 
 
@@ -673,14 +679,18 @@ def format_next_json(lookup: NextTaskLookup) -> str:
     }
     if lookup.found and lookup.task is not None:
         task = lookup.task
-        payload["task"] = {
+        task_payload: dict[str, Any] = {
             "id": task.task_id,
             "title": task.title,
             "status": task.status,
             "priority": task.priority,
             "complexity": task.complexity,
             "description": task.description,
+            "oversized": task.oversized,
         }
+        if task.model_tier is not None:
+            task_payload["model_tier"] = task.model_tier
+        payload["task"] = task_payload
     else:
         payload["task"] = None
         payload["reason"] = lookup.reason
@@ -849,7 +859,18 @@ def _format_topics_line(task_record: dict[str, Any] | None) -> str | None:
     return f"topics: {', '.join(str(topic_id) for topic_id in topics_raw)}"
 
 
-def format_show_plain(
+def _format_tier_or_complexity_line(detail: TaskShowDetail) -> str:
+    if detail.model_tier is not None:
+        line = f"Model Tier: {detail.model_tier}"
+        if detail.oversized:
+            line += " (oversized)"
+        return line
+    if detail.complexity is not None:
+        return f"Complexity: {detail.complexity}"
+    return "Model Tier: unknown"
+
+
+def format_show_text(
     detail: TaskShowDetail,
     *,
     task_record: dict[str, Any] | None = None,
@@ -858,7 +879,7 @@ def format_show_plain(
         f"Task {detail.task_id}: {detail.title}",
         f"Status: {detail.status}",
         f"Priority: {detail.priority}",
-        f"Complexity: {detail.complexity}",
+        _format_tier_or_complexity_line(detail),
         f"Dependencies: {', '.join(detail.dependencies) if detail.dependencies else '(none)'}",
     ]
     insert_at = 2
@@ -886,6 +907,14 @@ def format_show_plain(
         if detail.result_path is not None:
             lines.append(f"Result path: {detail.result_path}")
     return "\n".join(lines)
+
+
+def format_show_plain(
+    detail: TaskShowDetail,
+    *,
+    task_record: dict[str, Any] | None = None,
+) -> str:
+    return format_show_text(detail, task_record=task_record)
 
 
 @dataclass(frozen=True)

@@ -15,14 +15,17 @@ from cyclopsctl.phases.state import (
     resolve_phase_state_path,
     save_phase_state,
 )
-from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
+from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult, TaskShowDetail
 from cyclopsctl.tasks.cloud_fields import default_result_path
 from cyclopsctl.tasks.cli import (
     format_list_plain,
+    format_next_json,
+    format_show_text,
     get_next_task,
     list_pending_tasks,
     list_tasks,
     set_task_status,
+    task_to_next_result,
 )
 from cyclopsctl.tasks.store import save_tag_tasks, set_current_tag
 
@@ -828,3 +831,65 @@ def test_native_backend_list_and_next(tmp_path: Path):
     backend.set_status(root, "2", "done")
     lookup_after = backend.get_next(root)
     assert lookup_after.found is False
+
+
+def _minimal_show_detail(**overrides) -> TaskShowDetail:
+    base = dict(
+        task_id="1",
+        title="T",
+        description=None,
+        details=None,
+        test_strategy=None,
+        priority="medium",
+        dependencies=(),
+        status="pending",
+        complexity=None,
+    )
+    base.update(overrides)
+    return TaskShowDetail(**base)
+
+
+def test_format_show_text_with_model_tier():
+    detail = _minimal_show_detail(model_tier="high", oversized=False)
+    output = format_show_text(detail)
+    assert "Model Tier: high" in output
+    assert "(oversized)" not in output
+
+
+def test_format_show_text_oversized():
+    detail = _minimal_show_detail(model_tier="medium", oversized=True)
+    output = format_show_text(detail)
+    assert "Model Tier: medium (oversized)" in output
+
+
+def test_format_show_text_legacy_fallback():
+    detail = _minimal_show_detail(model_tier=None, complexity=7)
+    output = format_show_text(detail)
+    assert "Complexity: 7" in output
+
+
+def test_format_next_json_includes_tier():
+    result = NextTaskResult(
+        task_id="1",
+        title="T",
+        status="pending",
+        priority="medium",
+        complexity=None,
+        tag="master",
+        description=None,
+        model_tier="low",
+        oversized=False,
+    )
+    raw = format_next_json(NextTaskLookup.from_task(result, tag="master"))
+    payload = json.loads(raw)
+    assert payload["task"]["model_tier"] == "low"
+    assert payload["task"]["oversized"] is False
+
+
+def test_task_to_next_result_populates_tier():
+    task = _sample_task(9, title="Tier task", complexity=4)
+    task["modelTier"] = "high"
+    task["oversized"] = True
+    result = task_to_next_result(task, tag="master")
+    assert result.model_tier == "high"
+    assert result.oversized is True

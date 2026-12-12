@@ -14,7 +14,7 @@ Task records in `tasks.json` can carry **model tier** metadata (`modelTier`, `ti
 
 ## Backend dataclasses
 
-`NextTaskResult` and `TaskShowDetail` in `tasks/types.py` expose snake_case `model_tier` and `oversized` (default `None` / `False`) for CLI and cyclopsctl consumers. Population in `tasks show` / `tasks next` is task 7.
+`NextTaskResult` and `TaskShowDetail` in `tasks/types.py` expose snake_case `model_tier` and `oversized` (default `None` / `False`) for CLI and cyclopsctl consumers. `tasks/cli.py` populates them from the stored task; display rules are in `docs/tasks/task-tier-cli-display.md`.
 
 ## Classified vs unscored
 
