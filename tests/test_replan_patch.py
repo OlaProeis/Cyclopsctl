@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from cyclopsctl.config import CloudConfig
+from cyclopsctl.routing import ModelTier
 from cyclopsctl.phases.replan_patch import (
     ReplanPatchError,
     apply_replan_patch,
@@ -85,6 +86,7 @@ def _apply(
     *,
     max_new_tasks: int = 10,
     cloud_config: CloudConfig | None = None,
+    default_tier: ModelTier | None = None,
 ):
     return apply_replan_patch(
         root,
@@ -93,6 +95,7 @@ def _apply(
         target_phase="build",
         max_new_tasks=max_new_tasks,
         cloud_config=cloud_config,
+        default_tier=default_tier,
     )
 
 
@@ -173,6 +176,7 @@ def test_valid_edit_add_defer_is_one_save(tmp_path: Path, monkeypatch: pytest.Mo
     assert by_id[4]["status"] == "pending"
     assert by_id[4]["phase"] == "build"
     assert by_id[4]["complexity"] == 5
+    assert by_id[4]["modelTier"] == "low"
     assert by_id[4]["dependencies"] == ["2"]
     assert by_id[3]["status"] == "deferred"
     report = json.loads(
@@ -182,6 +186,130 @@ def test_valid_edit_add_defer_is_one_save(tmp_path: Path, monkeypatch: pytest.Mo
     )
     assert report["complexityAnalysis"][0]["taskId"] == 4
     assert report["complexityAnalysis"][0]["complexityScore"] == 5
+    assert report["complexityAnalysis"][0]["modelTier"] == "low"
+
+
+def _minimal_add_patch(**task_fields: object) -> dict:
+    body = {"title": "new task", "dependencies": []}
+    body.update(task_fields)
+    return {
+        "summary": "add one",
+        "ops": [
+            {
+                "op": "add",
+                "ref": "new-task",
+                "task": body,
+                "reason": "fill gap",
+            }
+        ],
+    }
+
+
+def test_add_task_with_model_tier(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    path = _seed(root, [_task(1, phase="build")])
+    result = _apply(root, _minimal_add_patch(modelTier="high"))
+    assert result.added_ids == (2,)
+    stored = json.loads(path.read_text(encoding="utf-8"))[TAG]["tasks"]
+    added = next(t for t in stored if t["id"] == 2)
+    assert added["modelTier"] == "high"
+    assert "complexity" not in added
+    report = json.loads(
+        (root / ".cyclopsctl" / "reports" / TAG / "complexity-report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    row = report["complexityAnalysis"][0]
+    assert row["taskId"] == 2
+    assert row["modelTier"] == "high"
+    assert "complexityScore" not in row
+
+
+def test_add_task_legacy_complexity_derives_tier(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    path = _seed(root, [_task(1, phase="build")])
+    _apply(root, _minimal_add_patch(complexity=7))
+    stored = json.loads(path.read_text(encoding="utf-8"))[TAG]["tasks"]
+    added = next(t for t in stored if t["id"] == 2)
+    assert added["complexity"] == 7
+    assert added["modelTier"] == "medium"
+    report = json.loads(
+        (root / ".cyclopsctl" / "reports" / TAG / "complexity-report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    row = report["complexityAnalysis"][0]
+    assert row["complexityScore"] == 7
+    assert row["modelTier"] == "medium"
+
+
+def test_add_task_invalid_tier_raises(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    path = _seed(root, [_task(1, phase="build")])
+    before = path.read_bytes()
+    with pytest.raises(ReplanPatchError, match="modelTier"):
+        _apply(root, _minimal_add_patch(modelTier="critical"))
+    assert path.read_bytes() == before
+
+
+def test_stuck_replan_default_tier_medium(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    path = _seed(root, [_task(1, phase="build")])
+    _apply(root, _minimal_add_patch(), default_tier="medium")
+    stored = json.loads(path.read_text(encoding="utf-8"))[TAG]["tasks"]
+    added = next(t for t in stored if t["id"] == 2)
+    assert added["modelTier"] == "medium"
+    report = json.loads(
+        (root / ".cyclopsctl" / "reports" / TAG / "complexity-report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert report["complexityAnalysis"][0]["modelTier"] == "medium"
+
+
+def test_gate_replan_no_default_tier(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    path = _seed(root, [_task(1, phase="build")])
+    _apply(root, _minimal_add_patch())
+    stored = json.loads(path.read_text(encoding="utf-8"))[TAG]["tasks"]
+    added = next(t for t in stored if t["id"] == 2)
+    assert "modelTier" not in added
+    report_path = root / ".cyclopsctl" / "reports" / TAG / "complexity-report.json"
+    assert not report_path.is_file()
+
+
+def test_modify_reorder_unaffected(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    path = _seed(
+        root,
+        [
+            _task(1, phase="orient", status="done"),
+            _task(2, phase="build", dependencies=["1"]),
+            _task(3, phase="ship"),
+        ],
+    )
+    _apply(
+        root,
+        {
+            "summary": "edit and defer only",
+            "ops": [
+                {
+                    "op": "edit",
+                    "id": "2",
+                    "set": {"title": "renamed"},
+                    "reason": "clarify",
+                },
+                {"op": "defer", "id": "3", "reason": "wait"},
+            ],
+        },
+        default_tier="medium",
+    )
+    stored = json.loads(path.read_text(encoding="utf-8"))[TAG]["tasks"]
+    by_id = {task["id"]: task for task in stored}
+    assert by_id[2]["title"] == "renamed"
+    assert "modelTier" not in by_id[2]
+    assert by_id[3]["status"] == "deferred"
+    assert "modelTier" not in by_id[3]
 
 
 @pytest.mark.parametrize(
