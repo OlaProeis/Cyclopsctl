@@ -1,6 +1,6 @@
 # Run-health monitor (pure anomaly state machine)
 
-`RunHealthMonitor` in `maintenance.py` detects multi-cycle verification anomalies using samples from the orchestrator suite. It has no I/O, git, or agent calls. Loop wiring (`record` after each cycle, `run_maintenance`, `mark_attempted`) lands in later tasks; thresholds come from `[maintenance]` via `MaintenanceConfig` (`docs/setup/maintenance-config.md`).
+`RunHealthMonitor` in `maintenance.py` detects multi-cycle verification anomalies using samples from the orchestrator suite. It has no I/O, git, or agent calls. `_run_cycle_loop` calls `record` after each eligible local cycle and `mark_attempted` after `run_maintenance` (`docs/runtime/maintenance-loop-wiring.md`). Thresholds come from `[maintenance]` via `MaintenanceConfig` (`docs/setup/maintenance-config.md`).
 
 ## Types
 

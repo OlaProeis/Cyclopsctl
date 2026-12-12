@@ -29,7 +29,7 @@ Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between
 |----------|--------|
 | `parse_maintenance_config` / `MaintenanceConfig` on `CyclopsctlConfig` | Implemented in `config.py` |
 | `RunHealthMonitor` (`maintenance.py`) | Implemented — `docs/runtime/run-health-monitor.md` |
-| `run_maintenance`, loop between-cycle hook | Planned — see `docs/prd-verification-health.md` |
+| `run_maintenance`, loop between-cycle hook | Implemented — `docs/runtime/maintenance-loop-wiring.md` |
 | CLI `--no-maintenance` on `run` / `launch` | Planned |
 
 ## Tests
