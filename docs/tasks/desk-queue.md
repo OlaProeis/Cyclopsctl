@@ -36,11 +36,11 @@ Top-level keys use snake_case matching the PRD sample:
 | `rows` | orchestrator queue rows |
 | `manual_runs` | operator-started run bookkeeping (not selectable rows) |
 
-**Row** fields: `id`, `kind`, `status`, `title`, `prd`, `prd_sha256`, `tag`, `composer_tier`, `grok_tier`, `fable_enabled`, `cycles` (positive integer or `"all"`), `run_id`, `done_at_start`, `restarts_used`, `last_event`.
+**Row** fields: `id`, `kind`, `status`, `title`, `prd`, `prd_sha256`, `tag`, `composer_tier`, `grok_tier`, `fable_enabled`, `cycles` (positive integer or `"all"`), `run_id`, `done_at_start`, `restarts_used`, `restart_done_seen` (optional int, tag `done` count at last restart decision), `last_event`.
 
 **Row status** values: `queued`, `setup`, `running`, `waiting`, `completed`, `partial`, `needs_operator`, `stopped`, `failed`, `crashed`.
 
-**ManualRun** fields: `run_id`, `argv`, `cwd`, `tag`, `cycles_requested`, `done_at_start`, `restarts_used`, `status`, `last_event`.
+**ManualRun** fields: `run_id`, `argv`, `cwd`, `tag`, `cycles_requested`, `done_at_start`, `restarts_used`, `status`, `restart_done_seen` (optional int), `last_event`.
 
 Dataclasses expose `to_dict` / `from_dict` for JSON round-trip; `QueueFile.from_dict` validates shape and version.
 

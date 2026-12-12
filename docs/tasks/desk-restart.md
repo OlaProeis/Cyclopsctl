@@ -34,7 +34,7 @@ Operator runs start from `ManualRun.argv`, and the replaced list is stored back 
 
 ## Limits
 
-Progress is the tag's `done` count. The baseline is remembered on the in-memory row or manual run (`_restart_done_seen`), not in `queue.json`. When `done` has grown since the previous restart, `restarts_used` is set to 0 before this attempt is counted.
+Progress is the tag's `done` count. The baseline is `restart_done_seen` on the row or manual run (serialized in `queue.json`; legacy in-memory `_restart_done_seen` is still read once when the field is absent). When `done` has grown since the previous restart, `restarts_used` is set to 0 before this attempt is counted.
 
 | Condition | Result |
 |-----------|--------|

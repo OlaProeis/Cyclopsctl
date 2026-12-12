@@ -16,7 +16,7 @@ Optional per-tier model overrides. Keys must be exactly `low`, `medium`, and/or 
 
 You cannot set `[routing.tiers]` and non-empty `[[routing.rules]]` in the same `[routing]` table. Config load raises `RoutingConfigError`: `routing.tiers and routing.rules cannot both be set`.
 
-Task 3 stores overrides on `RoutingConfig.tiers` as `dict[str, str] | None`. Task 4 converts that dict into the frozen `TierRoutingOverrides` dataclass.
+`parse_routing_config` stores overrides on `RoutingConfig.tiers` as the frozen `TierRoutingOverrides` dataclass (`docs/runtime/tier-routing-overrides.md`).
 
 ## `[routing.fallback]`
 
