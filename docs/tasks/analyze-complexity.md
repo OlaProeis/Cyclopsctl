@@ -18,14 +18,14 @@ Score pending native parent tasks for model routing and handover display using o
 1. Skip when `skip_analyze=True`, or when the **tag's** report already exists, `skip_if_exists=True`, and every task in the tag already carries a `complexity` score (`tag_has_unscored_tasks`). A second tag therefore never inherits the first tag's scores through colliding ids. **Defaults:** pipeline callers (`bootstrap`, `init` repair) skip if the report exists; **`cyclopsctl analyze-complexity`** and **launch PRD-change** pass `skip_if_exists=False` so new tags always get scored.
 2. Load non-done parent tasks via `list_pending_tasks()` for the active tag.
 3. Batch tasks: one agent call when count ≤ 15; larger queues split into 15-task chunks.
-4. Render template with `{{TASKS_JSON}}` (id, title, description, details per task today; the template also documents enriched fields — see [analyze-complexity-tier-prompt.md](analyze-complexity-tier-prompt.md)).
+4. Render template with `{{TASKS_JSON}}` (id, title, description, details, paths, dependencies, downstreamDependentCount, and testStrategy truncated at 600 characters). Counts are computed once for the active tag and passed into every chunk. See [analyze-complexity-enrichment.md](analyze-complexity-enrichment.md) and [analyze-complexity-tier-prompt.md](analyze-complexity-tier-prompt.md).
 5. Resolve model: `analyze_model` config or `auto` → Composer standard from `Cursor.models.list()`, fallback `composer-2.5`.
 6. Create local Cursor agent and `send_and_wait` with stderr progress. Reply text is `joined_assistant_text` on the captured run handle (see [agent-reply.md](agent-reply.md)), so split answers are one payload; injected `send_fn` mocks that only set `RunResult.result` keep working via fallback.
-7. Extract JSON with shared `extract_json_text` and validate `complexityAnalysis` items (today: integer `complexityScore` 1–10 and required metadata; tier/`oversized` validation is specified in the prompt template and wired in a follow-on task).
+7. Extract JSON with shared `extract_json_text` and validate `complexityAnalysis` items: `modelTier` (`low` / `medium` / `high`), optional boolean `oversized`, and reasoning. A score-only item (1–10) derives the tier and keeps `complexityScore`.
 8. On parse failure: one repair retry with the full joined invalid response in the prompt, then `AnalyzeComplexityError`.
 9. Merge chunk results, build report with `meta.generatedAt`, `tasksAnalyzed`, `usedResearch`.
 10. Persist report via `TaskStore.save_complexity_report(report, tag=...)` — writes the per-tag file and the global mirror.
-11. Optionally backfill `complexity` onto task records in `tasks.json` (`backfill_complexity=True` by default) under the `tasks.json` advisory lock.
+11. Optionally backfill `modelTier`, `oversized` (set only when true; a false or missing flag clears a stale key), and `complexity` when a score is present (`backfill_complexity=True` by default) under the `tasks.json` advisory lock. Oversized task ids are then logged to stderr.
 
 `config.py` resolves `complexity_report` tag-aware as well: when the active (or `--tag`) tag has its own report it is preferred over the global mirror, so routing sees the right scores.
 
@@ -40,6 +40,8 @@ Compatible with `routing.parse_complexity_payload()` — standard `complexityAna
     {
       "taskId": 1,
       "taskTitle": "...",
+      "modelTier": "low",
+      "oversized": false,
       "complexityScore": 5,
       "reasoning": "..."
     }

@@ -15,6 +15,7 @@ from cyclopsctl.tasks.analyze import (
     backfill_task_complexity,
     build_complexity_report,
     chunk_tasks,
+    compute_downstream_counts,
     load_analyze_template,
     merge_analysis_chunks,
     parse_analysis_payload,
@@ -23,6 +24,7 @@ from cyclopsctl.tasks.analyze import (
     render_analyze_repair_prompt,
     resolve_analyze_model,
     should_skip_analyze,
+    task_metadata_for_prompt,
     analyze_complexity_with_cursor,
 )
 from cyclopsctl.tasks.native_backend import NativeTaskBackend
@@ -552,3 +554,110 @@ def test_native_backend_analyze_complexity_delegates(
     assert captured["invoked"] is True
     assert captured["tag"] == "phase-5"
     assert TaskStore(project_root, backend="native").complexity_report_path().is_file()
+
+
+def test_task_metadata_includes_paths_and_test_strategy():
+    long_strategy = "s" * 650
+    task = {
+        **_sample_task(1),
+        "paths": ["src/cyclopsctl/tasks/analyze.py"],
+        "testStrategy": long_strategy,
+        "dependencies": ["2", "3"],
+    }
+    metadata = task_metadata_for_prompt(task, downstream_dependent_count=4)
+    assert metadata["paths"] == ["src/cyclopsctl/tasks/analyze.py"]
+    assert metadata["testStrategy"].endswith("...")
+    assert len(metadata["testStrategy"]) == 603
+    assert metadata["dependencies"] == ["2", "3"]
+    assert metadata["downstreamDependentCount"] == 4
+
+
+def test_downstream_counts_computed():
+    tasks = [
+        {**_sample_task(1), "dependencies": []},
+        {**_sample_task(2), "dependencies": ["1"]},
+        {**_sample_task(3), "dependencies": ["1"]},
+    ]
+    downstream_counts = compute_downstream_counts(tasks)
+    assert downstream_counts[1] == 2
+    assert downstream_counts[2] == 0
+
+
+def test_normalize_analysis_item_model_tier():
+    parsed = parse_analysis_payload(
+        {
+            "complexityAnalysis": [
+                {
+                    "taskId": 1,
+                    "taskTitle": "T",
+                    "modelTier": "High",
+                    "oversized": False,
+                    "reasoning": "x",
+                }
+            ]
+        }
+    )
+    assert parsed[0]["modelTier"] == "high"
+    assert parsed[0]["oversized"] is False
+
+
+def test_normalize_analysis_item_legacy_score():
+    parsed = parse_analysis_payload(
+        {"complexityAnalysis": [_analysis_item(1, score=7)]}
+    )
+    assert parsed[0]["modelTier"] == "medium"
+    assert parsed[0]["complexityScore"] == 7
+
+
+def test_backfill_task_complexity_sets_tier():
+    updated = backfill_task_complexity(
+        [{"id": 1}],
+        [{"taskId": 1, "modelTier": "high", "oversized": True}],
+    )
+    assert updated[0]["modelTier"] == "high"
+    assert updated[0]["oversized"] is True
+
+
+def test_backfill_clears_stale_oversized():
+    updated = backfill_task_complexity(
+        [{"id": 1, "oversized": True}],
+        [{"taskId": 1, "modelTier": "low", "oversized": False}],
+    )
+    assert "oversized" not in updated[0]
+
+
+def test_oversized_warning_emitted(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    ensure_native_layout(project_root)
+    store = TaskStore(project_root, backend="native")
+    store.save_tag_tasks([_sample_task(1)], tag="master", merge=True)
+
+    payload = _analysis_json(
+        [
+            {
+                "taskId": 1,
+                "taskTitle": "Task 1",
+                "modelTier": "high",
+                "oversized": True,
+                "reasoning": "too broad",
+            }
+        ]
+    )
+    fake_create, fake_send, _agents, _prompts = _make_sdk_mocks([payload])
+
+    ran = analyze_complexity_with_cursor(
+        project_root,
+        tag="master",
+        config=AnalyzeComplexityConfig(analyze_model="composer-2.5"),
+        create_agent=fake_create,
+        send_fn=fake_send,
+    )
+
+    assert ran is True
+    captured = capsys.readouterr()
+    assert "Oversized tasks detected (should be split):" in captured.err
+    assert "1" in captured.err

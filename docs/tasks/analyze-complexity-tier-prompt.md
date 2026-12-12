@@ -25,7 +25,7 @@ The prompt states that each task object in `{{TASKS_JSON}}` may include, beyond 
 - `dependencies` — dependency task IDs
 - `downstreamDependentCount` — how many tasks depend on this one
 
-`render_analyze_prompt` (`tasks/analyze.py`) still emits id/title/description/details until the analyze module is extended to pass the enriched fields.
+`render_analyze_prompt` (`tasks/analyze.py`) injects those fields. See `docs/tasks/analyze-complexity-enrichment.md`.
 
 ## Rendering and tests
 
