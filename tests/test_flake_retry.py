@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 from cyclopsctl.config import build_run_config
@@ -136,7 +137,7 @@ def test_exit_1_then_0_skips_fix_agent_and_records_flaky_fact(tmp_path: Path, mo
         "verify-cycle-1.log",
         "verify-cycle-1-flake.log",
     ]
-    assert seen and "re-run #1" in seen[0]
+    assert seen and "flake re-run" in seen[0]
     assert "verify-cycle-1-flake.log" in seen[0]
     assert "fix" not in seen[0]
     facts = load_facts(facts_path(root))
@@ -210,3 +211,106 @@ def test_agent_and_off_modes_do_not_retry(tmp_path: Path, monkeypatch):
         assert result is None
         assert runner.calls == []
         assert session.prompts == []
+
+
+def _init_git(root: Path) -> None:
+    env = {
+        **__import__("os").environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True, env=env)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "init"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+
+
+def test_verify_fix_with_zero_edits_skips_post_fix_rerun(tmp_path: Path, monkeypatch):
+    root = _tree(tmp_path)
+    try:
+        _init_git(root)
+    except (OSError, subprocess.CalledProcessError):
+        import pytest
+
+        pytest.skip("git not available")
+    runner = _Runner([{"exit_code": 1, "tail": "a"}, {"exit_code": 1, "tail": "b"}])
+    monkeypatch.setattr("cyclopsctl.loop.run_verification_command", runner)
+    result, session = _run(root, runner)
+    assert result is not None and not result.passed
+    assert len(session.prompts) == 1
+    assert [call["log_path"].name for call in runner.calls] == [
+        "verify-cycle-1.log",
+        "verify-cycle-1-flake.log",
+    ]
+
+
+def test_verify_fix_editing_dirty_file_triggers_post_fix_rerun(tmp_path: Path, monkeypatch):
+    root = _tree(tmp_path)
+    try:
+        _init_git(root)
+    except (OSError, subprocess.CalledProcessError):
+        import pytest
+
+        pytest.skip("git not available")
+    dirty = root / "dirty.txt"
+    dirty.write_text("before fix\n", encoding="utf-8")
+
+    class _EditingSession(_Session):
+        def run_verify_fix(self, prompt: str) -> SendRunResult:
+            dirty.write_text("after fix\n", encoding="utf-8")
+            return super().run_verify_fix(prompt)
+
+    runner = _Runner(
+        [
+            {"exit_code": 1, "tail": "first"},
+            {"exit_code": 1, "tail": "flake"},
+            {"exit_code": 0, "tail": ""},
+        ]
+    )
+    monkeypatch.setattr("cyclopsctl.loop.run_verification_command", runner)
+    session = _EditingSession()
+    result = _run_orchestrator_verification(
+        _config(root),
+        session=session,
+        task=_task(),
+        cycle_number=1,
+        impl=_impl(),
+        log=CycleLogger(),
+        interrupt=None,
+        state_tracker=None,
+    )
+    assert result is not None and result.passed
+    assert [call["log_path"].name for call in runner.calls] == [
+        "verify-cycle-1.log",
+        "verify-cycle-1-flake.log",
+        "verify-cycle-1-fix1.log",
+    ]
+
+
+def test_flake_retry_disabled_skips_flake_run(tmp_path: Path, monkeypatch):
+    root = _tree(tmp_path)
+    runner = _Runner(
+        [
+            {"exit_code": 1, "tail": "only"},
+            {"exit_code": 0, "tail": ""},
+        ]
+    )
+    monkeypatch.setattr("cyclopsctl.loop.run_verification_command", runner)
+    result, session = _run(
+        root,
+        runner,
+        config=_config(root, verification_flake_retry=False),
+    )
+    assert result is not None and result.passed
+    assert len(session.prompts) == 1
+    assert [call["log_path"].name for call in runner.calls] == [
+        "verify-cycle-1.log",
+        "verify-cycle-1-fix1.log",
+    ]

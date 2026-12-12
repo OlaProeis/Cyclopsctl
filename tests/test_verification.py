@@ -720,3 +720,129 @@ def test_next_handover_tells_agent_not_to_run_full_suite(project_tree: Path):
     handover = (project_tree / "current-handover-prompt.md").read_text(encoding="utf-8")
     assert "**Do not run the full `cargo test`**" in handover
     assert "cyclopsctl runs it once after your implementation" in handover
+
+
+def _install_verification_specs(monkeypatch, specs: list[dict]) -> list[dict]:
+    from cyclopsctl import loop
+
+    calls: list[dict] = []
+    pending = list(specs)
+
+    def _run(command: str, *, project_root, log_path, timeout_seconds, **kwargs):
+        spec = pending.pop(0) if len(pending) > 1 else pending[0]
+        code = spec.get("exit_code", 1)
+        calls.append(
+            {
+                "command": command,
+                "project_root": Path(project_root),
+                "log_path": Path(log_path),
+                "timeout_seconds": timeout_seconds,
+                **kwargs,
+            }
+        )
+        return VerificationResult(
+            command=command,
+            exit_code=code,
+            duration_seconds=0.01,
+            log_path=Path(log_path),
+            output_tail=spec.get("tail", "" if code == 0 else "test_x FAILED\n"),
+        )
+
+    monkeypatch.setattr(loop, "run_verification_command", _run)
+    return calls
+
+
+def test_loop_cycle_two_skips_flake_on_identical_failure_signature(
+    project_tree: Path, monkeypatch
+):
+    fail_a = "FAILED tests/test_a.py::test_one\n"
+    calls = _install_verification_specs(
+        monkeypatch,
+        [
+            {"exit_code": 1, "tail": fail_a},
+            {"exit_code": 1, "tail": fail_a},
+            {"exit_code": 1, "tail": fail_a},
+        ],
+    )
+    from tests.conftest import scripted_next_task
+
+    cfg = _config(
+        project_tree,
+        cycles=2,
+        verification_max_fix_attempts=0,
+    )
+    from cyclopsctl.loop import run_cycles
+    from tests.test_retry import _FakeAgent, _make_session_factory, _router
+
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 8, 9, 9),
+        router=_router(),
+        session_factory=_make_session_factory(project_tree, agent_factory=_FakeAgent),
+        sleep_fn=lambda _s: None,
+    )
+    assert len(calls) == 3
+    assert [call["log_path"].name for call in calls] == [
+        "verify-cycle-1.log",
+        "verify-cycle-1-flake.log",
+        "verify-cycle-2.log",
+    ]
+
+
+def test_loop_cycle_two_reruns_flake_when_failure_signature_changes(
+    project_tree: Path, monkeypatch
+):
+    fail_a = "FAILED tests/test_a.py::test_one\n"
+    fail_b = "FAILED tests/test_b.py::test_two\n"
+    calls = _install_verification_specs(
+        monkeypatch,
+        [
+            {"exit_code": 1, "tail": fail_a},
+            {"exit_code": 1, "tail": fail_a},
+            {"exit_code": 1, "tail": fail_b},
+            {"exit_code": 1, "tail": fail_b},
+        ],
+    )
+    from tests.conftest import scripted_next_task
+    from cyclopsctl.loop import run_cycles
+    from tests.test_retry import _FakeAgent, _make_session_factory, _router
+
+    cfg = _config(
+        project_tree,
+        cycles=2,
+        verification_max_fix_attempts=0,
+    )
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 8, 9, 9),
+        router=_router(),
+        session_factory=_make_session_factory(project_tree, agent_factory=_FakeAgent),
+        sleep_fn=lambda _s: None,
+    )
+    assert len(calls) == 4
+    assert calls[3]["log_path"].name == "verify-cycle-2-flake.log"
+
+
+def test_loop_flake_retry_false_skips_immediate_repeat(project_tree: Path, monkeypatch):
+    calls = _install_verification_specs(
+        monkeypatch,
+        [
+            {"exit_code": 1, "tail": "FAILED tests/test_a.py::test_one\n"},
+            {"exit_code": 0, "tail": ""},
+        ],
+    )
+    from tests.conftest import scripted_next_task
+    from cyclopsctl.loop import run_cycles
+    from tests.test_retry import _FakeAgent, _make_session_factory, _router
+
+    cfg = _config(project_tree, verification_flake_retry=False)
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(project_tree, agent_factory=_FakeAgent),
+        sleep_fn=lambda _s: None,
+    )
+    assert len(calls) == 2
+    assert calls[1]["log_path"].name == "verify-cycle-1-fix1.log"
+    assert all("flake" not in call["log_path"].name for call in calls)
