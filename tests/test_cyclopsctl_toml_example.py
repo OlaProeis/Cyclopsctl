@@ -35,6 +35,41 @@ def test_orchestrator_toml_example_parses_as_toml():
     tomllib.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
 
 
+def _strip_hash_comments(text: str) -> str:
+    """Drop comment lines and inline ``#`` suffixes for example TOML smoke tests."""
+    kept: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") or not stripped:
+            continue
+        if "#" in line:
+            line = line.split("#", 1)[0].rstrip()
+        if line.strip():
+            kept.append(line)
+    return "\n".join(kept)
+
+
+TIER_ROUTING_EXAMPLE_KEYS = (
+    "escalate_on_failure",
+    "missing_tier",
+    "nudge_min_tier",
+)
+
+
+def test_orchestrator_toml_example_documents_tier_routing_keys():
+    text = EXAMPLE_CONFIG.read_text(encoding="utf-8")
+    assert "escalate_on_failure" in text
+    assert "[routing.tiers]" in text or "routing.tiers" in text
+    assert re.search(r'#\s*low\s*=\s*"composer"', text)
+    assert re.search(r'#\s*medium\s*=\s*"grok"', text)
+    assert re.search(r'#\s*high\s*=\s*"neon"', text)
+    assert re.search(r"missing_tier\s*=", text)
+    for key in TIER_ROUTING_EXAMPLE_KEYS:
+        assert key in text
+    stripped = _strip_hash_comments(text)
+    tomllib.loads(stripped)
+
+
 def test_orchestrator_toml_example_has_cloud_section():
     text = EXAMPLE_CONFIG.read_text(encoding="utf-8")
     assert "[cloud]" in text
