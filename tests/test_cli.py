@@ -150,6 +150,9 @@ def test_log_and_exit_agent_run_omits_recovery_diagnosis_when_absent(
 
 
 def test_run_command_desk_integration_call_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cyclopsctl.desk_run import ENV_DESK_RUN_ID
+
+    monkeypatch.delenv(ENV_DESK_RUN_ID, raising=False)
     order: list[str] = []
     monkeypatch.setattr(sys, "platform", "win32")
 
