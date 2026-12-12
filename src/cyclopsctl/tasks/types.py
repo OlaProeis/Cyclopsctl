@@ -48,6 +48,8 @@ class NextTaskResult:
     complexity: int | None
     tag: str | None
     description: str | None = None
+    model_tier: str | None = None
+    oversized: bool = False
 
     @property
     def numeric_id(self) -> int:
@@ -78,6 +80,8 @@ class TaskShowDetail:
     needs_repo: bool = False
     result_path: str | None = None
     paths: tuple[str, ...] | None = None
+    model_tier: str | None = None
+    oversized: bool = False
 
     @property
     def numeric_id(self) -> int:

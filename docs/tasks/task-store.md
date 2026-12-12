@@ -26,7 +26,8 @@ Native backend persistence lives under `.cyclopsctl/` with tag-keyed JSON.
 | `load_tag_tasks` / `save_tag_tasks` | Per-tag queue helpers with merge support |
 | `load_tag_state` / `save_tag_state` / `set_current_tag` | Active tag pointer (defaults to `master` when missing) |
 | `load_complexity_report` / `save_complexity_report` | Complexity report JSON; `save_complexity_report(report, tag=...)` writes `reports/<tag>/` plus the global mirror |
-| `tag_complexity_report_path` / `tag_has_unscored_tasks` | Per-tag report path (tag name sanitized) and "needs analyze" check |
+| `tag_complexity_report_path` / `tag_has_unscored_tasks` | Per-tag report path (tag name sanitized) and "needs analyze" check (tier or legacy `complexity`) |
+| `merge_complexity_rows` | Persist report rows to disk, or apply rows onto task dicts (`modelTier` / `oversized` / `complexityScore`) — see `docs/tasks/task-tier-fields.md` |
 | `validate_no_circular_dependencies` | Rejects cycles before persist |
 | `TaskStore` | Dataclass wrapper binding `project_root` + backend |
 
@@ -49,7 +50,7 @@ Controlled exceptions (not silent fallbacks on required reads):
 
 ## Schema
 
-`tasks.json` top level is tag-keyed. Each tag entry has a `tasks` array. Task objects use these fields: `id`, `title`, `description`, `details`, `testStrategy`, `priority`, `dependencies`, `status`, `complexity`, and optional extras such as `updatedAt`, `phase` (non-empty string when present), and `attempt` (integer `>= 1` when present), validated by `validate_stored_task_optional_fields` — see `docs/tasks/task-phase-field.md` and `docs/tasks/task-attempt-field.md`. Tasks are flat — there is no `subtasks` field or nesting.
+`tasks.json` top level is tag-keyed. Each tag entry has a `tasks` array. Task objects use these fields: `id`, `title`, `description`, `details`, `testStrategy`, `priority`, `dependencies`, `status`, `complexity`, and optional extras such as `updatedAt`, `phase` (non-empty string when present), `attempt` (integer `>= 1` when present), and model-tier keys (`modelTier`, `tierReason`, `oversized`) — see `docs/tasks/task-tier-fields.md`. Validated by `validate_stored_task_optional_fields` — see also `docs/tasks/task-phase-field.md` and `docs/tasks/task-attempt-field.md`. Tasks are flat — there is no `subtasks` field or nesting.
 
 **Older flat shape migration:** `load_tasks_document` accepts an older flat
 `{"tasks": [...]}` document (written by pre-tag versions or by an agent that saved

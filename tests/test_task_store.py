@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from cyclopsctl.tasks.cli import format_show_plain, get_task_show_detail
+from cyclopsctl.tasks.models import KNOWN_OPTIONAL_FIELDS
+from cyclopsctl.tasks.types import NextTaskResult
 from cyclopsctl.tasks.store import (
     CircularDependencyError,
     TagState,
@@ -21,6 +23,8 @@ from cyclopsctl.tasks.store import (
     load_tag_state,
     load_tag_tasks,
     load_tasks_document,
+    merge_complexity_rows,
+    tag_has_unscored_tasks,
     resolve_complexity_report_path,
     resolve_tag_state_path,
     resolve_tasks_json_path,
@@ -413,3 +417,69 @@ def test_validate_stored_task_topics_rejects_non_list() -> None:
 def test_validate_stored_task_topics_rejects_non_string_entries() -> None:
     with pytest.raises(TaskStoreValidationError, match=r"topics\[1\] must be a string"):
         validate_stored_task_topics(["desk", 2], task_id=3)
+
+
+def test_known_optional_fields_has_tier_fields() -> None:
+    assert "modelTier" in KNOWN_OPTIONAL_FIELDS
+    assert "tierReason" in KNOWN_OPTIONAL_FIELDS
+    assert "oversized" in KNOWN_OPTIONAL_FIELDS
+
+
+def test_tag_has_unscored_tasks_tier_classified() -> None:
+    tasks = [
+        {**_sample_task(1, status="pending"), "modelTier": "medium", "complexity": None},
+        {**_sample_task(2, status="in-progress"), "modelTier": "medium", "complexity": None},
+    ]
+    assert tag_has_unscored_tasks(tasks) is False
+
+
+def test_tag_has_unscored_tasks_legacy_scored() -> None:
+    tasks = [
+        {**_sample_task(1), "complexity": 5},
+        {**_sample_task(2, status="done"), "complexity": None},
+    ]
+    assert tag_has_unscored_tasks(tasks) is False
+
+
+def test_tag_has_unscored_tasks_unclassified() -> None:
+    tasks = [
+        {**_sample_task(1), "complexity": None},
+        {**_sample_task(2, status="done"), "complexity": None},
+        {**_sample_task(3), "complexity": None},
+    ]
+    assert tag_has_unscored_tasks(tasks) is True
+
+
+def test_merge_complexity_rows_modelTier() -> None:
+    task = {**_sample_task(1), "complexity": None}
+    task.pop("modelTier", None)
+    merged = merge_complexity_rows(
+        [task],
+        [{"taskId": 1, "modelTier": "high", "oversized": True}],
+    )
+    assert merged[0]["modelTier"] == "high"
+    assert merged[0]["oversized"] is True
+
+
+def test_merge_complexity_rows_clears_oversized() -> None:
+    task = {**_sample_task(1), "oversized": True}
+    merged = merge_complexity_rows(
+        [task],
+        [{"taskId": 1, "modelTier": "low", "oversized": False}],
+    )
+    assert "oversized" not in merged[0]
+
+
+def test_next_task_result_new_fields() -> None:
+    result = NextTaskResult(
+        task_id="1",
+        title="T",
+        status="pending",
+        priority="high",
+        complexity=None,
+        tag="master",
+        model_tier="medium",
+        oversized=True,
+    )
+    assert result.model_tier == "medium"
+    assert result.oversized is True
