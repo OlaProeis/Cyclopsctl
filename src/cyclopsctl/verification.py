@@ -28,7 +28,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cyclopsctl.subprocess_util import run_bytes
 
@@ -42,6 +42,12 @@ DEFAULT_VERIFICATION_EVERY_N_CYCLES = 1
 DEFAULT_VERIFICATION_TIMEOUT_MINUTES = 30
 DEFAULT_VERIFICATION_MAX_FIX_ATTEMPTS = 1
 DEFAULT_VERIFICATION_ON_FAILURE = "continue"
+DEFAULT_VERIFICATION_MODE = "targeted"
+DEFAULT_VERIFICATION_TARGETED_COMMAND = ""
+DEFAULT_VERIFICATION_FULL_EVERY_N_CYCLES = 5
+DEFAULT_VERIFICATION_FULL_ON_TAG_COMPLETE = True
+
+VERIFICATION_MODE_CHOICES: tuple[str, ...] = ("targeted", "full")
 
 # Characters of trailing output shown to the fix agent and kept in facts.
 OUTPUT_TAIL_CHARS = 6_000
@@ -57,6 +63,10 @@ _VERIFICATION_KEYS: tuple[str, ...] = (
     "on_failure",
     "flake_retry",
     "escalate_new_regressions",
+    "mode",
+    "targeted_command",
+    "full_every_n_cycles",
+    "full_on_tag_complete",
 )
 
 _RE_PYTEST_FAILED = re.compile(r"^FAILED\s+([^\s-]+)")
@@ -103,6 +113,10 @@ class VerificationConfig:
     on_failure: str = DEFAULT_VERIFICATION_ON_FAILURE
     flake_retry: bool = True
     escalate_new_regressions: bool = True
+    mode: Literal["targeted", "full"] = DEFAULT_VERIFICATION_MODE
+    targeted_command: str = DEFAULT_VERIFICATION_TARGETED_COMMAND
+    full_every_n_cycles: int = DEFAULT_VERIFICATION_FULL_EVERY_N_CYCLES
+    full_on_tag_complete: bool = DEFAULT_VERIFICATION_FULL_ON_TAG_COMPLETE
 
     @property
     def orchestrator_runs(self) -> bool:
@@ -155,6 +169,12 @@ def _parse_strict_bool(key: str, raw: Any) -> bool:
     if isinstance(raw, bool):
         return raw
     raise VerificationConfigError(f"verification.{key} must be a boolean (got: {raw!r})")
+
+
+def _parse_verification_string(key: str, raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise VerificationConfigError(f"verification.{key} must be a string (got: {raw!r})")
+    return raw.strip()
 
 
 def _normalize_test_id(raw: str) -> str:
@@ -306,6 +326,33 @@ def parse_verification_config(
         else _parse_strict_bool("escalate_new_regressions", escalate_raw)
     )
 
+    mode_raw = _pick("mode")
+    mode_parsed = defaults.mode if mode_raw is None else _parse_choice(
+        "mode", mode_raw, VERIFICATION_MODE_CHOICES
+    )
+    mode: Literal["targeted", "full"] = mode_parsed  # type: ignore[assignment]
+
+    targeted_raw = _pick("targeted_command")
+    targeted_command = (
+        defaults.targeted_command
+        if targeted_raw is None
+        else _parse_verification_string("targeted_command", targeted_raw)
+    )
+
+    full_every_raw = _pick("full_every_n_cycles")
+    full_every_n_cycles = (
+        defaults.full_every_n_cycles
+        if full_every_raw is None
+        else _parse_positive_int("full_every_n_cycles", full_every_raw, allow_zero=True)
+    )
+
+    full_on_tag_raw = _pick("full_on_tag_complete")
+    full_on_tag_complete = (
+        defaults.full_on_tag_complete
+        if full_on_tag_raw is None
+        else _parse_strict_bool("full_on_tag_complete", full_on_tag_raw)
+    )
+
     return VerificationConfig(
         run_by=run_by,
         command=command,
@@ -315,6 +362,10 @@ def parse_verification_config(
         on_failure=on_failure,
         flake_retry=flake_retry,
         escalate_new_regressions=escalate_new_regressions,
+        mode=mode,
+        targeted_command=targeted_command,
+        full_every_n_cycles=full_every_n_cycles,
+        full_on_tag_complete=full_on_tag_complete,
     )
 
 
