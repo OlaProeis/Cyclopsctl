@@ -30,6 +30,7 @@ from cyclopsctl.project_setup import (
 from cyclopsctl.prompt import render_synced_handover
 from cyclopsctl.tasks.types import TaskShowDetail
 from cyclopsctl.tasks.store import save_tag_tasks, set_current_tag
+from cyclopsctl.upgrade import CURRENT_LAYOUT_VERSION, PROJECT_METADATA_REL
 from cyclopsctl.workflow_gen import (
     install_cyclopsctl_cursor_rules,
     install_cyclopsctl_skill,
@@ -915,3 +916,32 @@ def test_format_ready_message_includes_status():
         tag="master",
     )
     assert format_ready_message(fresh).startswith("Ready.")
+
+
+def test_run_project_setup_stamps_project_metadata(
+    greenfield_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _mock_native_parse_analyze(monkeypatch)
+    config = resolve_project_setup_config(
+        project_root=greenfield_root,
+        assume_yes=True,
+    )
+
+    run_project_setup(config, env={})
+
+    project_json = greenfield_root / PROJECT_METADATA_REL
+    assert project_json.is_file()
+    payload = json.loads(project_json.read_text(encoding="utf-8"))
+    assert payload["layoutVersion"] == CURRENT_LAYOUT_VERSION
+
+
+def test_run_project_setup_dry_run_skips_project_metadata_stamp(greenfield_root: Path):
+    config = resolve_project_setup_config(
+        project_root=greenfield_root,
+        dry_run=True,
+    )
+
+    run_project_setup(config, env={})
+
+    assert not (greenfield_root / PROJECT_METADATA_REL).exists()

@@ -36,6 +36,7 @@ Loads project `.env` via `env.load_project_env()` before the API key check.
 4. **Parse / analyze** — native parse-prd only when no tasks exist for the tag; analyze-complexity when tasks exist but the report is missing.
 5. **Handover sync** — when handover is missing, `# Task ID: 0`, or stale vs `cyclopsctl tasks next`.
 6. **Parse state** — writes `.cyclopsctl/last-parsed-prd.json` only after a successful first parse.
+7. **Layout stamp** — on non-dry-run completion, `stamp_project_metadata()` writes `.cyclopsctl/project.json` at `CURRENT_LAYOUT_VERSION` (skipped when `dry_run=True`). See `docs/tasks/project-setup-layout-stamp.md`.
 
 ## Changed PRD guard
 
@@ -69,6 +70,6 @@ Re-runs on a healthy project set `already_ready=True` with an empty `repairs` tu
 
 ## Tests
 
-`tests/test_project_setup.py` — matrix coverage for fresh, partial, healthy, missing PRD/env, changed PRD with existing tasks, and last-parsed state persistence.
+`tests/test_project_setup.py` — matrix coverage for fresh, partial, healthy, missing PRD/env, changed PRD with existing tasks, last-parsed state persistence, and layout stamp vs dry-run skip.
 
 `tests/test_init_integration.py` — CLI integration for `cyclopsctl init` delegating to this engine.
