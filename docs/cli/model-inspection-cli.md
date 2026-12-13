@@ -15,10 +15,11 @@ Uses `CURSOR_API_KEY` from the environment when set. Exit code **1** if `Cursor.
 | Symbol | Module | Role |
 |--------|--------|------|
 | `fetch_model_inventory` | `models.py` | Calls SDK list + `discover_model_capabilities` |
-| `format_models_diagnostic` | `models.py` | Human-readable inventory and routing table |
+| `format_models_diagnostic` | `models.py` | Human-readable inventory, routing table, tier mappings, Grok advanced |
+| `format_model_display_name` | `models.py` | Short labels from `ModelSelection` params (see `docs/runtime/model-display-names.md`) |
 | `run_models_inspection` | `cli.py` | Testable entry point for the subcommand |
 
-Output includes every model id, display name, variant params, the resolved Composer (1–5), Grok (6–8), and Fable (9–10) presets when available, plus optional Opus availability for custom rules.
+Output includes every model id, display name, variant params, the resolved Composer (1–5), Grok (6–8), and Fable (9–10) presets when available, **Grok advanced** and **Tier mappings** (`low` / `medium` / `high`), plus optional Opus availability for custom rules.
 
 ## Errors
 
