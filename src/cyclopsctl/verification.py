@@ -22,6 +22,7 @@ import hashlib
 import logging
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -697,10 +698,457 @@ def build_verification_fix_prompt(
     )
 
 
+_PYTEST_FILE_CAP = 25
+_JS_SOURCE_SUFFIXES: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_PRODUCTION_SUFFIXES: frozenset[str] = frozenset(
+    {".py", ".rs", ".go", *_JS_SOURCE_SUFFIXES}
+)
+_DOC_BASENAMES: frozenset[str] = frozenset({"readme.md", "changelog.md"})
+_RUST_CRATE_ROOT_FILES: frozenset[str] = frozenset({"lib.rs", "main.rs", "mod.rs"})
+
+
+@dataclass(frozen=True)
+class ResolvedVerificationPlan:
+    """Targeted, full, or skipped verification for one cycle."""
+
+    tier: Literal["targeted", "full", "skip"]
+    command: str | None
+    target_files: tuple[str, ...]
+    reason: str
+
+
+def resolve_verification_plan(
+    config: VerificationConfig,
+    *,
+    full_command: str,
+    project_root: Path,
+    cycle_number: int,
+    completed_since_full: int,
+    task_paths: Sequence[str],
+    changed_paths: Sequence[str],
+    is_tag_complete_check: bool = False,
+) -> ResolvedVerificationPlan:
+    """Map task paths and changed files to a targeted, full, or skipped command.
+
+    Filesystem checks are read-only. ``cycle_number`` is recorded on the periodic
+    full-suite reason so operators can see which cycle forced the suite.
+    """
+    root = project_root.resolve()
+    forced = _forced_full_reason(
+        config,
+        cycle_number=cycle_number,
+        completed_since_full=completed_since_full,
+        is_tag_complete_check=is_tag_complete_check,
+    )
+    if forced is not None:
+        return ResolvedVerificationPlan("full", full_command, (), forced)
+
+    changed = _normalize_rel_paths(changed_paths, root)
+    if changed and all(_is_bookkeeping_doc(path) for path in changed):
+        return ResolvedVerificationPlan(
+            "skip",
+            None,
+            (),
+            "docs-only change; full suite deferred",
+        )
+
+    candidates = tuple(
+        sorted(
+            {
+                path
+                for path in (*_normalize_rel_paths(task_paths, root), *changed)
+                if not _is_excluded_candidate(path)
+            }
+        )
+    )
+    template = config.targeted_command.strip()
+    if template and "{files}" not in template:
+        return ResolvedVerificationPlan(
+            "targeted",
+            template,
+            (),
+            "explicit targeted command",
+        )
+
+    kind = _detect_verification_kind(full_command)
+    if template and "{files}" in template:
+        files = _matching_files_for_kind(root, candidates, kind)
+        if files:
+            shown = files[:_PYTEST_FILE_CAP] if kind == "pytest" else files
+            return ResolvedVerificationPlan(
+                "targeted",
+                template.replace("{files}", _quote_paths(shown)),
+                shown,
+                "targeted command template",
+            )
+    else:
+        derived = _derive_targeted_command(root, candidates, full_command, kind)
+        if derived is not None:
+            return derived
+
+    if any(_is_production_source(path) for path in candidates):
+        return ResolvedVerificationPlan(
+            "full",
+            full_command,
+            (),
+            "no matching targeted tests found; falling back to full suite",
+        )
+    return ResolvedVerificationPlan("skip", None, (), "no production changes to verify")
+
+
+def _forced_full_reason(
+    config: VerificationConfig,
+    *,
+    cycle_number: int,
+    completed_since_full: int,
+    is_tag_complete_check: bool,
+) -> str | None:
+    if is_tag_complete_check and config.full_on_tag_complete:
+        return "tag completion requires full verification"
+    if config.mode == "full":
+        return "verification mode is full"
+    if (
+        config.full_every_n_cycles > 0
+        and (completed_since_full + 1) >= config.full_every_n_cycles
+    ):
+        return (
+            f"full suite every {config.full_every_n_cycles} cycles "
+            f"(cycle {cycle_number})"
+        )
+    return None
+
+
+def _normalize_rel_paths(paths: Sequence[str], root: Path) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for raw in paths:
+        text = str(raw).strip().replace("\\", "/")
+        if not text:
+            continue
+        candidate = Path(text)
+        if candidate.is_absolute():
+            try:
+                rel = candidate.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+        else:
+            rel = text[2:] if text.startswith("./") else text
+            rel = rel.lstrip("/")
+            if not rel or rel.startswith("../"):
+                continue
+        normalized.append(rel)
+    return tuple(normalized)
+
+
+def _is_bookkeeping_doc(rel: str) -> bool:
+    lower = rel.lower()
+    if lower.startswith("docs/") or lower.startswith("ai-context/"):
+        return True
+    name = lower.rsplit("/", 1)[-1]
+    if name in _DOC_BASENAMES or lower.endswith(".md"):
+        return True
+    return False
+
+
+def _is_excluded_candidate(rel: str) -> bool:
+    return rel.lower().startswith(".cyclopsctl/") or _is_bookkeeping_doc(rel)
+
+
+def _is_production_source(rel: str) -> bool:
+    if _is_excluded_candidate(rel) or _is_test_path(rel):
+        return False
+    return Path(rel).suffix.lower() in _PRODUCTION_SUFFIXES
+
+
+def _is_test_path(rel: str) -> bool:
+    name = Path(rel).name.lower()
+    if name == "conftest.py":
+        return True
+    if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
+        return True
+    if name.endswith("_test.go"):
+        return True
+    if ".test." in name or ".spec." in name:
+        return True
+    parts = rel.lower().split("/")
+    return name.endswith(".rs") and "tests" in parts
+
+
+def _detect_verification_kind(full_command: str) -> str:
+    if re.search(r"\bcargo(?:\.exe)?\s+test\b", full_command, re.IGNORECASE):
+        return "cargo"
+    if re.search(r"\bgo(?:\.exe)?\s+test\b", full_command, re.IGNORECASE):
+        return "go"
+    if re.search(r"\bpytest\b", full_command, re.IGNORECASE):
+        return "pytest"
+    if re.search(r"\bvitest\b", full_command, re.IGNORECASE):
+        return "vitest"
+    if re.search(r"\bjest\b", full_command, re.IGNORECASE):
+        return "jest"
+    return ""
+
+
+def _matching_files_for_kind(
+    root: Path, candidates: Sequence[str], kind: str
+) -> tuple[str, ...]:
+    if kind == "pytest":
+        return _pytest_test_files(root, candidates)
+    if kind in {"jest", "vitest"}:
+        return _js_test_files(root, candidates)
+    if kind == "go":
+        return tuple(
+            path for path in candidates if path.endswith(".go") and (root / path).is_file()
+        )
+    if kind == "cargo":
+        return tuple(
+            path for path in candidates if path.endswith(".rs") and (root / path).is_file()
+        )
+    return ()
+
+
+def _derive_targeted_command(
+    root: Path,
+    candidates: Sequence[str],
+    full_command: str,
+    kind: str,
+) -> ResolvedVerificationPlan | None:
+    if kind == "pytest":
+        files = _pytest_test_files(root, candidates)[:_PYTEST_FILE_CAP]
+        if not files:
+            return None
+        prefix = _command_prefix(full_command, "pytest")
+        return ResolvedVerificationPlan(
+            "targeted",
+            f"{prefix} -q {_quote_paths(files)}",
+            files,
+            "pytest targeted files",
+        )
+    if kind == "cargo":
+        return _cargo_plan(root, candidates)
+    if kind == "go":
+        return _go_plan(root, candidates)
+    if kind in {"jest", "vitest"}:
+        files = _js_test_files(root, candidates)
+        if not files:
+            return None
+        prefix = _command_prefix(full_command, kind)
+        return ResolvedVerificationPlan(
+            "targeted",
+            f"{prefix} {_quote_paths(files)}",
+            files,
+            f"{kind} targeted files",
+        )
+    return None
+
+
+def _pytest_test_files(root: Path, candidates: Sequence[str]) -> tuple[str, ...]:
+    found: set[str] = set()
+    tests_root = root / "tests"
+    for rel in candidates:
+        path = root / rel
+        if path.is_file() and _is_direct_pytest_file(rel):
+            found.add(rel)
+        if Path(rel).suffix.lower() != ".py" or _is_test_path(rel):
+            continue
+        stem = Path(rel).stem
+        if not stem or not tests_root.is_dir():
+            continue
+        for test_path in tests_root.rglob("*.py"):
+            if not test_path.is_file():
+                continue
+            if _pytest_name_matches_stem(test_path.name, stem):
+                found.add(test_path.resolve().relative_to(root).as_posix())
+    return tuple(sorted(found))
+
+
+def _is_direct_pytest_file(rel: str) -> bool:
+    name = Path(rel).name
+    if not name.endswith(".py") or name == "conftest.py":
+        return False
+    return name.startswith("test_") or name.endswith("_test.py")
+
+
+def _pytest_name_matches_stem(name: str, stem: str) -> bool:
+    if name == "conftest.py" or not name.endswith(".py"):
+        return False
+    base = name[: -len(".py")]
+    if base == f"test_{stem}":
+        return True
+    if base.startswith(f"test_{stem}_") and len(base) > len(f"test_{stem}_"):
+        return True
+    prefix = "test_"
+    suffix = f"_{stem}"
+    return base.startswith(prefix) and base.endswith(suffix) and len(base) > len(prefix) + len(suffix)
+
+
+def _cargo_plan(root: Path, candidates: Sequence[str]) -> ResolvedVerificationPlan | None:
+    rust_files = [
+        path for path in candidates if path.endswith(".rs") and (root / path).is_file()
+    ]
+    if not rust_files:
+        return None
+    modules = [_rust_module_name(path) for path in rust_files]
+    if len(rust_files) == 1 and modules[0] is not None:
+        return ResolvedVerificationPlan(
+            "targeted",
+            f"cargo test {modules[0]}",
+            (rust_files[0],),
+            "cargo module filter",
+        )
+    packages: list[str] = []
+    for rel in rust_files:
+        name = _nearest_cargo_package(root, rel)
+        if name and name not in packages:
+            packages.append(name)
+    if not packages:
+        return None
+    flags = " ".join(f"-p {name}" for name in sorted(packages))
+    return ResolvedVerificationPlan(
+        "targeted",
+        f"cargo test {flags}",
+        tuple(sorted(rust_files)),
+        "cargo package filter",
+    )
+
+
+def _rust_module_name(rel: str) -> str | None:
+    parts = rel.split("/")
+    if len(parts) < 2 or parts[-2] != "src" or not parts[-1].endswith(".rs"):
+        return None
+    if parts[-1] in _RUST_CRATE_ROOT_FILES:
+        return None
+    return parts[-1][: -len(".rs")]
+
+
+def _nearest_cargo_package(root: Path, rel: str) -> str | None:
+    current = (root / rel).parent
+    root_resolved = root.resolve()
+    while True:
+        try:
+            current.resolve().relative_to(root_resolved)
+        except ValueError:
+            return None
+        manifest = current / "Cargo.toml"
+        if manifest.is_file():
+            name = _cargo_package_name(manifest)
+            if name:
+                return name
+        if current.resolve() == root_resolved:
+            return None
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+def _cargo_package_name(manifest: Path) -> str | None:
+    try:
+        lines = manifest.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    in_package = False
+    for line in lines:
+        stripped = line.split("#", 1)[0].strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_package = stripped == "[package]"
+            continue
+        if not in_package or not stripped.startswith("name"):
+            continue
+        _key, sep, rest = stripped.partition("=")
+        if not sep:
+            continue
+        name = rest.strip().strip('"').strip("'")
+        return name or None
+    return None
+
+
+def _go_plan(root: Path, candidates: Sequence[str]) -> ResolvedVerificationPlan | None:
+    go_files = [
+        path for path in candidates if path.endswith(".go") and (root / path).is_file()
+    ]
+    if not go_files:
+        return None
+    dirs: list[str] = []
+    for rel in go_files:
+        parent = Path(rel).parent.as_posix()
+        if parent not in dirs:
+            dirs.append(parent)
+    args = ["go", "test"]
+    for directory in sorted(dirs):
+        if directory in {"", "."}:
+            args.append("./...")
+        else:
+            args.append(f"./{directory}/...")
+    return ResolvedVerificationPlan(
+        "targeted",
+        " ".join(args),
+        tuple(sorted(go_files)),
+        "go package tests",
+    )
+
+
+def _js_test_files(root: Path, candidates: Sequence[str]) -> tuple[str, ...]:
+    found: set[str] = set()
+    for rel in candidates:
+        path = root / rel
+        if path.is_file() and _is_js_test_name(Path(rel).name):
+            found.add(rel)
+        if Path(rel).suffix.lower() not in _JS_SOURCE_SUFFIXES or _is_js_test_name(Path(rel).name):
+            continue
+        stem = Path(rel).stem
+        parent = Path(rel).parent
+        for candidate in _js_test_candidates(parent, stem):
+            if (root / candidate).is_file():
+                found.add(candidate.as_posix())
+    return tuple(sorted(found))
+
+
+def _is_js_test_name(name: str) -> bool:
+    lower = name.lower()
+    return ".test." in lower or ".spec." in lower
+
+
+def _js_test_candidates(parent: Path, stem: str) -> tuple[Path, ...]:
+    names: list[Path] = []
+    for suffix in _JS_SOURCE_SUFFIXES:
+        file_name_test = f"{stem}.test{suffix}"
+        file_name_spec = f"{stem}.spec{suffix}"
+        names.append(parent / file_name_test)
+        names.append(parent / file_name_spec)
+        names.append(parent / "__tests__" / file_name_test)
+        names.append(parent / "__tests__" / file_name_spec)
+    parts = parent.parts
+    if parts and parts[0] == "src":
+        mirrored = Path("tests").joinpath(*parts[1:])
+        for suffix in _JS_SOURCE_SUFFIXES:
+            names.append(mirrored / f"{stem}.test{suffix}")
+            names.append(mirrored / f"{stem}.spec{suffix}")
+    return tuple(names)
+
+
+def _command_prefix(full_command: str, tool: str) -> str:
+    try:
+        tokens = shlex.split(full_command, posix=(os.name != "nt"))
+    except ValueError:
+        tokens = full_command.split()
+    tool_lower = tool.lower()
+    for index, token in enumerate(tokens):
+        base = Path(token).name.lower()
+        if base == tool_lower or base.startswith(f"{tool_lower}."):
+            return " ".join(tokens[: index + 1])
+    if tool_lower == "pytest":
+        return "python -m pytest"
+    return tool
+
+
+def _quote_paths(paths: Sequence[str]) -> str:
+    return " ".join(shlex.quote(path) for path in paths)
+
+
 __all__ = [
     "DEFAULT_VERIFICATION_RUN_BY",
     "VERIFICATION_ON_FAILURE_CHOICES",
     "VERIFICATION_RUN_BY_CHOICES",
+    "ResolvedVerificationPlan",
     "VerificationConfig",
     "VerificationConfigError",
     "VerificationFailedError",
@@ -710,6 +1158,7 @@ __all__ = [
     "extract_failing_test_files",
     "format_verification_summary",
     "parse_verification_config",
+    "resolve_verification_plan",
     "run_verification_command",
     "unique_verification_log_path",
     "verification_log_path",

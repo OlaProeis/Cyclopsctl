@@ -1,6 +1,6 @@
 # Two-tier verification configuration
 
-Cyclopsctl can alternate **targeted** verification (fast, task-scoped) with periodic **full** suite runs so overnight cycles spend less time on redundant full builds while still catching integration regressions. This document covers the `[verification]` keys that describe that schedule. **Parsing and validation** live in `verification.py`; **when** each kind runs in the loop is implemented separately (`resolve_verification_plan` — see orchestrator verification wiring).
+Cyclopsctl can alternate **targeted** verification (fast, task-scoped) with periodic **full** suite runs so overnight cycles spend less time on redundant full builds while still catching integration regressions. This document covers the `[verification]` keys that describe that schedule. **Parsing and validation** live in `verification.py`. Choosing targeted, full, or skip for a cycle is `resolve_verification_plan` (`verification-plan.md`); the cycle loop does not call it yet.
 
 ## Keys
 
@@ -49,7 +49,7 @@ Commented defaults and field descriptions also appear in `cyclopsctl.toml.exampl
 
 | Module | Role |
 |--------|------|
-| `verification.py` | `VerificationConfig` fields, `parse_verification_config`, `VERIFICATION_MODE_CHOICES` |
+| `verification.py` | `VerificationConfig` fields, `parse_verification_config`, `VERIFICATION_MODE_CHOICES`, `resolve_verification_plan` (`verification-plan.md`) |
 
 | Test module | Coverage |
 |-------------|----------|
