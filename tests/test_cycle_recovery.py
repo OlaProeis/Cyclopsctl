@@ -1,13 +1,14 @@
-"""Tests for cycle_commit extraction, consecutive-restore loop breaker, and run-start dirty guard."""
+"""Tests for cycle recovery extraction, repeated path-breach escalation, and restart context."""
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from cyclopsctl import cycle_commit, loop
+from cyclopsctl import cycle_commit, cycle_recovery, loop
 from cyclopsctl.config import CyclopsctlConfig, GitConfig
 from cyclopsctl.failure_recovery import recover_failed_run, restore_introduced_paths
 from cyclopsctl.logging import CycleLogger
@@ -245,3 +246,158 @@ def test_cycle_commit_restore_protects_run_start_dirty_file(tmp_path: Path) -> N
     )
     assert restored is False
     assert dirty_file.read_text(encoding="utf-8") == "operator wip\n"
+
+
+def test_loop_reexports_cycle_recovery_symbols() -> None:
+    for name in (
+        "_recovery_case",
+        "_offer_exception_recovery",
+        "_invoke_run_recovery",
+        "_affected_task_ids",
+        "_reset_guard_after_recovery",
+        "_refresh_after_recovery",
+        "escalate_repeated_path_breach",
+        "load_and_consume_restart_context",
+        "apply_restart_context_tier",
+    ):
+        assert getattr(loop, name) is getattr(cycle_recovery, name)
+
+
+def test_escalate_repeated_path_breach_calls_recovery_once() -> None:
+    exc = PathBreachError(7, ("conflict.py",))
+    calls: list[dict] = []
+
+    def resume(**kwargs):
+        calls.append(kwargs)
+        return True
+
+    resumed = cycle_recovery.escalate_repeated_path_breach(
+        exc,
+        consecutive_restored_paths={"conflict.py": 2},
+        task_id=7,
+        resume=resume,
+    )
+    assert resumed is True
+    assert len(calls) == 1
+    assert calls[0]["kind"] == "repeated_path_breach_loop"
+    assert calls[0]["incident_key"] == "repeated_restore:conflict.py"
+    assert calls[0]["affected_task_ids"] == (7,)
+    assert "conflict.py" in calls[0]["error_text"]
+    assert calls[0]["exc"] is exc
+
+
+def test_escalate_repeated_path_breach_raises_when_recovery_does_not_resume() -> None:
+    exc = PathBreachError(7, ("conflict.py",))
+
+    def resume(**kwargs):
+        return False
+
+    with pytest.raises(PathBreachError) as exc_info:
+        cycle_recovery.escalate_repeated_path_breach(
+            exc,
+            consecutive_restored_paths={"conflict.py": 2},
+            task_id=7,
+            resume=resume,
+        )
+    assert exc_info.value is exc
+    assert exc_info.value.paths == ("conflict.py",)
+    assert "conflict.py" in str(exc_info.value)
+
+
+def test_escalate_repeated_path_breach_ignores_first_restore() -> None:
+    exc = PathBreachError(7, ("conflict.py",))
+
+    def resume(**kwargs):
+        raise AssertionError("recovery should not run before the second restore")
+
+    assert (
+        cycle_recovery.escalate_repeated_path_breach(
+            exc,
+            consecutive_restored_paths={"conflict.py": 1},
+            task_id=7,
+            resume=resume,
+        )
+        is False
+    )
+
+
+def test_load_and_consume_restart_context_reads_and_deletes(tmp_path: Path) -> None:
+    run_id = "run-abc"
+    path = cycle_recovery.restart_context_path(tmp_path, run_id)
+    path.parent.mkdir(parents=True)
+    payload = {
+        "previous_run_id": "run-prev",
+        "attempt": 2,
+        "reason": "host_pressure",
+        "error_type": "AgentRunError",
+        "failure_class": "infra_transient",
+        "task_id": 13,
+        "native_crash": False,
+        "extra": "ignored",
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    context = cycle_recovery.load_and_consume_restart_context(tmp_path, run_id)
+    assert context == {
+        "previous_run_id": "run-prev",
+        "attempt": 2,
+        "reason": "host_pressure",
+        "error_type": "AgentRunError",
+        "failure_class": "infra_transient",
+        "task_id": 13,
+        "native_crash": False,
+    }
+    assert not path.exists()
+    assert cycle_recovery.load_and_consume_restart_context(tmp_path, None) is None
+    assert cycle_recovery.load_and_consume_restart_context(tmp_path, run_id) is None
+    assert cycle_recovery.load_and_consume_restart_context(tmp_path, "../escape") is None
+
+
+def test_apply_restart_context_tier_promotes_one_rung(tmp_path: Path) -> None:
+    class _Report:
+        def tier_for(self, task_id: int):
+            assert task_id == 13
+            return "low"
+
+    class _Router:
+        complexity_report = _Report()
+
+    config = _make_config(tmp_path)
+    log = CycleLogger()
+    escalated: dict = {}
+    promoted = cycle_recovery.apply_restart_context_tier(
+        {"task_id": "13", "reason": "native crash"},
+        config=config,
+        model_router=_Router(),  # type: ignore[arg-type]
+        escalated_tiers=escalated,
+        log=log,
+    )
+    assert promoted == "medium"
+    assert escalated == {13: "medium"}
+
+    already_high: dict = {}
+    assert (
+        cycle_recovery.apply_restart_context_tier(
+            {"task_id": 13},
+            config=config,
+            model_router=type(
+                "_Router",
+                (),
+                {"complexity_report": type("_Report", (), {"tier_for": staticmethod(lambda _task_id: "high")})()},
+            )(),
+            escalated_tiers=already_high,
+            log=log,
+        )
+        is None
+    )
+    assert already_high == {}
+    assert (
+        cycle_recovery.apply_restart_context_tier(
+            {"reason": "no task"},
+            config=config,
+            model_router=None,
+            escalated_tiers={},
+            log=log,
+        )
+        is None
+    )

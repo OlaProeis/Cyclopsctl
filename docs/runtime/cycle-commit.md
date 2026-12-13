@@ -19,7 +19,7 @@
 
 - When `_restore_other_breaches` restores an out-of-`paths` file in a cycle, it increments that path's count once for that cycle and records it in `cycle_restored_paths`.
 - After each cycle finishes, `reset_unrestored_paths` drops any path not restored in that cycle so non-consecutive restores do not accumulate.
-- When any path would reach `REPEATED_RESTORE_THRESHOLD` (`2`) consecutive cycles, `_restore_other_breaches` stops silently reverting it and raises `PathBreachError(task_id, repeated)` naming the conflicting file(s).
+- When any path would reach `REPEATED_RESTORE_THRESHOLD` (`2`) consecutive cycles, `_restore_other_breaches` stops silently reverting it and raises `PathBreachError(task_id, repeated)` naming the conflicting file(s). The cycle loop then escalates that error once through `cycle_recovery.escalate_repeated_path_breach` (`docs/runtime/cycle-recovery.md`).
 
 ## Run-Start Dirty File Protection
 
