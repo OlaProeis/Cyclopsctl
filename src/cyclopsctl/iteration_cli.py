@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from cyclopsctl.config import resolve_project_root
+from cyclopsctl.subprocess_util import run_text
 from cyclopsctl.iteration_objectives import (
     IterationObjective,
     ObjectivesCorruptError,
@@ -97,12 +98,9 @@ def _winning_ref_sha(project_root: Path, tag: str) -> str | None:
     if ref is None:
         return None
     try:
-        proc = subprocess.run(
+        proc = run_text(
             ["git", "-C", str(project_root), "rev-parse", "--verify", ref],
-            capture_output=True,
-            text=True,
             timeout=30,
-            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

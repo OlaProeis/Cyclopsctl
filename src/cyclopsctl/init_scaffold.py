@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass
+
+from cyclopsctl.subprocess_util import run_text
 from pathlib import Path
 from typing import Any
 
@@ -104,14 +106,9 @@ def _require_absolute_project_root(value: Path) -> Path:
 
 def _detect_git_branch(project_root: Path) -> str:
     try:
-        completed = subprocess.run(
+        completed = run_text(
             ["git", "branch", "--show-current"],
             cwd=str(project_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
         )
     except OSError:
         return "master"

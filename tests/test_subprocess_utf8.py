@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import sys
+from pathlib import Path
 
 from cyclopsctl.subprocess_util import run_bytes, run_text
+
+_PACKAGE_SRC = Path(__file__).resolve().parents[1] / "src" / "cyclopsctl"
 
 _UTF8_SAMPLE = "…—•→"
 
@@ -98,3 +102,53 @@ def test_run_bytes_with_input_bytes() -> None:
     )
     assert completed.returncode == 0
     assert completed.stdout == payload
+
+
+def _subprocess_run_calls_with_text_mode_no_encoding(
+    path: Path,
+) -> list[tuple[int, str]]:
+    source = path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
+        return []
+
+    violations: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (
+            isinstance(func, ast.Attribute)
+            and func.attr == "run"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "subprocess"
+        ):
+            continue
+
+        text_mode = False
+        has_encoding = False
+        for keyword in node.keywords:
+            if keyword.arg in ("text", "universal_newlines") and isinstance(
+                keyword.value, ast.Constant
+            ):
+                if keyword.value.value is True:
+                    text_mode = True
+            if keyword.arg == "encoding":
+                has_encoding = True
+
+        if text_mode and not has_encoding:
+            violations.append((node.lineno, "subprocess.run(..., text=True) missing encoding="))
+
+    return violations
+
+
+def test_subprocess_run_text_mode_requires_utf8_encoding() -> None:
+    """Every direct ``subprocess.run`` text decode must set ``encoding=``."""
+    all_violations: list[str] = []
+    for py_file in sorted(_PACKAGE_SRC.rglob("*.py")):
+        for lineno, message in _subprocess_run_calls_with_text_mode_no_encoding(py_file):
+            rel = py_file.relative_to(_PACKAGE_SRC.parent.parent)
+            all_violations.append(f"{rel}:{lineno}: {message}")
+
+    assert not all_violations, "UTF-8 subprocess violations:\n" + "\n".join(all_violations)
