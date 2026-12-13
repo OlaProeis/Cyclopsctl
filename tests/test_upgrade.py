@@ -9,6 +9,7 @@ import pytest
 
 from cyclopsctl.upgrade import (
     CURRENT_LAYOUT_VERSION,
+    MIGRATIONS,
     PROJECT_METADATA_REL,
     ProjectMetadata,
     ProjectMetadataError,
@@ -16,6 +17,12 @@ from cyclopsctl.upgrade import (
     load_project_metadata,
     save_project_metadata,
     stamp_project_metadata,
+)
+from cyclopsctl.workflow_gen import (
+    detect_outdated_reference_files,
+    install_cyclopsctl_cursor_rules,
+    install_cyclopsctl_skill,
+    render_installed_reference,
 )
 
 
@@ -154,7 +161,8 @@ def test_assess_greenfield_dir_not_initialized(tmp_path: Path) -> None:
     assert plan.recorded_cyclopsctl_version is None
     assert plan.metadata_present is False
     assert plan.newer_than_installed is False
-    assert plan.pending == ()
+    assert len(plan.pending) == 1
+    assert plan.pending[0].migration_id == "reference-files-sync"
     assert plan.needs_upgrade is False
 
 
@@ -221,6 +229,7 @@ def test_advisory_gitignore_missing_cyclopsctl(tmp_path: Path) -> None:
 
 def test_advisories_alone_do_not_need_upgrade(tmp_path: Path) -> None:
     stamp_project_metadata(tmp_path)
+    _sync_all_reference_copies(tmp_path)
     (tmp_path / ".git").mkdir()
     _write_topic(tmp_path, "gone", "does/not/exist.py")
     plan = assess_project_upgrade(tmp_path)
@@ -240,3 +249,66 @@ def test_stamp_project_metadata_writes_layout_version_two(tmp_path: Path) -> Non
     assert loaded.layout_version == CURRENT_LAYOUT_VERSION
     assert loaded.layout_version == 2
     assert loaded.applied_migrations == ("seed",)
+
+
+def _write_reference_copy(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _sync_all_reference_copies(project_root: Path) -> None:
+    root = project_root
+    install_cyclopsctl_cursor_rules(root, project_root_value=str(root.resolve()))
+    install_cyclopsctl_skill(root, project_root_value=str(root.resolve()))
+    _write_reference_copy(
+        root / "prd.example.md",
+        render_installed_reference("prd.example.md", root),
+    )
+    _write_reference_copy(
+        root / ".cursor/rules/cyclopsctl/agent-workflow.mdc",
+        render_installed_reference("cursor-rules/cyclopsctl/agent-workflow.mdc", root),
+    )
+    _write_reference_copy(
+        root / ".cursor/skills/cyclopsctl/SKILL.md",
+        render_installed_reference("skills/cyclopsctl/SKILL.md", root),
+    )
+
+
+def test_reference_files_sync_detects_outdated_prd_example(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    migration = MIGRATIONS[0]
+    (root / "prd.example.md").write_text("# outdated\n", encoding="utf-8")
+
+    detected = migration.detect(root)
+
+    assert detected is not None
+    assert detected.migration_id == "reference-files-sync"
+    assert "prd.example.md" in detected.affected_paths
+    assert detected.target_layout_version == 2
+
+
+def test_reference_files_sync_detect_none_when_current(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    _sync_all_reference_copies(root)
+    migration = MIGRATIONS[0]
+
+    assert migration.detect(root) is None
+    assert detect_outdated_reference_files(root) == ()
+
+
+def test_reference_files_sync_apply_updates_and_second_detect_is_clean(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    migration = MIGRATIONS[0]
+    (root / "prd.example.md").write_text("# outdated\n", encoding="utf-8")
+
+    applied = migration.apply(root)
+
+    assert "prd.example.md" in applied.changed_paths
+    assert applied.migration_id == "reference-files-sync"
+    assert (root / "prd.example.md").read_text(encoding="utf-8") == render_installed_reference(
+        "prd.example.md", root
+    )
+    assert migration.detect(root) is None

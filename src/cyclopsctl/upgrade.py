@@ -10,14 +10,38 @@ from pathlib import Path
 from cyclopsctl.state import write_atomic
 from cyclopsctl.topics import load_topic
 from cyclopsctl.version import get_package_version
+from cyclopsctl.workflow_gen import (
+    detect_outdated_reference_files,
+    sync_installed_reference_files,
+)
 
 CURRENT_LAYOUT_VERSION: int = 2
 PROJECT_METADATA_REL: Path = Path(".cyclopsctl/project.json")
 _TASKS_JSON_REL: Path = Path(".cyclopsctl/tasks/tasks.json")
 _TOPICS_REL: Path = Path("ai-context/topics")
 
+class _ReferencesSync:
+    def detect(self, project_root: Path) -> MigrationDetection | None:
+        paths = detect_outdated_reference_files(project_root)
+        if not paths:
+            return None
+        return MigrationDetection(
+            migration_id="reference-files-sync",
+            target_layout_version=2,
+            summary="Sync installed reference files to running install",
+            affected_paths=tuple(paths),
+        )
+
+    def apply(self, project_root: Path) -> MigrationApplyResult:
+        result = sync_installed_reference_files(project_root)
+        return MigrationApplyResult(
+            migration_id="reference-files-sync",
+            changed_paths=result,
+        )
+
+
 # Tasks 3–7 register migrations here. Each entry exposes detect(project_root).
-MIGRATIONS: tuple = ()
+MIGRATIONS: tuple = (_ReferencesSync(),)
 
 _KNOWN_JSON_KEYS = frozenset(
     {
