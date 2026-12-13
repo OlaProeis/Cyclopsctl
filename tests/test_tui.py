@@ -1479,3 +1479,240 @@ def test_cloud_cycle_dashboard_explains_a_hidden_github_repo(
     assert "https://cursor.com/dashboard?tab=integrations" in rendered
     assert "Failed to verify existence" not in rendered
     assert state.step_status["cloud_agent"] is StepStatus.FAILED
+
+
+def test_dashboard_snapshot_is_frozen_and_isolated():
+    import dataclasses
+    from cyclopsctl.tui import (
+        DashboardSnapshot,
+        PaneSnapshot,
+        ParallelPaneMember,
+        PlanItemSnapshot,
+    )
+
+    state = RunDashboardState()
+    state.cycle_number = 2
+    state.total_cycles = 5
+    state.next_task_id = 10
+    state.next_task_title = "Thread-safe TUI"
+    state.append_activity("first line")
+    state.agent_plan.apply_todo_write(
+        [{"id": "1", "content": "Add RLock", "status": "in_progress"}],
+        merge=False,
+    )
+    state.begin_parallel(
+        cycle_number=2,
+        total_cycles=5,
+        completed_cycles=1,
+        members=[ParallelPaneMember(id=10, title="Task 10", model="composer-2.5")],
+        queue=None,
+        verification_due=True,
+    )
+    state.append_member_activity(10, "pane line 1")
+    state.set_member_plan(
+        10,
+        [{"id": "p1", "content": "Pane step", "status": "completed"}],
+        merge=False,
+    )
+
+    snap = state.snapshot()
+    assert isinstance(snap, DashboardSnapshot)
+    assert len(snap.parallel_panes) == 1
+    assert isinstance(snap.parallel_panes[0], PaneSnapshot)
+    assert isinstance(snap.parallel_panes[0].agent_plan_items[0], PlanItemSnapshot)
+
+    # Frozen dataclasses reject mutation.
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        snap.phase = "mutated"  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        snap.parallel_panes[0].phase = "mutated"  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        snap.parallel_panes[0].agent_plan_items[0].content = "mutated"  # type: ignore[misc]
+
+    # Mutating live state afterwards does not affect the captured snapshot.
+    state.append_member_activity(10, "pane line 2")
+    state.set_member_phase(10, "done")
+    state.end_parallel()
+    assert snap.parallel_active is True
+    assert snap.parallel_panes[0].phase == "implementing"
+    assert snap.parallel_panes[0].activity_lines == ("pane line 1",)
+
+    # Rendering directly from the frozen snapshot succeeds without touching live state.
+    console = Console(width=120, record=True)
+    console.print(render_dashboard(snap, console_width=120, now=0.0))
+    rendered = console.export_text()
+    assert "Task 10" in rendered
+    assert "pane line 1" in rendered
+    assert "pane line 2" not in rendered
+
+
+def test_format_suite_step_label_verification_tiers():
+    state = RunDashboardState()
+
+    state.begin_suite(
+        command="pytest tests/test_tui.py",
+        log_name="verify-cycle-1.log",
+        attempt=0,
+        tier="targeted",
+        targeted_files=3,
+        now=10.0,
+    )
+    assert format_suite_step_label(state, now=25.0) == (
+        "Targeted verification (3 file(s)) · running 15s · verify-cycle-1.log"
+    )
+
+    state.begin_suite(
+        command="python -m pytest",
+        log_name="verify-cycle-2.log",
+        attempt=0,
+        tier="full",
+        now=10.0,
+    )
+    assert format_suite_step_label(state, now=20.0) == (
+        "Full verification (cyclopsctl) · running 10s · verify-cycle-2.log"
+    )
+
+    state.begin_suite(
+        command="python -m pytest",
+        log_name="verify-tag-final.log",
+        attempt=0,
+        tier="tag-final",
+        now=10.0,
+    )
+    state.end_suite("passed")
+    assert format_suite_step_label(state, now=20.0) == (
+        "Tag-final full verification · passed · verify-tag-final.log"
+    )
+
+
+def test_concurrent_mutations_and_background_repaints_never_raise():
+    import io
+    import threading
+    from cyclopsctl.tui import DashboardDisplay, ParallelPaneMember
+
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state)
+    buf = io.StringIO()
+    console = Console(file=buf, width=120, height=40, force_terminal=False)
+    errors: list[BaseException] = []
+
+    def renderable():
+        return render_dashboard(state.snapshot(), console_width=119)
+
+    def on_disable(exc: Exception) -> None:
+        errors.append(exc)
+
+    display = DashboardDisplay(
+        console=console,
+        get_renderable=renderable,
+        refresh_per_second=60.0,
+        redirect_stdio=False,
+        on_disable=on_disable,
+    )
+    logger.on_update = display.refresh
+
+    stop_event = threading.Event()
+
+    def single_column_worker() -> None:
+        try:
+            for i in range(40):
+                if stop_event.is_set():
+                    return
+                logger.log_cycle_start(
+                    cycle_number=1,
+                    total_cycles=4,
+                    next_task_id=10,
+                    next_task_title=f"Task {i}",
+                    model_id="composer-2.5",
+                    handover_task_id=10,
+                )
+                logger.append_activity(f"activity line {i}")
+                logger.apply_plan_update(
+                    [{"id": str(i % 5), "content": f"step {i}", "status": "in_progress"}],
+                    merge=True,
+                )
+                logger.note_run_warning(f"warn {i % 3}")
+        except BaseException as exc:
+            errors.append(exc)
+
+    def parallel_worker() -> None:
+        try:
+            members = [
+                ParallelPaneMember(id=1, title="One", model="composer-2.5"),
+                ParallelPaneMember(id=2, title="Two", model="grok-4.7"),
+            ]
+            for i in range(30):
+                if stop_event.is_set():
+                    return
+                state.begin_parallel(1, 4, 0, members, None, True)
+                state.append_member_activity(1, f"m1-{i}")
+                state.append_member_activity(2, f"m2-{i}")
+                state.set_member_plan(
+                    1,
+                    [{"id": "a", "content": f"plan {i}", "status": "completed"}],
+                    merge=False,
+                )
+                state.set_member_phase(2, "verifying", f"v-{i}.log")
+        except BaseException as exc:
+            errors.append(exc)
+
+    with display:
+        threads = [
+            threading.Thread(target=single_column_worker),
+            threading.Thread(target=parallel_worker),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+        stop_event.set()
+
+    assert errors == []
+    assert not display.live_disabled
+
+
+def test_dashboard_display_repaint_error_boundary_disables_live_and_falls_back():
+    import io
+    import time
+    from cyclopsctl.tui import DashboardDisplay
+
+    buf = io.StringIO()
+    console = Console(file=buf, width=80, height=24, force_terminal=False)
+    calls = 0
+    disabled_errors: list[Exception] = []
+
+    def flaky_renderable():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise RuntimeError("simulated render crash")
+        return render_dashboard(RunDashboardState().snapshot(), console_width=79)
+
+    display = DashboardDisplay(
+        console=console,
+        get_renderable=flaky_renderable,
+        refresh_per_second=40.0,
+        redirect_stdio=False,
+        on_disable=disabled_errors.append,
+    )
+
+    with display:
+        deadline = time.monotonic() + 2.0
+        while not display.live_disabled and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert display.live_disabled is True
+        calls_after_disable = calls
+        # Subsequent refreshes must be no-ops.
+        display.refresh()
+        display.refresh()
+        assert calls == calls_after_disable
+        # Subsequent inject_above writes plain fallback lines directly to stderr/file.
+        display.inject_above("plain status line after fallback")
+
+    assert len(disabled_errors) == 1
+    assert isinstance(disabled_errors[0], RuntimeError)
+    output = buf.getvalue()
+    assert "Live dashboard disabled after render error" in output
+    assert "simulated render crash" in output
+    assert "plain status line after fallback" in output
+
