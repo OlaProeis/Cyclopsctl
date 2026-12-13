@@ -6,7 +6,7 @@
 
 | Symbol | Role |
 |--------|------|
-| `RunDashboardState` | Mutable state: cycle number, task id/title, model, phase, agent/run ids, per-step status, queue strip, agent plan, recent activity lines |
+| `RunDashboardState` | Mutable state: cycle number, task id/title, **model** (human-readable display string from `format_model_display_name`, not the raw SDK id — see `docs/runtime/model-display-names.md`), phase, agent/run ids, per-step status, queue strip, agent plan, recent activity lines |
 | `RichCycleLogger` | Subclass of `CycleLogger`; updates state on log hooks; suppresses plain text when TUI is active |
 | `activity_callback_for_logger` | Returns `RichCycleLogger.append_activity` in Rich mode, else `None` |
 | `plan_callback_for_logger` | Returns `RichCycleLogger.apply_plan_update` in Rich mode, else `None` |

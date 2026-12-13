@@ -1,6 +1,6 @@
 # Model display names
 
-Human-readable model labels for diagnostics and (in follow-on wiring) run observability live in `src/cyclopsctl/models.py`.
+Human-readable model labels for diagnostics, cycle logs, the Rich dashboard, and post-run outcomes are built in `src/cyclopsctl/models.py` and emitted from `src/cyclopsctl/loop.py`.
 
 ## `format_model_display_name`
 
@@ -25,7 +25,23 @@ Examples:
 - `grok-4.7` + `context=500k`, `effort=xhigh` → `grok-4.7 (500k, xhigh)`
 - `grok-4.7` + `effort=high`, `fast=true` → `grok-4.7-fast` (high effort is not shown)
 
-Loop, TUI, and cycle logging adoption is described in `docs/prd-model-tier-routing.md` (separate task).
+## Run loop and dashboard wiring
+
+`loop.py` calls `format_model_display_name(routing.model)` anywhere operators see a model id on a cycle:
+
+| Consumer | Field | Display name? |
+|----------|-------|---------------|
+| `log.log_cycle_start` / dry-run plan | `model_id` | Yes |
+| `CycleLogRecord` / `log.log_cycle` | `model_id` | Yes |
+| `CycleOutcome` | `model_id` | Yes |
+| Parallel batch dashboard members | `"model"` | Yes |
+| `write_transcript_sidecar` | `model` | No — raw `routing.model.id` for tooling |
+| `create_local_agent` / `CycleSession` | `ModelSelection` | No — full selection for the SDK |
+| Fallback bookkeeping | `tried_models`, `excluded_models_by_task`, `next_fallback_model` | No — raw ids |
+
+`RichCycleLogger.log_cycle_start` copies the string into `RunDashboardState.model_id` unchanged; the **Model** metadata row in `render_dashboard` is display text, not the SDK catalog id. Cloud cycles still use `model_id="cloud"`.
+
+Dashboard behavior: `docs/runtime/cycle-dashboard.md`.
 
 ## `format_models_diagnostic` tier section
 
@@ -42,4 +58,4 @@ High-tier mapping in diagnostics assumes default advanced `fable` when unset; ru
 - CLI entry: `docs/cli/model-inspection-cli.md`
 - Tier routing: `docs/runtime/model-tier.md`, `docs/runtime/model-routing.md`
 
-Tests: `tests/test_models.py` (`test_format_model_display_name_*`, `test_format_models_diagnostic_includes_tier_mappings`).
+Tests: `tests/test_models.py` (`test_format_model_display_name_*`, `test_format_models_diagnostic_includes_tier_mappings`); loop/TUI wiring in `tests/test_loop.py` and `tests/test_tui.py` (`test_*display_name*`, `test_sdk_create_agent_uses_raw_id`, `test_tried_models_uses_raw_id`).

@@ -621,6 +621,22 @@ def test_render_dashboard_produces_panel():
     assert rendered is not None
 
 
+def test_dashboard_model_row_uses_display_name_from_log_cycle_start() -> None:
+    logger = RichCycleLogger(suppress_plain_logs=True)
+    logger.log_cycle_start(
+        cycle_number=1,
+        total_cycles=1,
+        next_task_id=8,
+        next_task_title="Display model",
+        model_id="composer-2.5-fast",
+        handover_task_id=8,
+    )
+    console = Console(record=True, width=120)
+    console.print(render_dashboard(logger.state, console_width=120))
+    text = console.export_text()
+    assert "composer-2.5-fast" in text
+
+
 def test_render_dashboard_shows_complexity_warning():
     from rich.console import Console
 
