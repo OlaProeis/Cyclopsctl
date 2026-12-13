@@ -36,11 +36,20 @@ Top-level keys use snake_case matching the PRD sample:
 | `rows` | orchestrator queue rows |
 | `manual_runs` | operator-started run bookkeeping (not selectable rows) |
 
-**Row** fields: `id`, `kind`, `status`, `title`, `prd`, `prd_sha256`, `tag`, `composer_tier`, `grok_tier`, `fable_enabled`, `cycles` (positive integer or `"all"`), `run_id`, `done_at_start`, `restarts_used`, `restart_done_seen` (optional int, tag `done` count at last restart decision), `last_event`.
+**Row** fields: `id`, `kind`, `status`, `title`, `prd`, `prd_sha256`, `tag`, `composer_tier`, `grok_tier`, `fable_enabled`, `cycles` (positive integer or `"all"`), `run_id`, `done_at_start`, `restarts_used`, `last_event`, plus restart supervision (serialized on both row types; omitted keys load with safe v1 defaults):
 
-**Row status** values: `queued`, `setup`, `running`, `waiting`, `completed`, `partial`, `needs_operator`, `stopped`, `failed`, `crashed`.
+| Field | Type / default |
+|-------|----------------|
+| `restart_done_seen` | int or `null` — tag `done` count at last restart decision (`null`) |
+| `last_spawn_at` | UTC ISO-8601 `Z` string or `null` (`null`) |
+| `immediate_deaths` | int (`0`) |
+| `last_error_type` | string (`""`) |
+| `last_exit_code` | int or `null` (`null`) |
+| `last_failure_fingerprint` | string (`""`) |
 
-**ManualRun** fields: `run_id`, `argv`, `cwd`, `tag`, `cycles_requested`, `done_at_start`, `restarts_used`, `status`, `restart_done_seen` (optional int), `last_event`.
+**Row status** values: `queued`, `setup`, `running`, `waiting`, `completed`, `partial`, `needs_operator`, `stopped`, `skipped`, `failed`, `crashed`.
+
+**ManualRun** fields: `run_id`, `argv`, `cwd`, `tag`, `cycles_requested`, `done_at_start`, `restarts_used`, `status`, `last_event`, and the same restart supervision columns as **Row**.
 
 Dataclasses expose `to_dict` / `from_dict` for JSON round-trip; `QueueFile.from_dict` validates shape and version.
 

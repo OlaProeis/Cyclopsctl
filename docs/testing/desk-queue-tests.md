@@ -6,8 +6,9 @@
 
 | Area | Tests |
 |------|--------|
-| `Row` JSON | Full-field round-trip; optional `None` (`prd_sha256`, `run_id`, `done_at_start`); `cycles` as positive int and `"all"` |
-| `ManualRun` JSON | Round-trip; `cycles_requested` int and `"all"` |
+| `Row` JSON | Full-field round-trip including restart supervision fields; optional `None` (`prd_sha256`, `run_id`, `done_at_start`, `restart_done_seen`, `last_spawn_at`, `last_exit_code`); `cycles` as positive int and `"all"`; `skipped` status |
+| `ManualRun` JSON | Round-trip with restart fields; `cycles_requested` int and `"all"`; v1 minimal dict defaults |
+| v1 backward compat | On-disk `queue.json` rows without restart keys load with defaults; invalid `status` → `DeskQueueCorruptError` |
 | `QueueFile` | Round-trip with `pipeline`, `rows`, and `manual_runs` |
 | `load_queue` | Missing file → empty v1 (`version=1`, empty lists); corrupt JSON → `DeskQueueCorruptError` with queue path in the message |
 | `save_queue` | Save then load returns an equal `QueueFile`; on-disk JSON is valid v1 |
