@@ -1,6 +1,6 @@
 # Project upgrade assessment
 
-`assess_project_upgrade(project_root)` in `src/cyclopsctl/upgrade.py` is a read-only layout check. It returns an `UpgradePlan` and does not write files. `apply_project_upgrade` and `cyclopsctl upgrade` are later tasks. `MIGRATIONS` includes `reference-files-sync` and `workflow-refresh`; see `docs/tasks/upgrade-reference-files.md` and `docs/tasks/upgrade-workflow-refresh.md`.
+`assess_project_upgrade(project_root)` in `src/cyclopsctl/upgrade.py` is a read-only layout check. It returns an `UpgradePlan` and does not write files. `apply_project_upgrade` and `cyclopsctl upgrade` are later tasks. `MIGRATIONS` includes `reference-files-sync`, `workflow-refresh`, and `ai-context-policy-migrate`; see `docs/tasks/upgrade-reference-files.md`, `docs/tasks/upgrade-workflow-refresh.md`, and `docs/tasks/upgrade-ai-context-policy.md`.
 
 Corrupt `project.json` still raises `ProjectMetadataError` from `load_project_metadata` with no wrapping.
 

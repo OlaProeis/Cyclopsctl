@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from cyclopsctl.memory import load_facts
+from cyclopsctl.memory_cli import plan_ai_context_migration
+from cyclopsctl.prompt import is_policy_form
 from cyclopsctl.upgrade import (
     CURRENT_LAYOUT_VERSION,
     MIGRATIONS,
@@ -376,5 +379,98 @@ def test_workflow_refresh_excludes_file_matching_rendered_output(tmp_path: Path)
     existing = rendered + "\nSelect the lowest numeric task id.\n"
     (root / "ai-context.md").write_text(existing, encoding="utf-8", newline="\n")
     migration = _workflow_refresh_migration()
+
+    assert migration.detect(root) is None
+
+
+_OLD_AI_CONTEXT = (
+    "# Title\n\n"
+    "## Conventions\n\n"
+    "Follow the rules.\n\n"
+    "## Architecture & Data Model\n\n"
+    "See arch.\n\n"
+    "## Where Things Live\n\n"
+    "| Want | Look |\n\n"
+    "## Project Memory\n\n"
+    "- Keep the queue flat.\n\n"
+    "## Custom Area\n\n"
+    "This heading stays.\n"
+)
+
+
+def _ai_context_policy_migration():
+    for migration in MIGRATIONS:
+        if type(migration).__name__ == "_AiContextPolicyMigrate":
+            return migration
+    raise AssertionError("ai-context-policy-migrate is not registered")
+
+
+def test_ai_context_policy_detects_old_form(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "ai-context.md").write_text(_OLD_AI_CONTEXT, encoding="utf-8")
+    migration = _ai_context_policy_migration()
+
+    detected = migration.detect(root)
+
+    assert detected is not None
+    assert detected.migration_id == "ai-context-policy-migrate"
+    assert detected.target_layout_version == 2
+    assert detected.summary == "Convert ai-context.md to policy form"
+    assert detected.affected_paths == (
+        "ai-context.md",
+        "ai-context.md.bak",
+        ".cyclopsctl/memory/facts.jsonl",
+    )
+    assert detected.details == tuple(plan_ai_context_migration(_OLD_AI_CONTEXT))
+    assert any(line.startswith("## Architecture & Data Model (") for line in detected.details)
+    assert any(line.startswith("## Where Things Live (") for line in detected.details)
+    assert any(line.startswith("## Project Memory (") for line in detected.details)
+
+
+def test_ai_context_policy_skips_policy_form(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "ai-context.md").write_text(
+        "# Title\n\n## Start here\n- docs\n",
+        encoding="utf-8",
+    )
+    migration = _ai_context_policy_migration()
+
+    assert migration.detect(root) is None
+
+
+def test_ai_context_policy_apply_backs_up_imports_and_rewrites(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    path = root / "ai-context.md"
+    path.write_text(_OLD_AI_CONTEXT, encoding="utf-8")
+    migration = _ai_context_policy_migration()
+
+    applied = migration.apply(root)
+
+    assert applied.migration_id == "ai-context-policy-migrate"
+    assert applied.changed_paths == ("ai-context.md",)
+    assert applied.notes == ()
+    backup = root / "ai-context.md.bak"
+    assert backup.is_file()
+    assert str(backup) in applied.backup_paths
+    assert backup.read_text(encoding="utf-8") == _OLD_AI_CONTEXT
+    facts = load_facts(root / ".cyclopsctl" / "memory" / "facts.jsonl")
+    assert [fact.text for fact in facts] == ["Keep the queue flat."]
+    rewritten = path.read_text(encoding="utf-8")
+    assert is_policy_form(rewritten)
+    assert "## Architecture & Data Model" not in rewritten
+    assert "## Project Memory" not in rewritten
+    assert "## Custom Area" in rewritten
+
+
+def test_ai_context_policy_second_detect_after_apply_is_none(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "ai-context.md").write_text(_OLD_AI_CONTEXT, encoding="utf-8")
+    migration = _ai_context_policy_migration()
+
+    migration.apply(root)
 
     assert migration.detect(root) is None

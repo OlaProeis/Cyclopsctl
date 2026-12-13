@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cyclopsctl.memory import facts_path, import_project_memory_if_absent
+from cyclopsctl.memory_cli import migrate_ai_context_file, plan_ai_context_migration
+from cyclopsctl.prompt import is_policy_form
 from cyclopsctl.state import write_atomic
 from cyclopsctl.topics import load_topic
 from cyclopsctl.version import get_package_version
@@ -112,8 +115,45 @@ class _WorkflowRefresh:
         )
 
 
+class _AiContextPolicyMigrate:
+    def detect(self, project_root: Path) -> MigrationDetection | None:
+        path = project_root / "ai-context.md"
+        if not path.is_file():
+            return None
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        if is_policy_form(text):
+            return None
+        affected = ["ai-context.md", "ai-context.md.bak"]
+        if not facts_path(project_root).is_file():
+            affected.append(".cyclopsctl/memory/facts.jsonl")
+        details = plan_ai_context_migration(text)
+        return MigrationDetection(
+            migration_id="ai-context-policy-migrate",
+            target_layout_version=2,
+            summary="Convert ai-context.md to policy form",
+            affected_paths=tuple(affected),
+            details=tuple(details),
+        )
+
+    def apply(self, project_root: Path) -> MigrationApplyResult:
+        import_project_memory_if_absent(
+            project_root / "ai-context.md",
+            facts_path(project_root),
+        )
+        changed, backup_path = migrate_ai_context_file(project_root, write_backup=True)
+        return MigrationApplyResult(
+            migration_id="ai-context-policy-migrate",
+            changed_paths=("ai-context.md",) if changed else (),
+            backup_paths=(str(backup_path),) if backup_path else (),
+            notes=(),
+        )
+
+
 # Tasks 3–7 register migrations here. Each entry exposes detect(project_root).
-MIGRATIONS: tuple = (_ReferencesSync(), _WorkflowRefresh())
+MIGRATIONS: tuple = (_ReferencesSync(), _WorkflowRefresh(), _AiContextPolicyMigrate())
 
 _KNOWN_JSON_KEYS = frozenset(
     {
