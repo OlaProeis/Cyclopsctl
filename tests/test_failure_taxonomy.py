@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 from pathlib import Path
@@ -11,7 +12,7 @@ from cursor_sdk import CursorAgentError
 
 from cyclopsctl.alignment import HandoverAlignmentError
 from cyclopsctl.config import ConfigError
-from cyclopsctl.errors import FailureClass, classify_exception
+from cyclopsctl.errors import GENERAL_EXIT_CODE, FailureClass, classify_exception
 from cyclopsctl.failure_report import write_internal_error_bundle
 from cyclopsctl.state import RunStateStatus, RunStateTracker, read_state, write_atomic
 from cyclopsctl.interrupt import RunInterruptedError
@@ -294,3 +295,43 @@ def test_write_internal_error_bundle_caps_git_status_to_four_kib(tmp_path: Path)
 
     state = json.loads((project_root / ".cyclopsctl" / "state.json").read_text())
     assert state["status"] == RunStateStatus.FAILED.value
+
+
+def test_execute_loaded_run_writes_internal_error_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cyclopsctl.cli import _execute_loaded_run
+    from cyclopsctl.config import CyclopsctlConfig
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("orchestrator blew up")
+
+    monkeypatch.setattr("cyclopsctl.cli.run_preflight", lambda: "test-key")
+    monkeypatch.setattr("cyclopsctl.cli.run_cycles", _boom)
+    config = CyclopsctlConfig(
+        project_root=tmp_path,
+        cycles=1,
+        first_prompt=tmp_path / "prompts" / "setup-ai-workflow.md",
+        current_handover=tmp_path / "current-handover-prompt.md",
+        update_handover=tmp_path / "update-handover-prompt.md",
+        complexity_report=tmp_path / ".cyclopsctl" / "reports" / "complexity-report.json",
+        ai_context=tmp_path / "ai-context.md",
+        dry_run=True,
+        tag="phase-a",
+    )
+    code = _execute_loaded_run(argparse.Namespace(no_env=True), config)
+    assert code == GENERAL_EXIT_CODE
+    err = capsys.readouterr().err
+    assert "internal error (RuntimeError)" in err
+    assert ".cyclopsctl/logs/internal-error-" in err.replace("\\", "/")
+    bundles = list((tmp_path / ".cyclopsctl" / "logs").glob("internal-error-*.txt"))
+    assert len(bundles) == 1
+    text = bundles[0].read_text(encoding="utf-8")
+    assert "RuntimeError" in text
+    assert "orchestrator blew up" in text
+    state = json.loads((tmp_path / ".cyclopsctl" / "state.json").read_text(encoding="utf-8"))
+    assert state["status"] == RunStateStatus.FAILED.value
+    assert state["error_type"] == "RuntimeError"
+    assert state["internal_error_bundle"] == bundles[0].name

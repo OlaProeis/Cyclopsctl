@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import logging
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -401,3 +404,99 @@ def test_apply_restart_context_tier_promotes_one_rung(tmp_path: Path) -> None:
         )
         is None
     )
+
+
+def test_require_clean_start_refuses_tracked_source_and_ignores_bookkeeping(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cyclopsctl.cli import _enforce_require_clean_start
+
+    _init_git_repo(tmp_path)
+    source = tmp_path / "src" / "app.py"
+    source.parent.mkdir()
+    source.write_text("v1\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("readme\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.md").write_text("guide\n", encoding="utf-8")
+    _git_commit_all(tmp_path, "init")
+    source.write_text("v2\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("dirty readme\n", encoding="utf-8")
+    (tmp_path / "docs" / "guide.md").write_text("dirty guide\n", encoding="utf-8")
+    (tmp_path / "src" / "new.py").write_text("untracked\n", encoding="utf-8")
+
+    config = replace(_make_config(tmp_path), git=GitConfig(require_clean_start=True))
+    assert _enforce_require_clean_start(config) == 1
+    err = capsys.readouterr().err
+    assert "src/app.py" in err.replace("\\", "/")
+    assert "README.md" not in err
+    assert "docs/guide.md" not in err
+    assert "src/new.py" not in err
+
+
+def test_require_clean_start_warns_with_dirty_source_count(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from cyclopsctl.cli import _enforce_require_clean_start
+
+    _init_git_repo(tmp_path)
+    source = tmp_path / "src" / "app.py"
+    source.parent.mkdir()
+    source.write_text("v1\n", encoding="utf-8")
+    _git_commit_all(tmp_path, "init")
+    source.write_text("v2\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_app.py").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tests/test_app.py"], cwd=tmp_path, check=True, capture_output=True)
+
+    config = replace(_make_config(tmp_path), git=GitConfig(require_clean_start=False))
+    with caplog.at_level(logging.WARNING, logger="cyclopsctl.cli"):
+        assert _enforce_require_clean_start(config) is None
+    assert "2 pre-existing dirty source file(s)" in caplog.text
+
+
+def test_execute_loaded_run_resume_banner_deletes_context_and_passes_tier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cyclopsctl.cli import _execute_loaded_run
+    from cyclopsctl.loop import RunLoopResult
+
+    run_id = "desk-run-1"
+    monkeypatch.setenv("CYCLOPSCTL_DESK_RUN_ID", run_id)
+    path = cycle_recovery.restart_context_path(tmp_path, run_id)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "previous_run_id": "prev",
+                "attempt": 2,
+                "reason": "host_pressure",
+                "error_type": "AgentRunError",
+                "failure_class": "infra_transient",
+                "task_id": 13,
+                "native_crash": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    seen: dict[str, object] = {}
+
+    def fake_run_cycles(config, **_kwargs):
+        seen["context"] = loop.load_and_consume_restart_context(config.project_root, run_id)
+        return RunLoopResult(completed_cycles=0, dry_run=True)
+
+    monkeypatch.setattr("cyclopsctl.cli.run_preflight", lambda: "test-key")
+    monkeypatch.setattr("cyclopsctl.cli.run_cycles", fake_run_cycles)
+    config = replace(_make_config(tmp_path), dry_run=True)
+    code = _execute_loaded_run(argparse.Namespace(no_env=True), config)
+    assert code == 0
+    assert not path.exists()
+    err = capsys.readouterr().err
+    assert "Resumed by desk (restart #2 after AgentRunError: host_pressure)" in err
+    context = seen["context"]
+    assert isinstance(context, dict)
+    assert context["task_id"] == 13
+    assert context["attempt"] == 2

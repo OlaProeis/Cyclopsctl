@@ -16,7 +16,7 @@ A path whose count is still 1 is left to the normal `path_breach` recovery case.
 
 `load_and_consume_restart_context(project_root, run_id)` reads `.cyclopsctl/desk/restart-context/<run-id>.json` and deletes it. The returned mapping keeps `previous_run_id`, `attempt`, `reason`, `error_type`, `failure_class`, `task_id`, and `native_crash`. A missing run id, a missing file, a run id that is not a single path segment, or invalid JSON returns `None` (invalid JSON is left on disk).
 
-`_run_cycle_loop` loads the file for `CYCLOPSCTL_DESK_RUN_ID` and calls `apply_restart_context_tier`, which promotes that task's in-run capability tier by one rung through `_escalate_task_tier` when a higher rung exists. The CLI startup banner is not part of this module.
+`_run_cycle_loop` loads the file for `CYCLOPSCTL_DESK_RUN_ID` and calls `apply_restart_context_tier`, which promotes that task's in-run capability tier by one rung through `_escalate_task_tier` when a higher rung exists. `cli.py` consumes the file first, prints the resume banner, and passes that snapshot into the loop so the tier step still runs. See `docs/runtime/run-startup-guards.md`.
 
 ## Tests
 

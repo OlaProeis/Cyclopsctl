@@ -1,6 +1,6 @@
 # Internal error crash bundle
 
-When an unhandled cyclopsctl bug (`FailureClass.ORCHESTRATOR_INTERNAL`) escapes a run, operators need a durable diagnostic artifact instead of a silent exit. `failure_report.write_internal_error_bundle` writes that bundle and marks run state as failed. CLI and desk hooks that call it are wired in separate tasks.
+When an unhandled cyclopsctl bug (`FailureClass.ORCHESTRATOR_INTERNAL`) escapes a run, operators need a durable diagnostic artifact instead of a silent exit. `failure_report.write_internal_error_bundle` writes that bundle and marks run state as failed. `cli._execute_loaded_run` calls it for that class; see `docs/runtime/run-startup-guards.md`. Desk result JSON is still separate.
 
 ## API
 
