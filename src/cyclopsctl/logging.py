@@ -7,7 +7,9 @@ import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+
+VerificationLogTier = Literal["targeted", "full", "tag_full"]
 
 if TYPE_CHECKING:
     from cyclopsctl.tui import TaskQueueSnapshot
@@ -21,6 +23,25 @@ def _utc_now() -> datetime:
 
 def _iso_timestamp(value: datetime | None = None) -> str:
     return (value or _utc_now()).isoformat()
+
+
+def _format_suite_tier_metadata(
+    tier: VerificationLogTier,
+    target_count: int | None,
+) -> str:
+    if tier == "targeted" and target_count is not None:
+        return f"tier={tier} target_count={target_count}"
+    return f"tier={tier}"
+
+
+def _suite_tier_payload(
+    tier: VerificationLogTier,
+    target_count: int | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"tier": tier}
+    if target_count is not None:
+        payload["target_count"] = target_count
+    return payload
 
 
 @dataclass(frozen=True)
@@ -274,14 +295,17 @@ class CycleLogger:
         log_path: Path,
         timeout_minutes: int,
         run_kind: str = "initial",
+        tier: VerificationLogTier = "full",
+        target_count: int | None = None,
         timestamp: datetime | None = None,
     ) -> None:
         """Orchestrator-owned verification (the full test suite) is starting."""
         ts = timestamp or _utc_now()
         label = "verification" if attempt == 0 else f"re-verification #{attempt}"
+        tier_meta = _format_suite_tier_metadata(tier, target_count)
         self._emit(
             (
-                f"[cycle {cycle_number}] {label} started: {command} "
+                f"[cycle {cycle_number}] {label} started ({tier_meta}): {command} "
                 f"(timeout {timeout_minutes}m, log {log_path.name})"
             ),
             payload={
@@ -293,6 +317,7 @@ class CycleLogger:
                 "timeout_minutes": timeout_minutes,
                 "log_path": str(log_path),
                 "run_kind": run_kind,
+                **_suite_tier_payload(tier, target_count),
             },
         )
 
@@ -307,6 +332,8 @@ class CycleLogger:
         elapsed_seconds: float | None = None,
         run_kind: str = "initial",
         expect_fix: bool = False,
+        tier: VerificationLogTier = "full",
+        target_count: int | None = None,
         timestamp: datetime | None = None,
     ) -> None:
         """Orchestrator-owned verification finished (pass, fail, or timeout)."""
@@ -314,8 +341,12 @@ class CycleLogger:
         ts = timestamp or _utc_now()
         verdict = "passed" if passed else "failed"
         elapsed = "" if elapsed_seconds is None else f" after {elapsed_seconds:.0f}s"
+        tier_meta = _format_suite_tier_metadata(tier, target_count)
         self._emit(
-            f"[cycle {cycle_number}] verification {verdict}{elapsed}: {detail} (log {log_path.name})",
+            (
+                f"[cycle {cycle_number}] verification {verdict} ({tier_meta})"
+                f"{elapsed}: {detail} (log {log_path.name})"
+            ),
             payload={
                 "event": "suite_result",
                 "timestamp": _iso_timestamp(ts),
@@ -326,6 +357,7 @@ class CycleLogger:
                 "elapsed_seconds": elapsed_seconds,
                 "log_path": str(log_path),
                 "run_kind": run_kind,
+                **_suite_tier_payload(tier, target_count),
             },
         )
 

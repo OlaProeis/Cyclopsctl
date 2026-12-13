@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
+from cyclopsctl.logging import CycleLogger
 from cyclopsctl.verification import (
     DEFAULT_VERIFICATION_FULL_EVERY_N_CYCLES,
     DEFAULT_VERIFICATION_FULL_ON_TAG_COMPLETE,
@@ -294,3 +298,77 @@ def test_custom_template_falls_back_when_no_files_match(tmp_path):
     )
     assert plan.tier == "full"
     assert plan.reason.startswith("no matching targeted tests")
+
+
+def test_suite_log_events_default_tier_full(tmp_path: Path) -> None:
+    jsonl_path = tmp_path / "cycles.jsonl"
+    logger = CycleLogger(jsonl_path=jsonl_path)
+    log_file = tmp_path / "verify-cycle-1.log"
+    logger.log_suite_start(
+        cycle_number=1,
+        command="python -m pytest",
+        attempt=0,
+        log_path=log_file,
+        timeout_minutes=30,
+    )
+    logger.log_suite_result(
+        cycle_number=1,
+        attempt=0,
+        passed=True,
+        detail="exit 0",
+        log_path=log_file,
+    )
+    events = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert events[0]["event"] == "suite_start"
+    assert events[0]["tier"] == "full"
+    assert "target_count" not in events[0]
+    assert events[1]["event"] == "suite_result"
+    assert events[1]["tier"] == "full"
+    assert "target_count" not in events[1]
+
+
+@pytest.mark.parametrize(
+    ("tier", "target_count", "expected_count"),
+    [
+        ("targeted", 3, 3),
+        ("tag_full", None, None),
+    ],
+)
+def test_suite_log_events_emit_tier_metadata(
+    tmp_path: Path,
+    tier: str,
+    target_count: int | None,
+    expected_count: int | None,
+) -> None:
+    jsonl_path = tmp_path / "cycles.jsonl"
+    logger = CycleLogger(jsonl_path=jsonl_path)
+    log_file = tmp_path / "verify-cycle-2.log"
+    kwargs: dict = {
+        "cycle_number": 2,
+        "command": "python -m pytest -q tests/foo.py",
+        "attempt": 0,
+        "log_path": log_file,
+        "timeout_minutes": 15,
+        "tier": tier,
+    }
+    if target_count is not None:
+        kwargs["target_count"] = target_count
+    logger.log_suite_start(**kwargs)
+    result_kwargs: dict = {
+        "cycle_number": 2,
+        "attempt": 0,
+        "passed": False,
+        "detail": "failed (exit 1)",
+        "log_path": log_file,
+        "tier": tier,
+    }
+    if target_count is not None:
+        result_kwargs["target_count"] = target_count
+    logger.log_suite_result(**result_kwargs)
+    events = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    for event in events:
+        assert event["tier"] == tier
+        if expected_count is None:
+            assert "target_count" not in event
+        else:
+            assert event["target_count"] == expected_count

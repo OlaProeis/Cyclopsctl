@@ -14,8 +14,12 @@ Event helpers (called from `loop.run_cycles`):
 | `log_run_complete` | After implementation and update `send`/`wait` |
 | `log_handover_snapshot` | Before and after update snapshots |
 | `log_verification_result` | After successful verification |
-| `log_suite_start` / `log_suite_result` | Orchestrator full-suite run start/end (`run_kind`: `initial` / `flake` / `fix`) |
+| `log_suite_start` / `log_suite_result` | Orchestrator verification run start/end (`run_kind`: `initial` / `flake` / `fix`; optional verification `tier` and `target_count`) |
 | `log_cycle` | Consolidated `CycleLogRecord` at cycle end |
+
+### Verification tier on `suite_*` events
+
+`log_suite_start` and `log_suite_result` accept optional `tier` (`"targeted"` | `"full"` | `"tag_full"`, default `"full"`) and `target_count` (optional int). Every JSONL payload includes `"tier"`; `"target_count"` is omitted when unset. Text lines prefix the start/result message with the same metadata (e.g. `tier=targeted target_count=3`). Existing callers that omit these kwargs behave as full-suite runs. TUI step labels for targeted vs tag-final tiers are wired separately (`docs/runtime/verification-run-kind.md`). Tests: `tests/test_verification_tiers.py` (`test_suite_log_events_*`).
 
 Module-level `log_warning` and `log_error` accept keyword context for actionable messages. `cli.py` calls `log_error` on configuration, agent, and orchestration failures. When a run's durable cycle log is active, a fatal `AgentRunError` is also appended to it (the handler forwards the run's `cycle_logger`).
 
