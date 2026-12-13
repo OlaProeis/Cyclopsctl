@@ -45,4 +45,6 @@ Startup logs: `Using current-handover-prompt.md for cycle 1` vs `Starting fresh 
 
 `render_synced_handover` builds `current-handover-prompt.md` from `TaskShowDetail`. Done cloud dependency result paths are optional; see `tasks/handover-external-agent-results.md`.
 
-Tests: `tests/test_prompt.py`, `tests/test_bootstrap.py` (synced handover and external-agent section).
+Model tier vs legacy complexity in the metadata table and `format_model_selection`: `tasks/handover-model-tier-display.md`.
+
+Tests: `tests/test_prompt.py`, `tests/test_bootstrap.py` (synced handover, tier display, and external-agent section).
