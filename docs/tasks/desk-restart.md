@@ -1,55 +1,53 @@
 # Desk restart policy
 
-`handle_restart_request` in `desk.py` decides whether a waiting row or operator run is spawned again. `apply_outcome` only enqueues `restart_requests`. Checkout gating and the host-pressure memory wait live in `pump_waiting_actions` (`docs/tasks/desk-checkout.md`). `run_desk` does not call either function yet.
+`apply_outcome`, `pump_waiting_actions`, and `handle_restart_request` in `src/cyclopsctl/desk.py` implement the unified desk auto-restart policy, persisted circuit breakers, native-crash `--plain` handling, and restart-context handoff. All dynamic attribute mutations (`_restart_done_seen`, `_last_spawn_monotonic`, `_immediate_deaths`, `_defer_advance`, `_setup_failed`, `_setup_error`) have been removed in favor of persisted `Row` / `ManualRun` fields from `desk_queue.py` and the typed `SetupOutcome` dataclass.
 
 ## API
 
 ```text
+SetupOutcome(status: Literal["ok", "deferred", "failed"] = "ok", error: str = "")
 compute_remaining_cycles(target, task_store_reader) -> int
-replace_argv_for_restart(argv, remaining) -> list[str]
-handle_restart_request(desk_dir, queue, run_id, row_or_manual_run, task_store_reader, spawn_run_child, clock=time.monotonic) -> QueueFile
+replace_argv_for_restart(argv, remaining, *, plain=False) -> list[str]
+write_restart_context(desk_dir, new_run_id, *, previous_run_id, attempt, ...) -> Path
+handle_restart_request(
+    desk_dir, queue, run_id, row_or_manual_run,
+    task_store_reader, spawn_run_child, clock=time.time, *,
+    result=None, native_crash=False, exit_code=None,
+    sleep_fn=time.sleep, desk_config=None, new_run_id=None,
+) -> QueueFile
 ```
 
-`task_store_reader(tag)` is the same read-only task list `apply_outcome` uses. `spawn_run_child(target, argv)` is called only when a replacement is allowed. A returned string becomes the new `run_id`. `clock` is monotonic time of this decision, used for the 15-second guard. The queue is saved on every return.
+`clock` returns epoch seconds (persisted as ISO UTC on `last_spawn_at`). The queue is saved on every return.
 
-## Remaining cycles
+## Restart decision table (`apply_outcome`)
 
-| Subject | Remaining |
-|---------|-----------|
-| Row with `cycles == "all"` | Count of runnable tasks (`pending` or `in-progress`) on the tag |
-| Integer row or operator run | `cycles_requested - (done_now - done_at_start)` (`done_at_start` of `None` counts as 0) |
+| Outcome / failure class | Action | Status |
+|-------------------------|--------|--------|
+| Missing result (`outcome is None`) | `restart` | `waiting` (detects Windows `0xC0000005` / `0xC0000409` or `.cyclopsctl/logs/crash.log` modified after `last_spawn_at`) |
+| `host_pressure` | `restart` | `waiting` (`pump_waiting_actions` waits up to 600s for memory headroom) |
+| `sharing_lock` | `restart` | `waiting` |
+| `failed` + `infra_transient` | `restart` | `waiting` (applies `[desk] restart_backoff_seconds` before spawning) |
+| `failed` + `recover_failed_run` `restart=True` | `restart` | `waiting` |
+| `failed` + `orchestrator_internal` | `stop` | `failed` (surfaces `internal_error_bundle` in `last_event`; clears pipeline) |
+| `failed` + `operator_required` / `needs_operator` | `stop` | `needs_operator` (clears pipeline) |
+| `stopped` | `stop` | `stopped` (clears pipeline) |
+| `completed` (`cycles == "all"`, runnable tasks remain, `done` grew) | `continue` | `running` (spawns runnable count without incrementing `restarts_used`) |
+| `completed` (all tasks `done` or `cancelled`) | `advance` | `completed` (advances pipeline via `SetupOutcome`) |
 
-`cycles_requested` is `Row.cycles` or `ManualRun.cycles_requested`. When remaining is 0 or less there is no spawn. If every task is `done` or `cancelled`, status becomes `completed`. Otherwise status becomes `partial`, `last_event` names parked or still-runnable tasks, and `pipeline` is cleared when this row is listed.
+## Persisted circuit breakers (`handle_restart_request`)
 
-## Replacement argv
+All counters live on `Row` / `ManualRun` in `queue.json` and survive desk reloads:
 
-`replace_argv_for_restart` makes only these edits:
+1. **Progress reset:** When `done_now > restart_done_seen`, reset `restarts_used = 0`, `immediate_deaths = 0`, and `last_failure_fingerprint = ""`. Always update `restart_done_seen = done_now`.
+2. **Immediate-death guard:** If `clock() - last_spawn_at < 15s`, increment `immediate_deaths`; otherwise reset to `0`. At `immediate_deaths >= 2`, halt as `crashed` (`replacement died within 15s of spawn`) and clear the pipeline.
+3. **Fingerprint loop breaker:** Two consecutive identical non-empty `failure_fingerprint` values without `done` growth halt as `failed` (`repeated failure fingerprint (<fp>)`) and clear the pipeline.
+4. **Restart cap:** At `restarts_used >= desk_config.max_restarts_without_progress` (default 3), halt as `crashed` (`restart limit without progress`) and clear the pipeline.
 
-- Remove `--fresh`.
-- Remove `--task-id` and the following value, or a `--task-id=<n>` token.
-- Set `--cycles` to the remaining count (existing `--cycles` / `--cycles=` token, or append `--cycles <n>`).
-- Append `--resume` when it is absent.
+## Native-crash `--plain` and restart context
 
-Operator runs start from `ManualRun.argv`, and the replaced list is stored back on the run. A row is spawned as `python -m cyclopsctl run --cycles <remaining> --tag <tag> --resume --project-root <root>`, where `<root>` is the parent of `.cyclopsctl` (`desk_dir` is `<root>/.cyclopsctl/desk`).
-
-## Limits
-
-Progress is the tag's `done` count. The baseline is `restart_done_seen` on the row or manual run (serialized in `queue.json`; legacy in-memory `_restart_done_seen` is still read once when the field is absent). When `done` has grown since the previous restart, `restarts_used` is set to 0 before this attempt is counted.
-
-| Condition | Result |
-|-----------|--------|
-| `restarts_used` is already 3 and `done` has not grown | `crashed`, `last_event` `restart limit without progress`, no spawn. `pipeline` cleared when this row is listed. |
-| Two replacement deaths in a row, each sooner than 15 seconds after the spawn recorded by `clock` | `crashed`, `last_event` `replacement died within 15s of spawn`, no spawn. A death 15 seconds or more after spawn resets the immediate-death streak. |
-| Otherwise | `restarts_used` increments, `spawn_run_child` runs, status becomes `running`, `last_event` is `restarted; <n> cycles`. |
-
-The first request has no prior spawn time, so it is not an immediate death. The next death inside 15 seconds is the first immediate death and still restarts. The one after that, still inside 15 seconds of its own spawn, crashes the row. Three successful restarts leave `restarts_used` at 3; the fourth request with no `done` growth crashes.
-
-Spawn time and the immediate-death streak live on the process-local object (`_last_spawn_monotonic`, `_immediate_deaths`). They are not written to `queue.json`.
-
-## Log
-
-Each decision appends one line through the supervision logger to `.cyclopsctl/logs/desk.log` (`row=`, `run=`, `outcome=` `restart`, `completed`, `partial`, or `crashed`, `restarts=`, `next_cycles=`, `event=`).
+- When a missing-result crash has Windows exit code `0xC0000005` / `0xC0000409` or `.cyclopsctl/logs/crash.log` was modified after `last_spawn_at`, `replace_argv_for_restart` appends `--plain` if `[desk] plain_on_native_crash = true`.
+- Before calling `spawn_run_child`, `handle_restart_request` atomically writes `.cyclopsctl/desk/restart-context/<new-run-id>.json` with `previous_run_id`, `attempt`, `reason`, `error_type`, `failure_class`, `task_id`, and `native_crash`.
 
 ## Tests
 
-`tests/test_desk.py` injects `task_store_reader` and `clock`. See `testing/desk-restart-tests.md` for the test matrix (remaining cycles, argv replacement, 3-restart cap, progress reset, 15-second immediate-death guard, remaining 0 → `completed` or `partial` without spawn).
+`tests/test_desk.py` and `tests/test_desk_import_boundary.py` cover the decision table, `SetupOutcome`, persisted circuit breakers across `load_queue` reload, `[desk]` backoff and restart cap config, native-crash `--plain`, and pre-spawn restart-context JSON creation.
