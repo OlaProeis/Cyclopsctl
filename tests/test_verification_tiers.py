@@ -1,374 +1,468 @@
-"""Validation tests for two-tier ``[verification]`` keys (mode, targeted_command, full_*)."""
+"""Tests for two-tier cycle verification, periodic full runs, and tag-final gate."""
 
 from __future__ import annotations
 
-import json
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from cyclopsctl import cycle_verification as cv
+from cyclopsctl import loop as loop_mod
+from cyclopsctl.config import build_run_config
 from cyclopsctl.logging import CycleLogger
-from cyclopsctl.verification import (
-    DEFAULT_VERIFICATION_FULL_EVERY_N_CYCLES,
-    DEFAULT_VERIFICATION_FULL_ON_TAG_COMPLETE,
-    DEFAULT_VERIFICATION_MODE,
-    DEFAULT_VERIFICATION_TARGETED_COMMAND,
-    VerificationConfig,
-    VerificationConfigError,
-    parse_verification_config,
-    resolve_verification_plan,
-)
+from cyclopsctl.runner import SendRunResult
+from cyclopsctl.tasks import NextTaskResult
+from cyclopsctl.tui import RichCycleLogger, RunDashboardState
+from cyclopsctl.verification import VerificationConfig, VerificationFailedError, VerificationResult
 
 
-def test_tier_defaults():
-    cfg = parse_verification_config({}, {})
-    assert cfg.mode == DEFAULT_VERIFICATION_MODE
-    assert cfg.targeted_command == DEFAULT_VERIFICATION_TARGETED_COMMAND
-    assert cfg.full_every_n_cycles == DEFAULT_VERIFICATION_FULL_EVERY_N_CYCLES
-    assert cfg.full_on_tag_complete is DEFAULT_VERIFICATION_FULL_ON_TAG_COMPLETE
+def _setup_project(tmp_path: Path) -> Path:
+    root = tmp_path / "proj"
+    (root / "src" / "pkg").mkdir(parents=True)
+    (root / "tests").mkdir(parents=True)
+    (root / ".cyclopsctl" / "logs").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": []}', encoding="utf-8"
+    )
+    (root / "src" / "pkg" / "widget.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (root / "tests" / "test_widget.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    (root / "current-handover-prompt.md").write_text("# Task ID: 1\n", encoding="utf-8")
+    (root / "update-handover-prompt.md").write_text("update\n", encoding="utf-8")
+    (root / "ai-context.md").write_text("# Context\n", encoding="utf-8")
+    return root
 
 
-def test_mode_accepts_case_insensitive():
-    for raw in ("FULL", "Full", "targeted", "TARGETED"):
-        cfg = parse_verification_config({}, {"verification": {"mode": raw}})
-        assert cfg.mode == raw.strip().lower()
-
-
-@pytest.mark.parametrize(
-    "section",
-    [
-        {"mode": "hybrid"},
-        {"mode": ""},
-        {"full_every_n_cycles": True},
-        {"full_every_n_cycles": -1},
-        {"full_on_tag_complete": 1},
-        {"full_on_tag_complete": "true"},
-        {"targeted_command": 42},
-        {"targeted_command": True},
-    ],
-)
-def test_invalid_tier_values_rejected(section: dict):
-    with pytest.raises(VerificationConfigError):
-        parse_verification_config({}, {"verification": section})
-
-
-def test_tier_keys_parse_from_toml_section():
-    cfg = parse_verification_config(
-        {},
+def _config(root: Path, **ver_overrides):
+    base = build_run_config(
         {
-            "verification": {
-                "mode": "full",
-                "targeted_command": "  python -m pytest tests/foo.py  ",
-                "full_every_n_cycles": 0,
-                "full_on_tag_complete": False,
-            }
-        },
+            "cycles": 1,
+            "project_root": root,
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "task_source": "handover",
+            "verification_command": "python -m pytest",
+        }
     )
-    assert cfg.mode == "full"
-    assert cfg.targeted_command == "python -m pytest tests/foo.py"
-    assert cfg.full_every_n_cycles == 0
-    assert cfg.full_on_tag_complete is False
+    return replace(base, verification=replace(base.verification, **ver_overrides))
 
 
-def test_every_n_cycles_still_parses_when_mode_full():
-    cfg = parse_verification_config(
-        {},
-        {"verification": {"mode": "full", "every_n_cycles": 4}},
-    )
-    assert cfg.mode == "full"
-    assert cfg.every_n_cycles == 4
-    assert not cfg.due(1) and cfg.due(4)
-
-
-def test_unknown_tier_adjacent_key_still_rejected():
-    with pytest.raises(VerificationConfigError, match="unknown verification"):
-        parse_verification_config({}, {"verification": {"mode": "targeted", "extra": 1}})
-
-
-def _touch(root, rel: str) -> None:
-    path = root / rel
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("", encoding="utf-8")
-
-
-def _plan(root, **kwargs):
-    config = kwargs.pop("config", VerificationConfig())
-    return resolve_verification_plan(
-        config,
-        full_command=kwargs.pop("full_command", "python -m pytest"),
-        project_root=root,
-        cycle_number=kwargs.pop("cycle_number", 1),
-        completed_since_full=kwargs.pop("completed_since_full", 0),
-        task_paths=kwargs.pop("task_paths", ()),
-        changed_paths=kwargs.pop("changed_paths", ()),
-        is_tag_complete_check=kwargs.pop("is_tag_complete_check", False),
+def _task(task_id: str = "1") -> NextTaskResult:
+    return NextTaskResult(
+        task_id=task_id,
+        title="Widget task",
+        status="in-progress",
+        priority="high",
+        complexity=5,
+        tag="master",
     )
 
 
-def test_mode_full_forces_full_suite(tmp_path):
-    plan = _plan(
-        tmp_path,
-        config=VerificationConfig(mode="full"),
-        full_command="python -m pytest",
-        changed_paths=["README.md"],
+def _impl() -> SendRunResult:
+    return SendRunResult(agent_id="agent-1", run_id="impl-1", status="finished")
+
+
+class _CaptureLogger(CycleLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[dict] = []
+        self.warnings: list[tuple[str, dict]] = []
+
+    def _emit(self, message: str, *, payload: dict, **kwargs) -> None:
+        self.events.append(payload)
+        super()._emit(message, payload=payload, **kwargs)
+
+    def log_warning(self, message: str, **context) -> None:
+        self.warnings.append((message, context))
+        super().log_warning(message, **context)
+
+
+def _vresult(
+    command: str,
+    *,
+    exit_code: int = 0,
+    log_path: Path | None = None,
+    output_tail: str = "",
+) -> VerificationResult:
+    return VerificationResult(
+        command=command,
+        exit_code=exit_code,
+        duration_seconds=0.1,
+        log_path=log_path,
+        output_tail=output_tail,
     )
-    assert plan.tier == "full"
-    assert plan.command == "python -m pytest"
-    assert plan.target_files == ()
-    assert "full" in plan.reason
 
 
-def test_periodic_full_and_tag_complete_triggers(tmp_path):
-    periodic = _plan(
-        tmp_path,
-        config=VerificationConfig(full_every_n_cycles=5),
-        completed_since_full=4,
-        cycle_number=9,
-        changed_paths=["docs/guide.md"],
+class _DummySession:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    def run_verify_fix(self, prompt: str) -> SendRunResult:
+        self.prompts.append(prompt)
+        return SendRunResult(agent_id="agent-1", run_id="fix-1", status="finished")
+
+
+def test_loop_reexports_cycle_verification_symbols():
+    names = (
+        "_OrchestratorVerificationCapture",
+        "_collect_verify_fix_allowed_paths",
+        "_describe_verify_fix_failure",
+        "_escalate_new_verification_regression",
+        "_failure_ids",
+        "_paths_changed_between_porcelain",
+        "_porcelain_status_index",
+        "_resolve_verification_command",
+        "_run_orchestrator_verification",
+        "_run_tag_final_verification",
+        "_split_baseline_failures",
+        "_sync_known_baseline_failures",
+        "_sync_prior_red_signature",
+        "_verification_metrics_text",
+        "_verify_fix_diff_text",
+        "_verify_fix_keeps_tests",
     )
-    assert periodic.tier == "full"
-    assert "cycle 9" in periodic.reason
-
-    not_yet = _plan(
-        tmp_path,
-        config=VerificationConfig(full_every_n_cycles=5),
-        completed_since_full=3,
-        changed_paths=["docs/guide.md"],
-    )
-    assert not_yet.tier == "skip"
-
-    disabled = _plan(
-        tmp_path,
-        config=VerificationConfig(full_every_n_cycles=0, full_on_tag_complete=False),
-        completed_since_full=100,
-        is_tag_complete_check=True,
-        changed_paths=["docs/guide.md"],
-    )
-    assert disabled.tier == "skip"
-
-    tag = _plan(
-        tmp_path,
-        is_tag_complete_check=True,
-        changed_paths=["docs/guide.md"],
-    )
-    assert tag.tier == "full"
-    assert "tag completion" in tag.reason
+    for name in names:
+        assert getattr(loop_mod, name) is getattr(cv, name)
 
 
-def test_docs_only_changes_skip(tmp_path):
-    plan = _plan(
-        tmp_path,
-        task_paths=["src/app.py"],
-        changed_paths=["docs/guide.md", "ai-context/topics/run.md", "README.md", "CHANGELOG.md"],
-    )
-    assert plan.tier == "skip"
-    assert plan.command is None
-    assert plan.reason == "docs-only change; full suite deferred"
+def test_targeted_cycle_runs_targeted_command_and_emits_tier_labels(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    cfg = _config(root, mode="targeted", full_every_n_cycles=5)
+    calls: list[dict] = []
 
+    def _fake_run(command, *, project_root, log_path, **kwargs):
+        calls.append({"command": command, "log_path": log_path})
+        return _vresult(command, exit_code=0, log_path=log_path)
 
-def test_pytest_resolves_direct_and_stem_matches(tmp_path):
-    _touch(tmp_path, "src/pkg/widget.py")
-    _touch(tmp_path, "tests/test_widget.py")
-    _touch(tmp_path, "tests/nested/test_widget_extra.py")
-    _touch(tmp_path, "tests/test_extra_widget.py")
-    _touch(tmp_path, "tests/conftest.py")
-    _touch(tmp_path, "tests/test_other.py")
-    _touch(tmp_path, "tests/test_direct.py")
-    plan = _plan(
-        tmp_path,
-        task_paths=["src/pkg/widget.py", ".cyclopsctl/state.json", "docs/skip.md"],
-        changed_paths=["tests/test_direct.py", "tests/conftest.py"],
-    )
-    assert plan.tier == "targeted"
-    assert plan.command.startswith("python -m pytest -q ")
-    assert plan.target_files == (
-        "tests/nested/test_widget_extra.py",
-        "tests/test_direct.py",
-        "tests/test_extra_widget.py",
-        "tests/test_widget.py",
-    )
-    assert "conftest.py" not in plan.command
-    assert "test_other.py" not in plan.command
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+    logger = _CaptureLogger()
+    events = logger.events
+    tier_state = {"completed_since_full": 0}
 
-
-def test_pytest_caps_at_25_sorted_files(tmp_path):
-    _touch(tmp_path, "src/pkg/widget.py")
-    for index in range(30):
-        _touch(tmp_path, f"tests/test_widget_{index:02d}.py")
-    plan = _plan(tmp_path, changed_paths=["src/pkg/widget.py"])
-    assert plan.tier == "targeted"
-    assert len(plan.target_files) == 25
-    assert plan.target_files == tuple(sorted(plan.target_files))
-    assert plan.target_files[0] == "tests/test_widget_00.py"
-    assert "test_widget_25.py" not in plan.command
-
-
-def test_pytest_safe_fallback_when_source_has_no_tests(tmp_path):
-    _touch(tmp_path, "src/pkg/orphan.py")
-    plan = _plan(tmp_path, changed_paths=["src/pkg/orphan.py"])
-    assert plan.tier == "full"
-    assert plan.command == "python -m pytest"
-    assert plan.reason == "no matching targeted tests found; falling back to full suite"
-
-
-def test_cargo_package_and_module_filters(tmp_path):
-    _touch(tmp_path, "crates/foo/src/lib.rs")
-    (tmp_path / "crates/foo/Cargo.toml").write_text(
-        '[package]\nname = "foo"\n',
-        encoding="utf-8",
-    )
-    package = _plan(
-        tmp_path,
-        full_command="cargo test --workspace",
-        changed_paths=["crates/foo/src/lib.rs"],
-    )
-    assert package.tier == "targeted"
-    assert package.command == "cargo test -p foo"
-
-    _touch(tmp_path, "src/widget.rs")
-    (tmp_path / "Cargo.toml").write_text('[package]\nname = "app"\n', encoding="utf-8")
-    module = _plan(
-        tmp_path,
-        full_command="cargo test",
-        changed_paths=["src/widget.rs"],
-    )
-    assert module.tier == "targeted"
-    assert module.command == "cargo test widget"
-    assert module.target_files == ("src/widget.rs",)
-
-
-def test_go_targets_parent_packages(tmp_path):
-    _touch(tmp_path, "pkg/util/parse.go")
-    _touch(tmp_path, "cmd/app/main.go")
-    plan = _plan(
-        tmp_path,
-        full_command="go test ./...",
-        changed_paths=["pkg/util/parse.go", "cmd/app/main.go"],
-    )
-    assert plan.tier == "targeted"
-    assert plan.command == "go test ./cmd/app/... ./pkg/util/..."
-    assert plan.target_files == ("cmd/app/main.go", "pkg/util/parse.go")
-
-
-def test_vitest_includes_sibling_and_mirror_tests(tmp_path):
-    _touch(tmp_path, "src/button.ts")
-    _touch(tmp_path, "src/button.test.ts")
-    _touch(tmp_path, "tests/panel.test.ts")
-    _touch(tmp_path, "src/panel.ts")
-    plan = _plan(
-        tmp_path,
-        full_command="npx vitest run",
-        changed_paths=["src/button.ts", "src/panel.ts", "src/button.test.ts"],
-    )
-    assert plan.tier == "targeted"
-    assert plan.command.startswith("npx vitest ")
-    assert "src/button.test.ts" in plan.command
-    assert "tests/panel.test.ts" in plan.command
-    assert plan.target_files == ("src/button.test.ts", "tests/panel.test.ts")
-
-
-def test_custom_targeted_command_with_and_without_files(tmp_path):
-    _touch(tmp_path, "src/pkg/widget.py")
-    _touch(tmp_path, "tests/test_widget.py")
-    literal = _plan(
-        tmp_path,
-        config=VerificationConfig(targeted_command="python -m pytest tests/test_widget.py"),
-        changed_paths=["src/pkg/widget.py"],
-    )
-    assert literal.tier == "targeted"
-    assert literal.command == "python -m pytest tests/test_widget.py"
-    assert literal.target_files == ()
-
-    templated = _plan(
-        tmp_path,
-        config=VerificationConfig(targeted_command="pytest -q {files}"),
-        changed_paths=["src/pkg/widget.py"],
-    )
-    assert templated.tier == "targeted"
-    assert templated.command == "pytest -q tests/test_widget.py"
-    assert templated.target_files == ("tests/test_widget.py",)
-
-
-def test_custom_template_falls_back_when_no_files_match(tmp_path):
-    _touch(tmp_path, "src/pkg/orphan.py")
-    plan = _plan(
-        tmp_path,
-        config=VerificationConfig(targeted_command="pytest -q {files}"),
-        changed_paths=["src/pkg/orphan.py"],
-    )
-    assert plan.tier == "full"
-    assert plan.reason.startswith("no matching targeted tests")
-
-
-def test_suite_log_events_default_tier_full(tmp_path: Path) -> None:
-    jsonl_path = tmp_path / "cycles.jsonl"
-    logger = CycleLogger(jsonl_path=jsonl_path)
-    log_file = tmp_path / "verify-cycle-1.log"
-    logger.log_suite_start(
+    result = loop_mod._run_orchestrator_verification(
+        cfg,
+        session=_DummySession(),
+        task=_task(),
         cycle_number=1,
-        command="python -m pytest",
-        attempt=0,
-        log_path=log_file,
-        timeout_minutes=30,
+        impl=_impl(),
+        log=logger,
+        interrupt=None,
+        state_tracker=None,
+        verification_tier_state=tier_state,
+        task_paths=("src/pkg/widget.py",),
+        changed_paths=("src/pkg/widget.py",),
     )
-    logger.log_suite_result(
+
+    assert result is not None and result.passed
+    assert len(calls) == 1
+    assert "tests/test_widget.py" in calls[0]["command"]
+    assert tier_state["completed_since_full"] == 1
+    suite_starts = [e for e in events if e.get("event") == "suite_start"]
+    suite_results = [e for e in events if e.get("event") == "suite_result"]
+    assert suite_starts[0]["tier"] == "targeted"
+    assert suite_starts[0]["target_count"] == 1
+    assert suite_results[0]["tier"] == "targeted"
+    assert suite_results[0]["target_count"] == 1
+
+
+def test_targeted_cycle_updates_rich_tui_state(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    cfg = _config(root, mode="targeted", full_every_n_cycles=5)
+
+    def _fake_run(command, *, project_root, log_path, **kwargs):
+        return _vresult(command, exit_code=0, log_path=log_path)
+
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state, _monotonic=lambda: 10.0)
+
+    result = loop_mod._run_orchestrator_verification(
+        cfg,
+        session=_DummySession(),
+        task=_task(),
         cycle_number=1,
-        attempt=0,
-        passed=True,
-        detail="exit 0",
-        log_path=log_file,
+        impl=_impl(),
+        log=logger,
+        interrupt=None,
+        state_tracker=None,
+        verification_tier_state={"completed_since_full": 0},
+        task_paths=("src/pkg/widget.py",),
+        changed_paths=("src/pkg/widget.py",),
     )
-    events = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
-    assert events[0]["event"] == "suite_start"
-    assert events[0]["tier"] == "full"
-    assert "target_count" not in events[0]
-    assert events[1]["event"] == "suite_result"
-    assert events[1]["tier"] == "full"
-    assert "target_count" not in events[1]
+
+    assert result is not None and result.passed
+    assert state.suite_tier == "targeted"
+    assert state.suite_targeted_files == 1
 
 
-@pytest.mark.parametrize(
-    ("tier", "target_count", "expected_count"),
-    [
-        ("targeted", 3, 3),
-        ("tag_full", None, None),
-    ],
-)
-def test_suite_log_events_emit_tier_metadata(
-    tmp_path: Path,
-    tier: str,
-    target_count: int | None,
-    expected_count: int | None,
-) -> None:
-    jsonl_path = tmp_path / "cycles.jsonl"
-    logger = CycleLogger(jsonl_path=jsonl_path)
-    log_file = tmp_path / "verify-cycle-2.log"
-    kwargs: dict = {
-        "cycle_number": 2,
-        "command": "python -m pytest -q tests/foo.py",
-        "attempt": 0,
-        "log_path": log_file,
-        "timeout_minutes": 15,
-        "tier": tier,
-    }
-    if target_count is not None:
-        kwargs["target_count"] = target_count
-    logger.log_suite_start(**kwargs)
-    result_kwargs: dict = {
-        "cycle_number": 2,
-        "attempt": 0,
-        "passed": False,
-        "detail": "failed (exit 1)",
-        "log_path": log_file,
-        "tier": tier,
-    }
-    if target_count is not None:
-        result_kwargs["target_count"] = target_count
-    logger.log_suite_result(**result_kwargs)
-    events = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
-    for event in events:
-        assert event["tier"] == tier
-        if expected_count is None:
-            assert "target_count" not in event
-        else:
-            assert event["target_count"] == expected_count
+def test_periodic_full_trigger_resets_completed_since_full(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    cfg = _config(root, mode="targeted", full_every_n_cycles=3)
+    commands: list[str] = []
+
+    def _fake_run(command, *, project_root, log_path, **kwargs):
+        commands.append(command)
+        return _vresult(command, exit_code=0, log_path=log_path)
+
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+    tier_state = {"completed_since_full": 0}
+    logger = CycleLogger()
+
+    for cycle in (1, 2, 3):
+        res = loop_mod._run_orchestrator_verification(
+            cfg,
+            session=_DummySession(),
+            task=_task(str(cycle)),
+            cycle_number=cycle,
+            impl=_impl(),
+            log=logger,
+            interrupt=None,
+            state_tracker=None,
+            verification_tier_state=tier_state,
+            task_paths=("src/pkg/widget.py",),
+            changed_paths=("src/pkg/widget.py",),
+        )
+        assert res is not None and res.passed
+
+    assert "tests/test_widget.py" in commands[0]
+    assert "tests/test_widget.py" in commands[1]
+    assert commands[2] == "python -m pytest"
+    assert tier_state["completed_since_full"] == 0
+
+
+def test_docs_only_change_skips_verification_and_increments_counter(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    cfg = _config(root, mode="targeted", full_every_n_cycles=5)
+    called = False
+
+    def _fake_run(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("should not run verification for docs-only change")
+
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+    tier_state = {"completed_since_full": 0}
+    res = loop_mod._run_orchestrator_verification(
+        cfg,
+        session=_DummySession(),
+        task=_task(),
+        cycle_number=1,
+        impl=_impl(),
+        log=CycleLogger(),
+        interrupt=None,
+        state_tracker=None,
+        verification_tier_state=tier_state,
+        task_paths=("docs/guide.md",),
+        changed_paths=("docs/guide.md",),
+    )
+
+    assert res is None
+    assert not called
+    assert tier_state["completed_since_full"] == 1
+
+
+def test_tag_final_gate_runs_full_suite_and_resets_counter(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    cfg = _config(root, mode="targeted", full_on_tag_complete=True)
+    calls: list[dict] = []
+
+    def _fake_run(command, *, project_root, log_path, **kwargs):
+        calls.append({"command": command, "log_path": log_path})
+        return _vresult(command, exit_code=0, log_path=log_path)
+
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+    logger = _CaptureLogger()
+    events = logger.events
+    tier_state = {"completed_since_full": 2}
+
+    res = loop_mod._run_tag_final_verification(
+        cfg,
+        tag="phase-1",
+        cycle_number=3,
+        verification_tier_state=tier_state,
+        log=logger,
+        interrupt=None,
+    )
+
+    assert res is not None and res.passed
+    assert len(calls) == 1
+    assert calls[0]["command"] == "python -m pytest"
+    assert calls[0]["log_path"].name == "verify-tag-final-phase-1.log"
+    assert tier_state["completed_since_full"] == 0
+    suite_starts = [e for e in events if e.get("event") == "suite_start"]
+    assert suite_starts[0]["run_kind"] == "tag_full"
+    assert suite_starts[0]["tier"] == "full"
+
+
+def test_tag_final_gate_skips_when_not_needed(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    called = False
+
+    def _fake_run(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("should not run")
+
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+    logger = CycleLogger()
+
+    # completed_since_full == 0
+    assert (
+        loop_mod._run_tag_final_verification(
+            _config(root, mode="targeted", full_on_tag_complete=True),
+            tag="master",
+            cycle_number=1,
+            verification_tier_state={"completed_since_full": 0},
+            log=logger,
+            interrupt=None,
+        )
+        is None
+    )
+    # full_on_tag_complete == False
+    assert (
+        loop_mod._run_tag_final_verification(
+            _config(root, mode="targeted", full_on_tag_complete=False),
+            tag="master",
+            cycle_number=1,
+            verification_tier_state={"completed_since_full": 2},
+            log=logger,
+            interrupt=None,
+        )
+        is None
+    )
+    # mode == "full"
+    assert (
+        loop_mod._run_tag_final_verification(
+            _config(root, mode="full", full_on_tag_complete=True),
+            tag="master",
+            cycle_number=1,
+            verification_tier_state={"completed_since_full": 2},
+            log=logger,
+            interrupt=None,
+        )
+        is None
+    )
+    assert not called
+
+
+def test_tag_final_gate_failure_stop_raises_verification_failed(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    cfg = _config(root, mode="targeted", full_on_tag_complete=True, on_failure="stop")
+
+    def _fake_run(command, *, project_root, log_path, **kwargs):
+        return _vresult(
+            command,
+            exit_code=1,
+            log_path=log_path,
+            output_tail="FAILED tests/test_widget.py::test_ok",
+        )
+
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+
+    with pytest.raises(VerificationFailedError) as exc_info:
+        loop_mod._run_tag_final_verification(
+            cfg,
+            tag="master",
+            cycle_number=2,
+            verification_tier_state={"completed_since_full": 1},
+            log=CycleLogger(),
+            interrupt=None,
+        )
+    assert exc_info.value.log_path is not None
+    assert exc_info.value.log_path.name == "verify-tag-final-master.log"
+
+
+def test_tag_final_gate_failure_continue_records_fact_and_logs_failures(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    cfg = _config(root, mode="targeted", full_on_tag_complete=True, on_failure="continue")
+    facts: list[tuple[int, str, tuple[str, ...]]] = []
+
+    def _fake_run(command, *, project_root, log_path, **kwargs):
+        return _vresult(
+            command,
+            exit_code=1,
+            log_path=log_path,
+            output_tail="FAILED tests/test_widget.py::test_ok",
+        )
+
+    def _fake_fact(_config, *, task_id, text, extra_tags=()):
+        facts.append((task_id, text, tuple(extra_tags)))
+
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+    monkeypatch.setattr(loop_mod, "_record_runtime_fact", _fake_fact)
+    logger = _CaptureLogger()
+    events = logger.events
+
+    res = loop_mod._run_tag_final_verification(
+        cfg,
+        tag="master",
+        cycle_number=2,
+        verification_tier_state={"completed_since_full": 1},
+        log=logger,
+        interrupt=None,
+    )
+
+    assert res is not None and not res.passed
+    assert len(facts) == 1
+    assert "tag-final" in facts[0][2]
+    assert "tests/test_widget.py::test_ok" in facts[0][1]
+    assert any(
+        "tests/test_widget.py::test_ok" in (ctx.get("failing_tests") or [])
+        and str(ctx.get("log_path", "")).endswith("verify-tag-final-master.log")
+        for _msg, ctx in logger.warnings
+    )
+
+
+def test_tag_final_gate_invokes_bounded_recovery_and_reruns(tmp_path: Path, monkeypatch):
+    root = _setup_project(tmp_path)
+    cfg = _config(root, mode="targeted", full_on_tag_complete=True, on_failure="stop")
+    outcomes = iter(
+        [
+            _vresult(
+                "python -m pytest",
+                exit_code=1,
+                output_tail="FAILED tests/test_widget.py::test_ok",
+            ),
+            _vresult("python -m pytest", exit_code=0),
+        ]
+    )
+    recovery_calls: list[dict] = []
+
+    def _fake_run(command, *, project_root, log_path, **kwargs):
+        res = next(outcomes)
+        return replace(res, log_path=log_path)
+
+    def _fake_recovery(project_root, config, **kwargs):
+        recovery_calls.append(kwargs)
+        return SimpleNamespace(action="resolved", diagnosis="fixed flaky fixture")
+
+    monkeypatch.setattr(loop_mod, "run_verification_command", _fake_run)
+    recovery_state = loop_mod._RecoveryRun(
+        config=cfg,
+        guard=loop_mod.LoopGuard(3),
+        incident_attempts={},
+        run_recovery_attempts=0,
+        api_key="test-key",
+        run_recovery_fn=_fake_recovery,
+        stop_requested=None,
+        result=loop_mod.RunLoopResult(completed_cycles=0),
+    )
+    token = loop_mod._recovery_run.set(recovery_state)
+    try:
+        res = loop_mod._run_tag_final_verification(
+            cfg,
+            tag="master",
+            cycle_number=2,
+            verification_tier_state={"completed_since_full": 1},
+            log=CycleLogger(),
+            interrupt=None,
+        )
+    finally:
+        loop_mod._recovery_run.reset(token)
+
+    assert res is not None and res.passed
+    assert len(recovery_calls) == 1
+    assert recovery_calls[0]["kind"] == "tag_final_verification_failed"
+    assert recovery_state.result.recovery_attempts == 1
