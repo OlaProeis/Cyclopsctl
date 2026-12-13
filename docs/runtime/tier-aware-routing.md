@@ -25,7 +25,7 @@ When `tier` is `None`, resolution walks `fallback.missing_tier`, then `fallback.
 - Custom `[[routing.rules]]`: the score stays the report score unless the tier was raised or the score is missing, in which case the score is `tier_to_legacy_score(effective_tier)`. `resolve_model_for_score` runs, then the decision gets `model_tier` and `escalated_from`.
 - Otherwise `resolve_model_for_tier(effective_tier, ...)` runs, and the decision keeps the report `complexity_score` plus `escalated_from`.
 
-Loop escalation (`escalate_on_failure`) and the Grok advanced preset are not part of this path.
+Runtime loop escalation (`escalate_on_failure`, `_escalate_task_tier`, trigger points) is documented in `docs/runtime/runtime-tier-escalation.md`. The Grok advanced preset is not part of this path.
 
 ## Tests
 
@@ -39,3 +39,4 @@ python -m pytest tests/test_routing.py -k "resolve_model_for_tier or modelrouter
 - Override types: `docs/runtime/tier-routing-overrides.md`
 - Config keys: `docs/setup/tier-routing-config.md`
 - Score bands: `docs/runtime/model-routing.md`
+- Runtime escalation: `docs/runtime/runtime-tier-escalation.md`

@@ -732,7 +732,7 @@ def test_clean_main_recover_dashboard_before_implementation(tmp_path: Path) -> N
             task_ids=(5, 6),
             paths=("src/dirt.py",),
             model_router=SimpleNamespace(
-                route=lambda _task_id: SimpleNamespace(model="composer")
+                route=lambda _task_id, min_tier=None: SimpleNamespace(model="composer")
             ),
             make_session=make_session,
             log=log,  # type: ignore[arg-type]
@@ -772,7 +772,7 @@ def test_clean_main_recover_skips_dashboard_when_session_fails(
             task_ids=(5, 6),
             paths=("src/dirt.py",),
             model_router=SimpleNamespace(
-                route=lambda _task_id: SimpleNamespace(model="composer")
+                route=lambda _task_id, min_tier=None: SimpleNamespace(model="composer")
             ),
             make_session=make_session,
             log=log,  # type: ignore[arg-type]
@@ -813,7 +813,7 @@ def test_clean_main_recover_then_parallel_begin_once(tmp_path: Path) -> None:
             task_ids=(5, 6),
             paths=("src/dirt.py",),
             model_router=SimpleNamespace(
-                route=lambda _task_id: SimpleNamespace(model="composer")
+                route=lambda _task_id, min_tier=None: SimpleNamespace(model="composer")
             ),
             make_session=lambda **_kwargs: Session(),
             log=log,  # type: ignore[arg-type]

@@ -35,7 +35,7 @@ Each analysis entry may include any combination of `taskId`, `modelTier`, `compl
 
 ## Routing consumption
 
-`ModelRouter.route` reads `tier_for` and optional `min_tier` (`docs/runtime/tier-aware-routing.md`). This parser does not change score bands. Loop escalation is a later task.
+`ModelRouter.route` reads `tier_for` and optional `min_tier` (`docs/runtime/tier-aware-routing.md`). This parser does not change score bands. Loop escalation is `docs/runtime/runtime-tier-escalation.md`.
 
 ## Tests
 

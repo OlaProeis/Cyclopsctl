@@ -1,6 +1,6 @@
 # Tier routing types (`TierRoutingOverrides`)
 
-Typed config and decision fields in `src/cyclopsctl/routing.py` for capability-tier routing. Parsing of TOML keys is described in `docs/setup/tier-routing-config.md`. Tier resolution is `docs/runtime/tier-aware-routing.md`. Loop escalation is a later task.
+Typed config and decision fields in `src/cyclopsctl/routing.py` for capability-tier routing. Parsing of TOML keys is described in `docs/setup/tier-routing-config.md`. Tier resolution is `docs/runtime/tier-aware-routing.md`. Loop escalation is `docs/runtime/runtime-tier-escalation.md`.
 
 ## `TierRoutingOverrides`
 
@@ -23,7 +23,7 @@ Besides legacy score-band rules and tier flags (`composer_tier`, `grok_tier`, â€
 | Field | Default | Role |
 |-------|---------|------|
 | `tiers` | `None` | `TierRoutingOverrides` from `[routing.tiers]` |
-| `escalate_on_failure` | `True` | When `false`, disables reopen tier escalation for the run (enforced in `loop.py` in a later task) |
+| `escalate_on_failure` | `True` | When `false`, disables runtime tier escalation for the run (`loop._escalate_task_tier`) |
 
 `[routing.tiers]` and non-empty `[[routing.rules]]` cannot coexist; load raises `RoutingConfigError`.
 

@@ -1,6 +1,6 @@
 # Tier routing configuration keys
 
-Optional TOML keys for the model-tier routing phase. Parsing lives in `parse_routing_config` (`routing.py`) and `parse_memory_config` (`config.py`); examples are commented in `cyclopsctl.toml.example`. `ModelRouter` applies `[routing.tiers]` and `missing_tier` (`docs/runtime/tier-aware-routing.md`). Loop escalation and `nudge_min_tier` are later tasks.
+Optional TOML keys for the model-tier routing phase. Parsing lives in `parse_routing_config` (`routing.py`) and `parse_memory_config` (`config.py`); examples are commented in `cyclopsctl.toml.example`. `ModelRouter` applies `[routing.tiers]` and `missing_tier` (`docs/runtime/tier-aware-routing.md`). Loop escalation is `docs/runtime/runtime-tier-escalation.md`; memory nudge tier awareness is a separate task.
 
 ## `[routing]`
 
@@ -8,7 +8,7 @@ Optional TOML keys for the model-tier routing phase. Parsing lives in `parse_rou
 |-----|---------|------------|
 | `escalate_on_failure` | `true` | Strict TOML boolean only (not `"yes"` / `1`); raises `RoutingConfigError` with `routing.escalate_on_failure must be a boolean`. |
 
-When `false`, reopen/retry tier escalation is disabled for the run (enforced in `loop.py` in a later task).
+When `false`, runtime tier escalation is disabled for the run (`loop._escalate_task_tier`).
 
 ## `[routing.tiers]`
 
