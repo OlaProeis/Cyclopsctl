@@ -12,6 +12,7 @@ from cyclopsctl.upgrade import (
     PROJECT_METADATA_REL,
     ProjectMetadata,
     ProjectMetadataError,
+    assess_project_upgrade,
     load_project_metadata,
     save_project_metadata,
     stamp_project_metadata,
@@ -123,6 +124,112 @@ def test_metadata_load_applied_migrations_non_string_raises(tmp_path: Path) -> N
 
 def test_metadata_load_missing_file_returns_none(tmp_path: Path) -> None:
     assert load_project_metadata(tmp_path) is None
+
+
+def _write_topic(project_root: Path, name: str, paths: str) -> None:
+    topics = project_root / "ai-context" / "topics"
+    topics.mkdir(parents=True, exist_ok=True)
+    (topics / f"{name}.md").write_text(
+        "\n".join(
+            [
+                "---",
+                f"id: {name}",
+                "description: Topic used by upgrade advisory tests",
+                f"paths: {paths}",
+                "tags: upgrade",
+                "---",
+                "",
+                "body",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_assess_greenfield_dir_not_initialized(tmp_path: Path) -> None:
+    plan = assess_project_upgrade(tmp_path)
+    assert plan.initialized is False
+    assert plan.recorded_layout_version is None
+    assert plan.recorded_cyclopsctl_version is None
+    assert plan.metadata_present is False
+    assert plan.newer_than_installed is False
+    assert plan.pending == ()
+    assert plan.needs_upgrade is False
+
+
+def test_assess_legacy_tasks_json_without_project_metadata(tmp_path: Path) -> None:
+    tasks = tmp_path / ".cyclopsctl" / "tasks" / "tasks.json"
+    tasks.parent.mkdir(parents=True)
+    tasks.write_text("{}", encoding="utf-8")
+    plan = assess_project_upgrade(tmp_path)
+    assert plan.initialized is True
+    assert plan.recorded_layout_version == 1
+    assert plan.recorded_cyclopsctl_version is None
+    assert plan.metadata_present is False
+    assert plan.newer_than_installed is False
+    assert plan.needs_upgrade is True
+
+
+def test_assess_layout_version_newer_than_installed(tmp_path: Path) -> None:
+    stamp_project_metadata(tmp_path)
+    raw = json.loads((tmp_path / PROJECT_METADATA_REL).read_text(encoding="utf-8"))
+    raw["layoutVersion"] = 99
+    (tmp_path / PROJECT_METADATA_REL).write_text(json.dumps(raw), encoding="utf-8")
+    plan = assess_project_upgrade(tmp_path)
+    assert plan.initialized is True
+    assert plan.metadata_present is True
+    assert plan.recorded_layout_version == 99
+    assert plan.newer_than_installed is True
+    assert plan.needs_upgrade is False
+    assert plan.current_layout_version == CURRENT_LAYOUT_VERSION
+
+
+def test_advisory_dead_topic_paths_for_missing_file(tmp_path: Path) -> None:
+    stamp_project_metadata(tmp_path)
+    present = tmp_path / "src" / "present.py"
+    present.parent.mkdir(parents=True)
+    present.write_text("x", encoding="utf-8")
+    _write_topic(tmp_path, "sample", "src/present.py, src/missing.py")
+    plan = assess_project_upgrade(tmp_path)
+    dead = [item for item in plan.advisories if item.kind == "dead-topic-paths"]
+    assert len(dead) == 1
+    assert "src/missing.py" in dead[0].detail
+    assert "src/present.py" not in dead[0].detail
+    assert dead[0].remediation == "Update paths: frontmatter in ai-context/topics/sample.md"
+
+
+def test_advisory_glob_paths_do_not_false_positive(tmp_path: Path) -> None:
+    stamp_project_metadata(tmp_path)
+    _write_topic(tmp_path, "globs", "src/*.py, tests/test_?.py, docs/[ab].md")
+    plan = assess_project_upgrade(tmp_path)
+    assert [item for item in plan.advisories if item.kind == "dead-topic-paths"] == []
+
+
+def test_advisory_gitignore_missing_cyclopsctl(tmp_path: Path) -> None:
+    stamp_project_metadata(tmp_path)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".gitignore").write_text("# .cyclopsctl\n*.pyc\n", encoding="utf-8")
+    plan = assess_project_upgrade(tmp_path)
+    kinds = [item.kind for item in plan.advisories]
+    assert "gitignore-missing-cyclopsctl" in kinds
+
+    (tmp_path / ".gitignore").write_text(".cyclopsctl/\n", encoding="utf-8")
+    plan = assess_project_upgrade(tmp_path)
+    assert all(item.kind != "gitignore-missing-cyclopsctl" for item in plan.advisories)
+
+
+def test_advisories_alone_do_not_need_upgrade(tmp_path: Path) -> None:
+    stamp_project_metadata(tmp_path)
+    (tmp_path / ".git").mkdir()
+    _write_topic(tmp_path, "gone", "does/not/exist.py")
+    plan = assess_project_upgrade(tmp_path)
+    assert plan.pending == ()
+    assert plan.metadata_present is True
+    assert plan.recorded_layout_version == CURRENT_LAYOUT_VERSION
+    assert any(item.kind == "dead-topic-paths" for item in plan.advisories)
+    assert any(item.kind == "gitignore-missing-cyclopsctl" for item in plan.advisories)
+    assert plan.needs_upgrade is False
 
 
 def test_stamp_project_metadata_writes_layout_version_two(tmp_path: Path) -> None:

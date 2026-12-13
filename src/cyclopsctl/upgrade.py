@@ -8,10 +8,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cyclopsctl.state import write_atomic
+from cyclopsctl.topics import load_topic
 from cyclopsctl.version import get_package_version
 
 CURRENT_LAYOUT_VERSION: int = 2
 PROJECT_METADATA_REL: Path = Path(".cyclopsctl/project.json")
+_TASKS_JSON_REL: Path = Path(".cyclopsctl/tasks/tasks.json")
+_TOPICS_REL: Path = Path("ai-context/topics")
+
+# Tasks 3–7 register migrations here. Each entry exposes detect(project_root).
+MIGRATIONS: tuple = ()
 
 _KNOWN_JSON_KEYS = frozenset(
     {
@@ -208,6 +214,102 @@ def save_project_metadata(project_root: Path, metadata: ProjectMetadata) -> None
     )
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     write_atomic(project_root / PROJECT_METADATA_REL, text, newline="\n")
+
+
+def assess_project_upgrade(project_root: Path) -> UpgradePlan:
+    """Build a read-only upgrade plan from layout detection and advisories."""
+    metadata = load_project_metadata(project_root)
+    if metadata is not None:
+        initialized = True
+        recorded_layout_version: int | None = metadata.layout_version
+        recorded_cyclopsctl_version: str | None = metadata.cyclopsctl_version
+        metadata_present = True
+    elif (project_root / _TASKS_JSON_REL).is_file():
+        initialized = True
+        recorded_layout_version = 1
+        recorded_cyclopsctl_version = None
+        metadata_present = False
+    else:
+        initialized = False
+        recorded_layout_version = None
+        recorded_cyclopsctl_version = None
+        metadata_present = False
+
+    newer_than_installed = bool(
+        recorded_layout_version is not None
+        and recorded_layout_version > CURRENT_LAYOUT_VERSION
+    )
+
+    pending: list[MigrationDetection] = []
+    for migration in MIGRATIONS:
+        detected = migration.detect(project_root)
+        if detected is not None:
+            pending.append(detected)
+
+    advisories: list[UpgradeAdvisory] = []
+    advisories.extend(_advisory_dead_topic_paths(project_root))
+    advisories.extend(_advisory_gitignore(project_root))
+
+    return UpgradePlan(
+        project_root=project_root,
+        initialized=initialized,
+        current_layout_version=CURRENT_LAYOUT_VERSION,
+        recorded_layout_version=recorded_layout_version,
+        installed_cyclopsctl_version=get_package_version(),
+        recorded_cyclopsctl_version=recorded_cyclopsctl_version,
+        metadata_present=metadata_present,
+        newer_than_installed=newer_than_installed,
+        pending=tuple(pending),
+        advisories=tuple(advisories),
+    )
+
+
+def _advisory_dead_topic_paths(project_root: Path) -> list[UpgradeAdvisory]:
+    advisories: list[UpgradeAdvisory] = []
+    topics_dir = project_root / _TOPICS_REL
+    for topic_path in sorted(topics_dir.glob("*.md")):
+        topic = load_topic(topic_path)
+        if topic.error is not None:
+            continue
+        missing: list[str] = []
+        for rel_path in topic.paths:
+            if any(char in rel_path for char in "*?["):
+                continue
+            if not (project_root / rel_path).exists():
+                missing.append(rel_path)
+        if not missing:
+            continue
+        topic_file = topic_path.relative_to(project_root).as_posix()
+        listed = ", ".join(missing)
+        advisories.append(
+            UpgradeAdvisory(
+                kind="dead-topic-paths",
+                detail=f"{topic_file} lists missing paths: {listed}",
+                remediation=f"Update paths: frontmatter in {topic_file}",
+            )
+        )
+    return advisories
+
+
+def _advisory_gitignore(project_root: Path) -> list[UpgradeAdvisory]:
+    if not (project_root / ".git").exists():
+        return []
+    gitignore = project_root / ".gitignore"
+    if gitignore.is_file():
+        text = gitignore.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped in {".cyclopsctl", ".cyclopsctl/"}:
+                return []
+    return [
+        UpgradeAdvisory(
+            kind="gitignore-missing-cyclopsctl",
+            detail=".gitignore does not ignore .cyclopsctl",
+            remediation="Add a .cyclopsctl entry to .gitignore",
+        )
+    ]
 
 
 def stamp_project_metadata(

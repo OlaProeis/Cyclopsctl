@@ -1,6 +1,6 @@
 # Project metadata and upgrade data types
 
-Foundational `src/cyclopsctl/upgrade.py` types for the project-upgrade phase: layout version stamp I/O and frozen structs for later `assess_project_upgrade` / `apply_project_upgrade`. Assessment and migration apply logic are separate tasks.
+Foundational `src/cyclopsctl/upgrade.py` types for the project-upgrade phase: layout version stamp I/O and frozen structs. Read-only assessment is in `docs/tasks/upgrade-assess.md`. `apply_project_upgrade` is a later task.
 
 ## Constants and paths
 
@@ -47,7 +47,7 @@ Frozen dataclasses used by later upgrade tasks:
 
 ## Import boundary
 
-`upgrade.py` must **not** import `cursor_sdk`, `cyclopsctl.loop`, `cyclopsctl.runner`, `cyclopsctl.session`, or `cyclopsctl.sdk_bridge` so desk and doctor surfaces can import assessment helpers safely in later tasks. Allowed cyclopsctl imports: `cyclopsctl.state.write_atomic`, `cyclopsctl.version.get_package_version`.
+`upgrade.py` must **not** import `cursor_sdk`, `cyclopsctl.loop`, `cyclopsctl.runner`, `cyclopsctl.session`, or `cyclopsctl.sdk_bridge` so desk and doctor surfaces can import assessment helpers. Allowed cyclopsctl imports: `cyclopsctl.state.write_atomic`, `cyclopsctl.version.get_package_version`, and `cyclopsctl.topics.load_topic` (assessment only).
 
 ## Tests
 
