@@ -28,11 +28,11 @@ Call site: `format_model_selection(task.complexity, model_tier=task.model_tier)`
 
 ## Hydration from the complexity report
 
-Task **17** fills `TaskShowDetail.model_tier` from `ComplexityReport.tier_for` when the stored task has no `modelTier` (bootstrap sync and parallel worktree handovers). Until then, tier rows appear only when `tasks.json` already carries `modelTier`.
+Bootstrap handover sync and parallel worktree handovers call `_hydrate_model_tier_from_report` so `TaskShowDetail.model_tier` comes from `ComplexityReport.tier_for` when `tasks.json` has no `modelTier`. Stored `modelTier` on the task always wins. Details: `docs/tasks/handover-tier-hydration.md`.
 
 ## Tests
 
-`tests/test_bootstrap.py` — `test_format_model_selection_*`, `test_render_handover_*` (via `render_synced_handover`).
+`tests/test_bootstrap.py` — `test_format_model_selection_*`, `test_render_handover_*`, `test_bootstrap_hydrates_model_tier_from_report` (via `render_synced_handover` / `write_next_handover`).
 
 ## Related
 
