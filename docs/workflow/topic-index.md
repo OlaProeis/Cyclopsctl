@@ -35,6 +35,8 @@ Policy-form extraction (`extract_policy` in `prompt.py`) copies topic-index bloc
 
 `is_policy_form` is imported from `cyclopsctl.prompt` (lazy coupling only at call time; `prompt.py` does not import `topics`).
 
+The `topic-index-sync` upgrade migration calls `rewrite_topic_index_file` when the policy-form index is missing or stale. See `docs/tasks/upgrade-topic-index-sync.md`.
+
 ## Tests
 
 `tests/test_topics.py` — read/generate/write/rewrite cases, policy vs legacy text, and missing `ai-context.md`.

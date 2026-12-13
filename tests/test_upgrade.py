@@ -474,3 +474,91 @@ def test_ai_context_policy_second_detect_after_apply_is_none(tmp_path: Path) -> 
     migration.apply(root)
 
     assert migration.detect(root) is None
+
+
+_POLICY_AI_CONTEXT = "# Title\n\n## Start here\n\n## Conventions\n\nFollow the rules.\n"
+
+_TOPIC_UPGRADE = (
+    "---\n"
+    "id: upgrade\n"
+    "description: Project upgrade migrations\n"
+    "paths: src/cyclopsctl/upgrade.py\n"
+    "---\n\n"
+    "Body.\n"
+)
+
+
+def _topic_index_sync_migration():
+    for migration in MIGRATIONS:
+        if type(migration).__name__ == "_TopicIndexSync":
+            return migration
+    raise AssertionError("topic-index-sync is not registered")
+
+
+def _write_upgrade_topic(root: Path) -> None:
+    topics = root / "ai-context" / "topics"
+    topics.mkdir(parents=True)
+    (topics / "upgrade.md").write_text(_TOPIC_UPGRADE, encoding="utf-8")
+
+
+def test_topic_index_sync_detects_missing_block(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "ai-context.md").write_text(_POLICY_AI_CONTEXT, encoding="utf-8")
+    _write_upgrade_topic(root)
+    migration = _topic_index_sync_migration()
+
+    detected = migration.detect(root)
+
+    assert detected is not None
+    assert detected.migration_id == "topic-index-sync"
+    assert detected.target_layout_version == 2
+    assert detected.summary == "Sync topic index block in ai-context.md"
+    assert detected.affected_paths == ("ai-context.md",)
+
+
+def test_topic_index_sync_skips_when_index_matches(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "ai-context.md").write_text(
+        _POLICY_AI_CONTEXT
+        + "\n<!-- cyclopsctl:topic-index -->\n"
+        + "- `upgrade` — Project upgrade migrations. Paths: `src/cyclopsctl/upgrade.py`\n"
+        + "<!-- /cyclopsctl:topic-index -->\n",
+        encoding="utf-8",
+    )
+    _write_upgrade_topic(root)
+    migration = _topic_index_sync_migration()
+
+    assert migration.detect(root) is None
+
+
+def test_topic_index_sync_apply_rewrites_and_second_detect_is_none(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    path = root / "ai-context.md"
+    path.write_text(_POLICY_AI_CONTEXT, encoding="utf-8")
+    _write_upgrade_topic(root)
+    migration = _topic_index_sync_migration()
+
+    applied = migration.apply(root)
+
+    assert applied.migration_id == "topic-index-sync"
+    assert applied.changed_paths == ("ai-context.md",)
+    rewritten = path.read_text(encoding="utf-8")
+    assert "<!-- cyclopsctl:topic-index -->" in rewritten
+    assert "`upgrade`" in rewritten
+    assert migration.detect(root) is None
+
+    again = migration.apply(root)
+    assert again.changed_paths == ()
+
+
+def test_topic_index_sync_ignores_non_policy_form(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "ai-context.md").write_text(_OLD_AI_CONTEXT, encoding="utf-8")
+    _write_upgrade_topic(root)
+    migration = _topic_index_sync_migration()
+
+    assert migration.detect(root) is None

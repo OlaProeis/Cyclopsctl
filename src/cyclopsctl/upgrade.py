@@ -11,7 +11,13 @@ from cyclopsctl.memory import facts_path, import_project_memory_if_absent
 from cyclopsctl.memory_cli import migrate_ai_context_file, plan_ai_context_migration
 from cyclopsctl.prompt import is_policy_form
 from cyclopsctl.state import write_atomic
-from cyclopsctl.topics import load_topic
+from cyclopsctl.topics import (
+    generate_topic_index_block,
+    load_all_topics,
+    load_topic,
+    read_topic_index,
+    rewrite_topic_index_file,
+)
 from cyclopsctl.version import get_package_version
 from cyclopsctl.workflow_gen import (
     FOREIGN_CHECK_RELATIVE_PATHS,
@@ -152,8 +158,50 @@ class _AiContextPolicyMigrate:
         )
 
 
+class _TopicIndexSync:
+    def detect(self, project_root: Path) -> MigrationDetection | None:
+        path = project_root / "ai-context.md"
+        if not path.is_file():
+            return None
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        if not is_policy_form(text):
+            return None
+        topics_dir = project_root / "ai-context" / "topics"
+        if not topics_dir.is_dir() or not any(topics_dir.glob("*.md")):
+            return None
+        topics = load_all_topics(topics_dir)
+        current = read_topic_index(text)
+        expected = read_topic_index(generate_topic_index_block(topics))
+        if current is not None and current == expected:
+            return None
+        return MigrationDetection(
+            migration_id="topic-index-sync",
+            target_layout_version=2,
+            summary="Sync topic index block in ai-context.md",
+            affected_paths=("ai-context.md",),
+        )
+
+    def apply(self, project_root: Path) -> MigrationApplyResult:
+        changed = rewrite_topic_index_file(
+            project_root / "ai-context.md",
+            project_root / "ai-context" / "topics",
+        )
+        return MigrationApplyResult(
+            migration_id="topic-index-sync",
+            changed_paths=("ai-context.md",) if changed else (),
+        )
+
+
 # Tasks 3–7 register migrations here. Each entry exposes detect(project_root).
-MIGRATIONS: tuple = (_ReferencesSync(), _WorkflowRefresh(), _AiContextPolicyMigrate())
+MIGRATIONS: tuple = (
+    _ReferencesSync(),
+    _WorkflowRefresh(),
+    _AiContextPolicyMigrate(),
+    _TopicIndexSync(),
+)
 
 _KNOWN_JSON_KEYS = frozenset(
     {

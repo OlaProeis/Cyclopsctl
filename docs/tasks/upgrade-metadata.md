@@ -47,7 +47,7 @@ Frozen dataclasses used by later upgrade tasks:
 
 ## Import boundary
 
-`upgrade.py` must **not** import `cursor_sdk`, `cyclopsctl.loop`, `cyclopsctl.runner`, `cyclopsctl.session`, or `cyclopsctl.sdk_bridge` so desk and doctor surfaces can import assessment helpers. Allowed cyclopsctl imports: `cyclopsctl.state.write_atomic`, `cyclopsctl.version.get_package_version`, `cyclopsctl.topics.load_topic` (assessment only), `cyclopsctl.workflow_gen` (reference-file and workflow-refresh migrations), and `cyclopsctl.prompt.is_policy_form`, `cyclopsctl.memory` (`facts_path`, `import_project_memory_if_absent`), and `cyclopsctl.memory_cli` (`plan_ai_context_migration`, `migrate_ai_context_file`) for `ai-context-policy-migrate`.
+`upgrade.py` must **not** import `cursor_sdk`, `cyclopsctl.loop`, `cyclopsctl.runner`, `cyclopsctl.session`, or `cyclopsctl.sdk_bridge` so desk and doctor surfaces can import assessment helpers. Allowed cyclopsctl imports: `cyclopsctl.state.write_atomic`, `cyclopsctl.version.get_package_version`, `cyclopsctl.topics.load_topic` (assessment) plus `load_all_topics`, `read_topic_index`, `generate_topic_index_block`, and `rewrite_topic_index_file` for `topic-index-sync`, `cyclopsctl.workflow_gen` (reference-file and workflow-refresh migrations), and `cyclopsctl.prompt.is_policy_form`, `cyclopsctl.memory` (`facts_path`, `import_project_memory_if_absent`), and `cyclopsctl.memory_cli` (`plan_ai_context_migration`, `migrate_ai_context_file`) for `ai-context-policy-migrate`.
 
 ## Tests
 
