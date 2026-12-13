@@ -47,7 +47,7 @@ Frozen dataclasses used by later upgrade tasks:
 
 ## Import boundary
 
-`upgrade.py` must **not** import `cursor_sdk`, `cyclopsctl.loop`, `cyclopsctl.runner`, `cyclopsctl.session`, or `cyclopsctl.sdk_bridge` so desk and doctor surfaces can import assessment helpers. Allowed cyclopsctl imports: `cyclopsctl.state.write_atomic`, `cyclopsctl.version.get_package_version`, and `cyclopsctl.topics.load_topic` (assessment only).
+`upgrade.py` must **not** import `cursor_sdk`, `cyclopsctl.loop`, `cyclopsctl.runner`, `cyclopsctl.session`, or `cyclopsctl.sdk_bridge` so desk and doctor surfaces can import assessment helpers. Allowed cyclopsctl imports: `cyclopsctl.state.write_atomic`, `cyclopsctl.version.get_package_version`, `cyclopsctl.topics.load_topic` (assessment only), and `cyclopsctl.workflow_gen` (reference-file and workflow-refresh migrations).
 
 ## Tests
 

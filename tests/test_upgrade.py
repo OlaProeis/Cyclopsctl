@@ -19,10 +19,12 @@ from cyclopsctl.upgrade import (
     stamp_project_metadata,
 )
 from cyclopsctl.workflow_gen import (
+    _render_workflow_template,
     detect_outdated_reference_files,
     install_cyclopsctl_cursor_rules,
     install_cyclopsctl_skill,
     render_installed_reference,
+    resolve_workflow_inputs,
 )
 
 
@@ -311,4 +313,68 @@ def test_reference_files_sync_apply_updates_and_second_detect_is_clean(tmp_path:
     assert (root / "prd.example.md").read_text(encoding="utf-8") == render_installed_reference(
         "prd.example.md", root
     )
+    assert migration.detect(root) is None
+
+
+def _workflow_refresh_migration():
+    for migration in MIGRATIONS:
+        if type(migration).__name__ == "_WorkflowRefresh":
+            return migration
+    raise AssertionError("workflow-refresh migration is not registered")
+
+
+def test_workflow_refresh_detects_stale_update_handover_and_apply_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    stale = "# Update\nDo the work.\n"
+    handover = root / "update-handover-prompt.md"
+    handover.write_text(stale, encoding="utf-8", newline="\n")
+    migration = _workflow_refresh_migration()
+
+    detected = migration.detect(root)
+
+    assert detected is not None
+    assert detected.migration_id == "workflow-refresh"
+    assert detected.target_layout_version == 2
+    assert detected.affected_paths == ("update-handover-prompt.md",)
+    assert detected.summary == "Refresh stale cyclopsctl-owned workflow files"
+
+    applied = migration.apply(root)
+
+    assert applied.migration_id == "workflow-refresh"
+    assert applied.changed_paths == ("update-handover-prompt.md",)
+    assert "update-handover-prompt.md.bak" in applied.backup_paths
+    backup = root / "update-handover-prompt.md.bak"
+    assert backup.is_file()
+    assert backup.read_text(encoding="utf-8") == stale
+    assert handover.read_text(encoding="utf-8") != stale
+    assert migration.detect(root) is None
+
+
+def test_workflow_refresh_excludes_foreign_ai_context(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "ai-context.md").write_text(
+        "Personal notes for another tool.\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    migration = _workflow_refresh_migration()
+
+    assert migration.detect(root) is None
+
+
+def test_workflow_refresh_excludes_file_matching_rendered_output(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    inputs = resolve_workflow_inputs(project_root=root.resolve(), prd_path=None)
+    rendered = _render_workflow_template("workflow-ai-context.md", inputs)
+    # Stale by the "lowest numeric" heuristic, but outside the rules span that
+    # refresh rewrites, so the rendered result equals the file on disk.
+    existing = rendered + "\nSelect the lowest numeric task id.\n"
+    (root / "ai-context.md").write_text(existing, encoding="utf-8", newline="\n")
+    migration = _workflow_refresh_migration()
+
     assert migration.detect(root) is None

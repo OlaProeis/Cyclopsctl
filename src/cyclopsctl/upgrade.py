@@ -11,7 +11,16 @@ from cyclopsctl.state import write_atomic
 from cyclopsctl.topics import load_topic
 from cyclopsctl.version import get_package_version
 from cyclopsctl.workflow_gen import (
+    FOREIGN_CHECK_RELATIVE_PATHS,
+    WORKFLOW_TEMPLATE_MAP,
+    WorkflowGenConfig,
+    _render_workflow_template,
     detect_outdated_reference_files,
+    detect_stale_workflow_files,
+    looks_cyclopsctl_generated,
+    merge_ai_context_rules,
+    refresh_stale_workflow_files,
+    resolve_workflow_inputs,
     sync_installed_reference_files,
 )
 
@@ -40,8 +49,71 @@ class _ReferencesSync:
         )
 
 
+class _WorkflowRefresh:
+    def detect(self, project_root: Path) -> MigrationDetection | None:
+        stale = detect_stale_workflow_files(project_root)
+        if not stale:
+            return None
+
+        root = project_root.resolve()
+        prd_path = (root / "prd.md").resolve() if (root / "prd.md").is_file() else None
+        inputs = resolve_workflow_inputs(project_root=root, prd_path=prd_path)
+        template_by_path = {rel: name for name, rel in WORKFLOW_TEMPLATE_MAP.items()}
+
+        remaining: list[str] = []
+        for entry in stale:
+            relative_path = entry.relative_path
+            if relative_path == "current-handover-prompt.md":
+                continue
+            template_name = template_by_path.get(relative_path)
+            if template_name is None:
+                continue
+            target = root / relative_path
+            if not target.is_file():
+                continue
+            try:
+                existing = target.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if (
+                relative_path in FOREIGN_CHECK_RELATIVE_PATHS
+                and not looks_cyclopsctl_generated(existing)
+            ):
+                continue
+            content = _render_workflow_template(template_name, inputs)
+            if relative_path == "ai-context.md":
+                content = merge_ai_context_rules(existing, content)
+            if existing == content:
+                continue
+            remaining.append(relative_path)
+
+        if not remaining:
+            return None
+        return MigrationDetection(
+            migration_id="workflow-refresh",
+            target_layout_version=2,
+            summary="Refresh stale cyclopsctl-owned workflow files",
+            affected_paths=tuple(remaining),
+        )
+
+    def apply(self, project_root: Path) -> MigrationApplyResult:
+        result = refresh_stale_workflow_files(
+            WorkflowGenConfig(project_root=project_root, prd_path=None)
+        )
+        notes = tuple(
+            f"Skipped foreign workflow file: {path}" for path in result.foreign_paths
+        )
+        return MigrationApplyResult(
+            migration_id="workflow-refresh",
+            changed_paths=result.updated_paths,
+            backup_paths=result.backup_paths,
+            skipped_paths=result.skipped_paths,
+            notes=notes,
+        )
+
+
 # Tasks 3–7 register migrations here. Each entry exposes detect(project_root).
-MIGRATIONS: tuple = (_ReferencesSync(),)
+MIGRATIONS: tuple = (_ReferencesSync(), _WorkflowRefresh())
 
 _KNOWN_JSON_KEYS = frozenset(
     {
