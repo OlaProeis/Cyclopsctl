@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cyclopsctl.memory import facts_path, import_project_memory_if_absent
-from cyclopsctl.memory_cli import migrate_ai_context_file, plan_ai_context_migration
 from cyclopsctl.prompt import is_policy_form
 from cyclopsctl.state import write_atomic
 from cyclopsctl.topics import (
@@ -135,6 +134,8 @@ class _AiContextPolicyMigrate:
         affected = ["ai-context.md", "ai-context.md.bak"]
         if not facts_path(project_root).is_file():
             affected.append(".cyclopsctl/memory/facts.jsonl")
+        from cyclopsctl.memory_cli import plan_ai_context_migration
+
         details = plan_ai_context_migration(text)
         return MigrationDetection(
             migration_id="ai-context-policy-migrate",
@@ -145,6 +146,8 @@ class _AiContextPolicyMigrate:
         )
 
     def apply(self, project_root: Path) -> MigrationApplyResult:
+        from cyclopsctl.memory_cli import migrate_ai_context_file
+
         import_project_memory_if_absent(
             project_root / "ai-context.md",
             facts_path(project_root),
@@ -509,3 +512,88 @@ def stamp_project_metadata(
         applied_migrations=applied_migrations,
     )
     save_project_metadata(project_root, metadata)
+
+
+def apply_project_upgrade(
+    project_root: Path,
+    *,
+    refuse_if_active: bool = True,
+) -> UpgradeResult:
+    """Apply pending layout migrations in order and atomically stamp project.json."""
+    plan = assess_project_upgrade(project_root)
+
+    if refuse_if_active and plan.initialized:
+        from cyclopsctl.status import refuse_operator_cli
+
+        refuse_operator_cli("upgrade", project_root)
+
+    if plan.newer_than_installed:
+        raise ProjectMetadataError(
+            "Project uses a newer layout version; upgrade cyclopsctl first."
+        )
+
+    if not plan.initialized or (
+        not plan.needs_upgrade
+        and plan.recorded_cyclopsctl_version == plan.installed_cyclopsctl_version
+    ):
+        return UpgradeResult(
+            plan=plan,
+            applied=(),
+            metadata_written=False,
+            layout_version_after=plan.recorded_layout_version or CURRENT_LAYOUT_VERSION,
+            cyclopsctl_version_after=plan.installed_cyclopsctl_version,
+        )
+
+    existing = load_project_metadata(project_root)
+    existing_extra = existing._extra if existing is not None else {}
+
+    if not plan.needs_upgrade:
+        layout_version = (
+            existing.layout_version if existing is not None else CURRENT_LAYOUT_VERSION
+        )
+        updated = ProjectMetadata(
+            version=1,
+            layout_version=layout_version,
+            cyclopsctl_version=plan.installed_cyclopsctl_version,
+            updated_at=utc_now_iso(),
+            applied_migrations=existing.applied_migrations if existing is not None else (),
+            _extra=existing_extra,
+        )
+        save_project_metadata(project_root, updated)
+        return UpgradeResult(
+            plan=plan,
+            applied=(),
+            metadata_written=True,
+            layout_version_after=layout_version,
+            cyclopsctl_version_after=plan.installed_cyclopsctl_version,
+        )
+
+    results: list[MigrationApplyResult] = []
+    for migration in MIGRATIONS:
+        if migration.detect(project_root) is not None:
+            results.append(migration.apply(project_root))
+
+    deduped: list[str] = list(existing.applied_migrations) if existing is not None else []
+    for result in results:
+        if result.migration_id not in deduped:
+            deduped.append(result.migration_id)
+
+    installed_version = get_package_version()
+    save_project_metadata(
+        project_root,
+        ProjectMetadata(
+            version=1,
+            layout_version=CURRENT_LAYOUT_VERSION,
+            cyclopsctl_version=installed_version,
+            updated_at=utc_now_iso(),
+            applied_migrations=tuple(deduped),
+            _extra=existing_extra,
+        ),
+    )
+    return UpgradeResult(
+        plan=plan,
+        applied=tuple(results),
+        metadata_written=True,
+        layout_version_after=CURRENT_LAYOUT_VERSION,
+        cyclopsctl_version_after=installed_version,
+    )

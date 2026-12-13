@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,12 +13,15 @@ import pytest
 from cyclopsctl.memory import load_facts
 from cyclopsctl.memory_cli import plan_ai_context_migration
 from cyclopsctl.prompt import is_policy_form
+from cyclopsctl.state import DEFAULT_STATE_FILE, RunState, RunStateStatus, write_state
+from cyclopsctl.status import OperatorCommandRefused
 from cyclopsctl.upgrade import (
     CURRENT_LAYOUT_VERSION,
     MIGRATIONS,
     PROJECT_METADATA_REL,
     ProjectMetadata,
     ProjectMetadataError,
+    apply_project_upgrade,
     assess_project_upgrade,
     load_project_metadata,
     save_project_metadata,
@@ -562,3 +568,202 @@ def test_topic_index_sync_ignores_non_policy_form(tmp_path: Path) -> None:
     migration = _topic_index_sync_migration()
 
     assert migration.detect(root) is None
+
+
+def _setup_legacy_repo(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    tasks = root / ".cyclopsctl" / "tasks" / "tasks.json"
+    tasks.parent.mkdir(parents=True, exist_ok=True)
+    tasks.write_text("{}", encoding="utf-8")
+    inputs = resolve_workflow_inputs(project_root=root.resolve(), prd_path=None)
+    base_ai_context = _render_workflow_template("workflow-ai-context.md", inputs)
+    # Strip the policy-form heading so the fixture represents a pre-policy legacy file.
+    base_ai_context = base_ai_context.replace("## Start here", "## Overview")
+    legacy_ai_context = (
+        base_ai_context.rstrip()
+        + "\n\n## Architecture & Data Model\n\nSee arch.\n\n"
+        + "## Where Things Live\n\n| Want | Look |\n\n"
+        + "## Project Memory\n\n- Keep the queue flat.\n"
+    )
+    (root / "ai-context.md").write_text(legacy_ai_context, encoding="utf-8", newline="\n")
+    (root / "update-handover-prompt.md").write_text(
+        "# Update\nDo the work.\n", encoding="utf-8", newline="\n"
+    )
+    (root / "prd.example.md").write_text("# outdated\n", encoding="utf-8", newline="\n")
+    _write_upgrade_topic(root)
+
+
+def test_apply_project_upgrade_full_legacy_repo_and_idempotency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CYCLOPSCTL_AGENT_SESSION", raising=False)
+    root = tmp_path / "legacy"
+    _setup_legacy_repo(root)
+
+    plan = assess_project_upgrade(root)
+    assert [m.migration_id for m in plan.pending] == [
+        "reference-files-sync",
+        "workflow-refresh",
+        "ai-context-policy-migrate",
+    ]
+    assert plan.needs_upgrade is True
+
+    result = apply_project_upgrade(root)
+
+    assert [m.migration_id for m in result.applied] == [
+        "reference-files-sync",
+        "workflow-refresh",
+        "ai-context-policy-migrate",
+    ]
+    assert result.metadata_written is True
+    assert result.layout_version_after == CURRENT_LAYOUT_VERSION
+    assert (root / "update-handover-prompt.md.bak").is_file()
+    assert (root / "ai-context.md.bak").is_file()
+
+    facts = load_facts(root / ".cyclopsctl" / "memory" / "facts.jsonl")
+    assert [fact.text for fact in facts] == ["Keep the queue flat."]
+
+    rewritten = (root / "ai-context.md").read_text(encoding="utf-8")
+    assert is_policy_form(rewritten)
+    assert "<!-- cyclopsctl:topic-index -->" in rewritten
+    assert "`upgrade`" in rewritten
+
+    loaded = load_project_metadata(root)
+    assert loaded is not None
+    assert loaded.layout_version == 2
+    assert loaded.applied_migrations == (
+        "reference-files-sync",
+        "workflow-refresh",
+        "ai-context-policy-migrate",
+    )
+
+    second_plan = assess_project_upgrade(root)
+    assert second_plan.pending == ()
+    assert second_plan.needs_upgrade is False
+
+    second_result = apply_project_upgrade(root)
+    assert second_result.applied == ()
+    assert second_result.metadata_written is False
+
+
+def test_apply_project_upgrade_version_only_bump_preserves_extra_and_migrations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CYCLOPSCTL_AGENT_SESSION", raising=False)
+    root = tmp_path / "proj"
+    root.mkdir()
+    _sync_all_reference_copies(root)
+    save_project_metadata(
+        root,
+        ProjectMetadata(
+            version=1,
+            layout_version=CURRENT_LAYOUT_VERSION,
+            cyclopsctl_version="0.0.1-old",
+            updated_at="2026-01-01T00:00:00Z",
+            applied_migrations=("reference-files-sync",),
+            _extra={"customFlag": True},
+        ),
+    )
+
+    result = apply_project_upgrade(root)
+
+    assert result.applied == ()
+    assert result.metadata_written is True
+    loaded = load_project_metadata(root)
+    assert loaded is not None
+    assert loaded.layout_version == CURRENT_LAYOUT_VERSION
+    assert loaded.applied_migrations == ("reference-files-sync",)
+    assert loaded._extra == {"customFlag": True}
+    assert loaded.cyclopsctl_version == result.cyclopsctl_version_after
+
+
+def test_apply_project_upgrade_newer_than_installed_raises_without_writing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CYCLOPSCTL_AGENT_SESSION", raising=False)
+    root = tmp_path / "proj"
+    root.mkdir()
+    stamp_project_metadata(root)
+    meta_path = root / PROJECT_METADATA_REL
+    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    raw["layoutVersion"] = 99
+    before = json.dumps(raw)
+    meta_path.write_text(before, encoding="utf-8")
+
+    with pytest.raises(ProjectMetadataError, match="newer layout version"):
+        apply_project_upgrade(root)
+
+    assert meta_path.read_text(encoding="utf-8") == before
+
+
+def test_apply_project_upgrade_refuses_in_agent_session_before_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CYCLOPSCTL_AGENT_SESSION", "1")
+    root = tmp_path / "legacy"
+    _setup_legacy_repo(root)
+
+    with pytest.raises(OperatorCommandRefused):
+        apply_project_upgrade(root)
+
+    assert not (root / PROJECT_METADATA_REL).exists()
+    assert not (root / "ai-context.md.bak").exists()
+    assert (root / "prd.example.md").read_text(encoding="utf-8") == "# outdated\n"
+
+
+def test_apply_project_upgrade_refuses_when_live_run_active(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CYCLOPSCTL_AGENT_SESSION", raising=False)
+    root = tmp_path / "legacy"
+    _setup_legacy_repo(root)
+    write_state(
+        root / DEFAULT_STATE_FILE,
+        RunState(
+            cycle_number=1,
+            total_cycles=1,
+            phase="implement",
+            task_id=8,
+            task_title="Upgrade",
+            agent_id="a1",
+            run_id="r1",
+            last_event="running",
+            status=RunStateStatus.RUNNING,
+            updated_at="2026-01-01T00:00:00Z",
+            project_root=str(root),
+            pid=os.getpid(),
+        ),
+    )
+
+    with pytest.raises(OperatorCommandRefused):
+        apply_project_upgrade(root)
+
+    assert not (root / PROJECT_METADATA_REL).exists()
+    assert not (root / "ai-context.md.bak").exists()
+
+
+def test_upgrade_import_boundary() -> None:
+    forbidden = (
+        "cursor_sdk",
+        "cyclopsctl.loop",
+        "cyclopsctl.runner",
+        "cyclopsctl.session",
+        "cyclopsctl.sdk_bridge",
+    )
+    code = (
+        "import sys, cyclopsctl.upgrade; "
+        f"loaded = [m for m in {forbidden!r} if m in sys.modules]; "
+        "assert not loaded, f'Forbidden modules imported: {loaded}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
