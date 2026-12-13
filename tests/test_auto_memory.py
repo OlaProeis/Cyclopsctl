@@ -8,8 +8,11 @@ from pathlib import Path
 import pytest
 from cursor_sdk import RunResult
 
-from cyclopsctl.config import ConfigError, MemoryConfig, parse_memory_config
-from cyclopsctl.loop import run_cycles
+from dataclasses import replace
+from unittest.mock import MagicMock
+
+from cyclopsctl.config import ConfigError, MemoryConfig, build_run_config, parse_memory_config
+from cyclopsctl.loop import _maybe_nudge_for_facts, run_cycles
 from cyclopsctl.memory import (
     AUTO_RUNTIME_TAGS,
     append_fact,
@@ -26,6 +29,7 @@ from cyclopsctl.memory import (
 )
 from cyclopsctl.memory_cli import run_memory_command
 from cyclopsctl.runner import AgentRunError
+from cyclopsctl.tasks.types import NextTaskResult
 from tests.conftest import scripted_next_task
 from tests.test_loop import (  # noqa: F401  (fixtures re-registered by import)
     _FakeAgent,
@@ -136,6 +140,115 @@ def test_select_facts_for_task_and_cli_filter(tmp_path: Path, capsys: pytest.Cap
     assert "gardening" not in out
 
 
+# --- tier-aware nudge threshold -----------------------------------------------
+
+
+def _task_stub() -> NextTaskResult:
+    return NextTaskResult(
+        task_id="1",
+        title="Example",
+        status="pending",
+        priority=None,
+        complexity=5,
+        tag=None,
+    )
+
+
+def _run_nudge_probe(
+    tmp_path: Path,
+    *,
+    memory: MemoryConfig,
+    model_tier: str | None = None,
+    complexity_score: int | None = None,
+) -> bool:
+    root = tmp_path / "repo"
+    root.mkdir(exist_ok=True)
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True, exist_ok=True)
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": []}',
+        encoding="utf-8",
+    )
+    (root / "current-handover-prompt.md").write_text("# Task ID: 1\n", encoding="utf-8")
+    (root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    config = replace(
+        build_run_config(
+            {
+                "project_root": root,
+                "cycles": 1,
+                "current_handover": root / "current-handover-prompt.md",
+                "update_handover": root / "update-handover-prompt.md",
+            }
+        ),
+        memory=memory,
+    )
+    path = facts_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    session = MagicMock()
+    session.run_followup.return_value = MagicMock(run_id="nudge-run")
+    log = MagicMock()
+    _maybe_nudge_for_facts(
+        config,
+        session=session,
+        cycle_number=1,
+        task=_task_stub(),
+        complexity_score=complexity_score,
+        model_tier=model_tier,
+        pre_facts=capture_facts_snapshot(path),
+        log=log,
+    )
+    return session.run_followup.called
+
+
+def test_nudge_fires_for_medium_tier(tmp_path: Path):
+    assert _run_nudge_probe(
+        tmp_path,
+        memory=MemoryConfig(),
+        model_tier="medium",
+    )
+
+
+def test_nudge_skips_low_tier(tmp_path: Path):
+    assert not _run_nudge_probe(
+        tmp_path,
+        memory=MemoryConfig(),
+        model_tier="low",
+    )
+
+
+def test_nudge_fires_for_high_tier(tmp_path: Path):
+    assert _run_nudge_probe(
+        tmp_path,
+        memory=MemoryConfig(),
+        model_tier="high",
+    )
+
+
+def test_nudge_legacy_complexity_honored_when_customized(tmp_path: Path):
+    memory = MemoryConfig(nudge_min_complexity=8)
+    assert _run_nudge_probe(
+        tmp_path,
+        memory=memory,
+        complexity_score=9,
+        model_tier=None,
+    )
+    assert not _run_nudge_probe(
+        tmp_path,
+        memory=memory,
+        complexity_score=5,
+        model_tier=None,
+    )
+
+
+def test_nudge_tier_wins_over_legacy_when_model_tier_set(tmp_path: Path):
+    memory = MemoryConfig(nudge_min_complexity=8)
+    assert _run_nudge_probe(
+        tmp_path,
+        memory=memory,
+        complexity_score=5,
+        model_tier="medium",
+    )
+
+
 # --- loop integration -------------------------------------------------------
 
 
@@ -188,10 +301,9 @@ def test_nudge_skipped_when_disabled(project_tree: Path):
 
 
 def test_nudge_skipped_below_min_complexity(project_tree: Path):
-    from dataclasses import replace
-
     cfg = replace(
-        _config(project_tree, cycles=1), memory=MemoryConfig(nudge_min_complexity=9)
+        _config(project_tree, cycles=1),
+        memory=MemoryConfig(nudge_min_complexity=9, nudge_min_tier="high"),
     )
     agents = _run_one_cycle(project_tree, cfg)
     assert len(agents[0].sent) == 2
