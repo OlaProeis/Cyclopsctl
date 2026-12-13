@@ -74,7 +74,7 @@ Fields match the PRD sample (`docs/archive/prd-pipeline-desk.md`): `run_id`, `pi
 
 ## Result JSON
 
-Written once to `desk_dir/results/<run-id>.json` (`docs/archive/prd-pipeline-desk.md`): `run_id`, `outcome`, `exit_code`, `cycles_finished`, `cycles_requested`, `tag`, `task_id` (`null` when unset), `error_type`, `reason`.
+Written once to `desk_dir/results/<run-id>.json` (`docs/archive/prd-pipeline-desk.md`): `run_id`, `outcome`, `exit_code`, `cycles_finished`, `cycles_requested`, `tag`, `task_id` (`null` when unset), `error_type`, `reason`. Failure class, fingerprint, and the internal-error bundle filename are `docs/tasks/desk-result-failure.md`.
 
 ### Outcome mapping (`map_run_command_result`)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -44,6 +45,7 @@ ENV_DESK_RUN_ID = "CYCLOPSCTL_DESK_RUN_ID"
 
 _STOP_POLL_SECONDS = 1.0
 _CTRL_CLOSE_EVENT = 2
+_FAILURE_FINGERPRINT_HEX_LEN = 16
 _console_handler_refs: list[object] = []
 
 
@@ -179,6 +181,23 @@ def result_path(desk_dir: Path, run_id: str) -> Path:
     return desk_dir / "results" / f"{run_id}.json"
 
 
+def failure_fingerprint(error_type: str, task_id: int | None, reason: str) -> str:
+    """Short stable SHA-256 prefix of ``(error_type, task_id, first_line_of_reason)``.
+
+    Empty when all three inputs are blank so a clean result does not look like a
+    repeated failure. ``task_id`` is JSON ``null`` when it is missing.
+    """
+    first_line = reason.splitlines()[0] if reason else ""
+    if not error_type and not first_line:
+        return ""
+    material = json.dumps(
+        [error_type, task_id, first_line],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:_FAILURE_FINGERPRINT_HEX_LEN]
+
+
 def write_result_once(
     desk_dir: Path,
     run_id: str,
@@ -190,12 +209,16 @@ def write_result_once(
     task_id: int | None,
     error_type: str,
     reason: str,
+    *,
+    failure_class: str = "",
+    failure_fingerprint: str = "",
+    internal_error_bundle: str = "",
 ) -> bool:
     """Write ``desk_dir/results/<run-id>.json`` once; return False if it already exists."""
     path = result_path(desk_dir, run_id)
     if path.exists():
         return False
-    payload = {
+    payload: dict[str, Any] = {
         "run_id": run_id,
         "outcome": outcome,
         "exit_code": exit_code,
@@ -206,6 +229,11 @@ def write_result_once(
         "error_type": error_type,
         "reason": reason,
     }
+    if failure_class or failure_fingerprint or internal_error_bundle:
+        payload["failure_class"] = failure_class
+        payload["failure_fingerprint"] = failure_fingerprint
+    if internal_error_bundle:
+        payload["internal_error_bundle"] = internal_error_bundle
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -269,6 +297,89 @@ def map_run_command_result(
     return "failed", error_type, reason
 
 
+def _classify_caught(exc: Exception) -> tuple[str, str]:
+    """Lazy import: ``errors`` pulls in the run loop, which desk must not load at import."""
+    from cyclopsctl.errors import classify_exception
+
+    failure_class, classified_reason = classify_exception(exc)
+    return failure_class.value, classified_reason
+
+
+def _project_root_from_desk_dir(desk_dir: Path) -> Path:
+    """``.cyclopsctl/desk`` → project root."""
+    return desk_dir.parent.parent
+
+
+def _write_orchestrator_bundle(
+    desk_dir: Path,
+    exc: BaseException,
+    *,
+    tag: str,
+    task_id: int | None,
+) -> str:
+    """Write the crash bundle and return its filename. Empty string if the write fails."""
+    from cyclopsctl.failure_report import write_internal_error_bundle
+
+    try:
+        bundle = write_internal_error_bundle(
+            _project_root_from_desk_dir(desk_dir),
+            exc,
+            tag=tag,
+            task_id="" if task_id is None else str(task_id),
+        )
+    except Exception:
+        logger.exception("could not write internal error bundle")
+        return ""
+    return bundle.name
+
+
+def _internal_error_reason(exc: BaseException, bundle_name: str) -> str:
+    return (
+        f"internal error ({type(exc).__name__}); see .cyclopsctl/logs/{bundle_name}"
+    )
+
+
+def _failure_fields(
+    desk_dir: Path,
+    outcome: ResultOutcome,
+    error_type: str,
+    reason: str,
+    task_id: int | None,
+    tag: str,
+    caught: BaseException | None,
+) -> tuple[str, str, str, str]:
+    """Return ``(reason, failure_class, failure_fingerprint, bundle_filename)``.
+
+    ``sharing_lock`` and ``stopped`` stay on the outcome and are not passed to
+    ``classify_exception``. The fingerprint uses the pre-bundle reason so a
+    timestamped crash-log name does not change it.
+    """
+    failure_class = ""
+    bundle_name = ""
+    fingerprint_reason = reason
+    if outcome == "host_pressure":
+        failure_class = "infra_transient"
+    elif outcome in ("sharing_lock", "stopped", "completed"):
+        failure_class = ""
+    elif isinstance(caught, Exception):
+        failure_class, classified_reason = _classify_caught(caught)
+        if not fingerprint_reason:
+            fingerprint_reason = classified_reason
+        if failure_class == "orchestrator_internal":
+            bundle_name = _write_orchestrator_bundle(
+                desk_dir,
+                caught,
+                tag=tag,
+                task_id=task_id,
+            )
+            if bundle_name:
+                reason = _internal_error_reason(caught, bundle_name)
+    elif outcome == "needs_operator":
+        failure_class = "operator_required"
+    fingerprint = failure_fingerprint(error_type, task_id, fingerprint_reason)
+    return reason, failure_class, fingerprint, bundle_name
+
+
 def run_with_result(
     desk_dir: Path | None,
     run_id: str | None,
@@ -295,6 +406,15 @@ def run_with_result(
         exit_code = _exit_code_for_exception(exc)
 
     outcome, error_type, reason = map_run_command_result(exit_code, caught)
+    reason, failure_class, fingerprint, bundle_name = _failure_fields(
+        desk_dir,
+        outcome,
+        error_type,
+        reason,
+        task_id,
+        tag,
+        caught,
+    )
     write_result_once(
         desk_dir,
         run_id,
@@ -306,6 +426,9 @@ def run_with_result(
         task_id,
         error_type,
         reason,
+        failure_class=failure_class,
+        failure_fingerprint=fingerprint,
+        internal_error_bundle=bundle_name,
     )
     return exit_code
 
@@ -378,6 +501,7 @@ __all__ = [
     "ENV_NO_DESK",
     "ResultOutcome",
     "ensure_desk_running",
+    "failure_fingerprint",
     "generate_run_id",
     "is_desk_integration_on",
     "map_run_command_result",
