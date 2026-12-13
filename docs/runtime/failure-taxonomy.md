@@ -32,4 +32,8 @@ Auth is checked before the transient helper so an empty-detail authentication re
 
 ## Tests
 
-`tests/test_failure_taxonomy.py` covers each custom type, the stdlib branches, and the `AgentRunError` order above.
+`tests/test_failure_taxonomy.py` covers each custom type, the stdlib branches, the `AgentRunError` order above, and `write_internal_error_bundle` (crash bundle + failed state). Bundle behavior is documented in `internal-error-bundle.md`.
+
+## Internal crash bundles
+
+`classify_exception` does not write files. For `ORCHESTRATOR_INTERNAL` exits, `failure_report.write_internal_error_bundle` records a log bundle and sets `state.json` to `failed` with `error_type` and `internal_error_bundle`. See `internal-error-bundle.md`.

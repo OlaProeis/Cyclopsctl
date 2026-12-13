@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -11,6 +12,8 @@ from cursor_sdk import CursorAgentError
 from cyclopsctl.alignment import HandoverAlignmentError
 from cyclopsctl.config import ConfigError
 from cyclopsctl.errors import FailureClass, classify_exception
+from cyclopsctl.failure_report import write_internal_error_bundle
+from cyclopsctl.state import RunStateStatus, RunStateTracker, read_state, write_atomic
 from cyclopsctl.interrupt import RunInterruptedError
 from cyclopsctl.parallel_schedule import (
     DirtyMainCheckoutError,
@@ -197,3 +200,97 @@ def test_reason_is_non_empty_for_blank_exception() -> None:
     failure_class, reason = classify_exception(RuntimeError())
     assert failure_class is FailureClass.ORCHESTRATOR_INTERNAL
     assert reason == "RuntimeError"
+
+
+def test_write_internal_error_bundle_writes_logs_and_failed_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_root = tmp_path / "repo"
+    project_root.mkdir()
+    state_path = project_root / ".cyclopsctl" / "state.json"
+    tracker = RunStateTracker(state_path, project_root=project_root, tag="phase-a")
+    tracker.persist(
+        cycle_number=2,
+        total_cycles=5,
+        phase="implementation",
+        last_event="cycle active",
+        task_id=5,
+        task_title="Task 5",
+    )
+
+    atomic_calls: list[tuple[Path, str]] = []
+    original_write_atomic = write_atomic
+
+    def recording_write_atomic(path: Path, content: str, **kwargs: object) -> None:
+        atomic_calls.append((path, content))
+        original_write_atomic(path, content, **kwargs)
+
+    import cyclopsctl.failure_report as failure_report_mod
+
+    monkeypatch.setattr(failure_report_mod, "write_atomic", recording_write_atomic)
+
+    def fake_git_status(root: Path) -> str:
+        assert root == project_root.resolve()
+        return " M src/example.py\n?? notes.txt\n"
+
+    exc = RuntimeError("unexpected orchestrator bug")
+    try:
+        raise exc
+    except RuntimeError as raised:
+        bundle_path = write_internal_error_bundle(
+            project_root,
+            raised,
+            git_status_fn=fake_git_status,
+            now_fn=lambda: "20261213T120000Z",
+        )
+
+    assert bundle_path == project_root / ".cyclopsctl" / "logs" / "internal-error-20261213T120000Z.txt"
+    assert bundle_path.is_file()
+    text = bundle_path.read_text(encoding="utf-8")
+    assert "unexpected orchestrator bug" in text
+    assert "RuntimeError" in text
+    assert " M src/example.py" in text
+    assert "task_id: 5" in text
+    assert "phase: implementation" in text
+    assert "tag: phase-a" in text
+
+    assert len(atomic_calls) == 2
+    bundle_atomic = next(call for call in atomic_calls if call[0] == bundle_path)
+    assert bundle_atomic[1] == text
+
+    state_result = read_state(state_path)
+    assert state_result.kind == "ok"
+    assert state_result.state is not None
+    assert state_result.state.status is RunStateStatus.FAILED
+
+    raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert raw_state["error_type"] == "RuntimeError"
+    assert raw_state["internal_error_bundle"] == "internal-error-20261213T120000Z.txt"
+    assert raw_state["cycle_number"] == 2
+    assert raw_state["task_id"] == 5
+
+
+def test_write_internal_error_bundle_caps_git_status_to_four_kib(tmp_path: Path) -> None:
+    project_root = tmp_path / "repo"
+    project_root.mkdir()
+    huge_line = " M " + ("x" * 500) + "\n"
+    payload = huge_line * 20
+    assert len(payload.encode("utf-8")) > 4096
+
+    bundle_path = write_internal_error_bundle(
+        project_root,
+        ValueError("boom"),
+        tag="t",
+        task_id="1",
+        phase="update",
+        git_status_fn=lambda _root: payload,
+        now_fn=lambda: "20261213T120001Z",
+    )
+    text = bundle_path.read_text(encoding="utf-8")
+    git_section = text.split("git status --short:", 1)[1].strip()
+    assert len(git_section.encode("utf-8")) <= 4096
+    assert "git status truncated" in git_section
+
+    state = json.loads((project_root / ".cyclopsctl" / "state.json").read_text())
+    assert state["status"] == RunStateStatus.FAILED.value

@@ -10,10 +10,25 @@ from __future__ import annotations
 
 import json
 import os
+import platform
+import sys
+import traceback
+from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from cyclopsctl.bridge_store import is_backend_rejection_code
 from cyclopsctl.runner import AgentRunError, looks_like_productive_run_drop
+from cyclopsctl.state import (
+    STATE_VERSION,
+    RunStateStatus,
+    default_state_path,
+    read_state,
+    write_atomic,
+)
+from cyclopsctl.subprocess_util import run_text
+from cyclopsctl.version import get_package_version
 
 CURSOR_PROJECTS_DIRNAME = "projects"
 AGENT_TRANSCRIPTS_DIRNAME = "agent-transcripts"
@@ -227,9 +242,206 @@ def format_failure_report(
     return "\n".join(lines)
 
 
+_GIT_STATUS_MAX_BYTES = 4096
+_INTERNAL_ERROR_LOG_PREFIX = "internal-error-"
+
+
+def _utc_bundle_filename_timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _cap_utf8_bytes(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    truncated = encoded[:max_bytes]
+    while truncated and (truncated[-1] & 0xC0) == 0x80:
+        truncated = truncated[:-1]
+    suffix = b"\n...(git status truncated)\n"
+    budget = max_bytes - len(suffix)
+    if budget < 1:
+        return truncated.decode("utf-8", errors="replace")
+    body = encoded[:budget]
+    while body and (body[-1] & 0xC0) == 0x80:
+        body = body[:-1]
+    return body.decode("utf-8", errors="replace") + suffix.decode("ascii")
+
+
+def _default_git_status_short(project_root: Path) -> str:
+    completed = run_text(
+        ["git", "status", "--short"],
+        cwd=str(project_root),
+    )
+    stdout = completed.stdout or ""
+    stderr = completed.stderr or ""
+    combined = stdout
+    if stderr.strip():
+        combined = f"{stdout.rstrip()}\n{stderr}".rstrip() + "\n"
+    if completed.returncode not in (0, 1):
+        combined = f"{combined}(git status exited {completed.returncode})\n"
+    return combined
+
+
+def _resolve_run_context(
+    state_path: Path,
+    *,
+    tag: str,
+    task_id: str,
+    phase: str,
+) -> tuple[str, str, str]:
+    resolved_tag = tag.strip()
+    resolved_task_id = task_id.strip()
+    resolved_phase = phase.strip()
+    if resolved_tag and resolved_task_id and resolved_phase:
+        return resolved_tag, resolved_task_id, resolved_phase
+
+    result = read_state(state_path)
+    if result.state is not None:
+        state = result.state
+        if not resolved_tag and state.tag:
+            resolved_tag = state.tag
+        if not resolved_task_id and state.task_id is not None:
+            resolved_task_id = str(state.task_id)
+        if not resolved_phase:
+            resolved_phase = state.phase or ""
+    return resolved_tag, resolved_task_id, resolved_phase
+
+
+def _build_internal_error_bundle_text(
+    exc: BaseException,
+    *,
+    project_root: Path,
+    tag: str,
+    task_id: str,
+    phase: str,
+    git_status: str,
+) -> str:
+    tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
+    sections = [
+        "cyclopsctl internal error",
+        f"version: {get_package_version()}",
+        f"project_root: {project_root.resolve()}",
+        f"tag: {tag or '(unknown)'}",
+        f"task_id: {task_id or '(unknown)'}",
+        f"phase: {phase or '(unknown)'}",
+        f"error_type: {type(exc).__name__}",
+        "",
+        "python:",
+        f"  executable: {sys.executable}",
+        f"  version: {platform.python_version()}",
+        f"  platform: {platform.platform()}",
+        "",
+        "traceback:",
+        "".join(tb_lines).rstrip(),
+        "",
+        "git status --short:",
+        git_status.rstrip() or "(empty)",
+        "",
+    ]
+    return "\n".join(sections)
+
+
+def _load_state_object(state_path: Path) -> dict[str, Any]:
+    if not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _persist_internal_error_failed_state(
+    state_path: Path,
+    *,
+    project_root: Path,
+    exc: BaseException,
+    bundle_name: str,
+    tag: str,
+    task_id: str,
+    phase: str,
+) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    data = _load_state_object(state_path)
+    data.setdefault("version", STATE_VERSION)
+    data.setdefault("cycle_number", 0)
+    data.setdefault("total_cycles", 0)
+    data["phase"] = phase or str(data.get("phase") or "unknown")
+    data["status"] = RunStateStatus.FAILED.value
+    data["updated_at"] = now
+    data["project_root"] = str(project_root.resolve())
+    data["last_event"] = (
+        f"internal error ({type(exc).__name__}); see .cyclopsctl/logs/{bundle_name}"
+    )
+    data["error_type"] = type(exc).__name__
+    data["internal_error_bundle"] = bundle_name
+    if tag:
+        data["tag"] = tag
+    if task_id:
+        try:
+            data["task_id"] = int(task_id)
+        except ValueError:
+            data["task_id"] = task_id
+    write_atomic(state_path, json.dumps(data, indent=2, sort_keys=True))
+
+
+def write_internal_error_bundle(
+    project_root: Path,
+    exc: BaseException,
+    *,
+    tag: str = "",
+    task_id: str = "",
+    phase: str = "",
+    git_status_fn: Callable[[Path], str] | None = None,
+    now_fn: Callable[[], str] | None = None,
+) -> Path:
+    """Write a crash bundle for an unhandled orchestrator-internal exception.
+
+    Creates ``.cyclopsctl/logs/internal-error-<UTC-timestamp>.txt`` atomically,
+    updates ``.cyclopsctl/state.json`` to ``failed`` with ``error_type`` and
+    ``internal_error_bundle`` fields.
+    """
+    root = project_root.resolve()
+    logs_dir = root / ".cyclopsctl" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = now_fn() if now_fn is not None else _utc_bundle_filename_timestamp()
+    bundle_name = f"{_INTERNAL_ERROR_LOG_PREFIX}{stamp}.txt"
+    bundle_path = logs_dir / bundle_name
+
+    state_path = default_state_path(root)
+    resolved_tag, resolved_task_id, resolved_phase = _resolve_run_context(
+        state_path,
+        tag=tag,
+        task_id=task_id,
+        phase=phase,
+    )
+    git_fn = git_status_fn if git_status_fn is not None else _default_git_status_short
+    git_status = _cap_utf8_bytes(git_fn(root), _GIT_STATUS_MAX_BYTES)
+    content = _build_internal_error_bundle_text(
+        exc,
+        project_root=root,
+        tag=resolved_tag,
+        task_id=resolved_task_id,
+        phase=resolved_phase,
+        git_status=git_status,
+    )
+    write_atomic(bundle_path, content)
+    _persist_internal_error_failed_state(
+        state_path,
+        project_root=root,
+        exc=exc,
+        bundle_name=bundle_name,
+        tag=resolved_tag,
+        task_id=resolved_task_id,
+        phase=resolved_phase,
+    )
+    return bundle_path
+
+
 __all__ = [
     "encode_project_slug",
     "format_failure_report",
     "resolve_transcript_path",
     "summarize_transcript_tail",
+    "write_internal_error_bundle",
 ]

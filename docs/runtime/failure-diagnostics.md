@@ -45,11 +45,13 @@ Resolution also scans the projects directory case-insensitively so drive-letter 
 
 `loop.py` (`_persist_phase_failure`) records `status=failed` with the failing phase and the exception's `agent_id` / `run_id` before re-raising, so `cyclopsctl status` is useful after a failed run. See `docs/runtime/crash-recovery-state.md`.
 
+Unhandled orchestrator-internal Python errors use `write_internal_error_bundle` instead (log file under `.cyclopsctl/logs/` plus `error_type` / `internal_error_bundle` on state). See `docs/runtime/internal-error-bundle.md`.
+
 ## Modules
 
 | Module | Role |
 |--------|------|
-| `failure_report.py` | `encode_project_slug`, `resolve_transcript_path`, `summarize_transcript_tail`, `format_failure_report` (incl. optional `context:` line) |
+| `failure_report.py` | `encode_project_slug`, `resolve_transcript_path`, `summarize_transcript_tail`, `format_failure_report`, `write_internal_error_bundle` |
 | `cli.py` | `_log_and_exit_agent_run` — structured log + stderr report on `AgentRunError` |
 | `runner.py` | `AgentRunError.phase`, `diagnostic_detail`, `same_agent_continued`; `extract_run_error_detail`, `looks_like_productive_run_drop` |
 | `loop.py` | `_persist_phase_failure` — `failed` state with agent/run ids |

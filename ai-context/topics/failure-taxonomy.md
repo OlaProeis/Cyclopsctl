@@ -1,7 +1,7 @@
 ---
 id: failure-taxonomy
 description: FailureClass and classify_exception in errors.py
-paths: src/cyclopsctl/errors.py, tests/test_failure_taxonomy.py
+paths: src/cyclopsctl/errors.py, src/cyclopsctl/failure_report.py, tests/test_failure_taxonomy.py
 tags: runtime
 ---
 
