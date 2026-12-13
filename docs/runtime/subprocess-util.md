@@ -17,7 +17,11 @@ Optional `input_text` / `input_bytes` map to subprocess `input`. `creationflags`
 
 Prefer `run_text` when the result is logged, parsed as text, or compared as `str`. Prefer `run_bytes` when the child may emit non-UTF-8 binary or when callers decode explicitly.
 
-Existing `subprocess.run` call sites are migrated in later reliability tasks; new code in cyclopsctl should use these helpers instead of bare `subprocess.run` with implicit encoding.
+Core runtime capture uses the helpers: `git_summary.py` (`_default_run_fn`, binary diffs via `run_bytes`), `task_commit.py` (NUL pathspec stdin via `run_bytes` plus hidden-console `creationflags`), `loop.py` (verify-fix diffs and worktree `rev-parse`), `parallel_schedule.py` (git runner and `git apply` stdin), `verification.py` (`taskkill` via `run_bytes`), and POSIX `ps` in `process_tree.py`.
+
+Streaming or discarded output stays on `subprocess` directly. Bridge discovery in `sdk_bridge.py` uses `Popen` with `text=True`, `encoding="utf-8"`, and `errors="replace"`. `_taskkill_tree` keeps `subprocess.run` with stdout and stderr sent to `DEVNULL` (no text mode). CLI, audit, iteration, and factory modules are a later migration.
+
+New code should use these helpers instead of bare `subprocess.run` with implicit encoding.
 
 ## Tests
 

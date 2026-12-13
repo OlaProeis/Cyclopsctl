@@ -16,9 +16,10 @@ import ctypes
 import logging
 import os
 import signal
-import subprocess
 import sys
 from dataclasses import dataclass
+
+from cyclopsctl.subprocess_util import run_text
 
 logger = logging.getLogger(__name__)
 
@@ -109,12 +110,7 @@ else:  # pragma: no cover - platform specific
 
 def _snapshot_posix() -> list[ProcessInfo]:
     try:
-        completed = subprocess.run(
-            ["ps", "-eo", "pid=,ppid=,comm="],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        completed = run_text(["ps", "-eo", "pid=,ppid=,comm="])
     except OSError:
         return []
     entries: list[ProcessInfo] = []

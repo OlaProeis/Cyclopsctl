@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cyclopsctl.subprocess_util import run_bytes
+
 logger = logging.getLogger(__name__)
 
 VERIFICATION_RUN_BY_CHOICES: tuple[str, ...] = ("orchestrator", "agent", "off")
@@ -427,12 +429,10 @@ def _kill_process_tree(process: subprocess.Popen[Any]) -> None:
         from cyclopsctl.console import detached_console_popen_kwargs
 
         try:
-            subprocess.run(
+            run_bytes(
                 ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                capture_output=True,
-                check=False,
                 timeout=30,
-                **detached_console_popen_kwargs(),
+                creationflags=detached_console_popen_kwargs().get("creationflags"),
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
