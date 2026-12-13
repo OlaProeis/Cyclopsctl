@@ -47,16 +47,53 @@ Resolution also scans the projects directory case-insensitively so drive-letter 
 
 Unhandled orchestrator-internal Python errors use `write_internal_error_bundle` instead (log file under `.cyclopsctl/logs/` plus `error_type` / `internal_error_bundle` on state). See `docs/runtime/internal-error-bundle.md`.
 
+## Unified failure classification (`FailureClass`)
+
+`errors.classify_exception()` maps every raised exception to one `FailureClass` (`docs/runtime/failure-taxonomy.md`):
+
+| Class | Typical causes |
+|-------|------------------|
+| `infra_transient` | Bridge drop, host pressure, `OSError` / `TimeoutError` |
+| `task_execution` | Path breach, verification red, handover guard, most `AgentRunError` |
+| `orchestrator_internal` | Unexpected Python bugs (`AttributeError`, `KeyError`, …) |
+| `operator_required` | `ConfigError`, billing/auth refusal, blocked queue |
+
+`RunInterruptedError` is recorded as `"stopped"` before classification. Desk run results store `failure_class` and a stable `failure_fingerprint` derived from `error_type`, `task_id`, and the reason (`desk_run.py`); the desk **identical-failure breaker** halts after two consecutive matching fingerprints without task progress (`docs/tasks/desk-restart.md`).
+
+**Agent failures** still print through `format_failure_report` above. **Internal failures** skip the transcript-first report and write a crash bundle instead.
+
+## Internal crash bundles
+
+For `FailureClass.ORCHESTRATOR_INTERNAL`, `cli._execute_loaded_run` and desk outcome handling call `failure_report.write_internal_error_bundle`:
+
+- Text file under `.cyclopsctl/logs/internal-error-<UTC>.txt` (traceback, version, `git status --short` tail, tag/task/phase).
+- `.cyclopsctl/state.json` → `status=failed`, `error_type`, `internal_error_bundle` filename.
+- Desk rows surface the bundle name in `last_event` when the child stops instead of auto-restarting.
+
+Detail: `docs/runtime/internal-error-bundle.md`.
+
+## Repeated path-breach loop breaking
+
+In-run repair (`cycle_commit.py`) tracks `consecutive_restored_paths`. Restoring the same out-of-allowlist path twice in a row raises `PathBreachError` instead of looping silently (`docs/runtime/cycle-commit.md`). The cycle exception path may then call `escalate_repeated_path_breach` once with `kind="repeated_path_breach_loop"` before ordinary recovery (`docs/runtime/cycle-recovery.md`).
+
+On the desk, recoverable path breaches still restart via `failure_recovery.py` until the fingerprint or restart cap breakers fire. Paths that were already dirty when the task started are **not** restarted (`action=unrestored` in `.cyclopsctl/logs/failure-recovery.jsonl`).
+
 ## Modules
 
 | Module | Role |
 |--------|------|
 | `failure_report.py` | `encode_project_slug`, `resolve_transcript_path`, `summarize_transcript_tail`, `format_failure_report`, `write_internal_error_bundle` |
-| `cli.py` | `_log_and_exit_agent_run` — structured log + stderr report on `AgentRunError` |
+| `errors.py` | `FailureClass`, `classify_exception` |
+| `cli.py` | `_log_and_exit_agent_run` — structured log + stderr report on `AgentRunError`; bundle write on internal failures |
 | `runner.py` | `AgentRunError.phase`, `diagnostic_detail`, `same_agent_continued`; `extract_run_error_detail`, `looks_like_productive_run_drop` |
 | `loop.py` | `_persist_phase_failure` — `failed` state with agent/run ids |
+| `desk_run.py` | `failure_fingerprint`, result JSON `failure_class` / `internal_error_bundle` |
+| `failure_recovery.py` | Desk restart decisions after path breach / batch stop |
+| `cycle_commit.py` / `cycle_recovery.py` | In-run path restore loop breaker and `repeated_path_breach_loop` escalation |
 
 ## Tests
 
 - `tests/test_failure_report.py` — slug mapping, transcript resolution (found / case-insensitive / missing / no agent id), report formatting, `failed` state round-trip and summary note, the CLI handler stderr output, and `_persist_phase_failure`.
+- `tests/test_failure_taxonomy.py` — `FailureClass` mapping and internal bundle write.
+- `tests/test_cycle_recovery.py` — repeated path-breach escalation and restart-context load.
 - `tests/test_loop.py` — `failed` status on agent failure.
