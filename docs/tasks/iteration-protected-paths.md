@@ -1,6 +1,6 @@
 # Iteration globs, baseline tree, and protected paths
 
-`iteration_tree.py` matches research globs, snapshots a baseline tree, and lists protected paths that drifted from that tree. `restore_winning_tree` and `commit_winning_tree` are unchanged. Measurement does not call these helpers yet.
+`iteration_tree.py` matches research globs, snapshots a baseline tree, and lists protected paths that drifted from that tree. The same globs keep `preserve_paths` out of `commit_winning_tree` and on disk across `restore_winning_tree` (`docs/tasks/iteration-winning-tree.md`, `docs/tasks/iteration-worktree-restore.md`). Measurement does not call these helpers yet.
 
 ## Glob matching
 
