@@ -96,6 +96,8 @@ class StuckReplanResult:
     attempts: int
     stuck_replans: int
     pending_task_id: int | None = None
+    added_ids: tuple[int, ...] = ()
+    deferred_ids: tuple[int, ...] = ()
 
     @property
     def exit_code(self) -> int | None:
@@ -221,7 +223,13 @@ def run_stuck_replan(
     if first.outcome != "rejected":
         updated = _increment_stuck(root, tag, target.phase)
         _record_applied_fact(root, target, first, source_attempt=1)
-        return _result(target, first.outcome, attempts=1, stuck_replans=updated)
+        return _result(
+            target,
+            first.outcome,
+            attempts=1,
+            stuck_replans=updated,
+            applied=first.applied,
+        )
 
     repair = _repair_prompt(invalid_response=first.raw_patch, error_message=first.reason or "")
     second = _one_attempt(
@@ -248,7 +256,13 @@ def run_stuck_replan(
             second.reason,
             updated,
         )
-    return _result(target, second.outcome, attempts=2, stuck_replans=updated)
+    return _result(
+        target,
+        second.outcome,
+        attempts=2,
+        stuck_replans=updated,
+        applied=second.applied,
+    )
 
 
 def reset_stuck_replans_for_phase(project_root: Path, *, tag: str, phase: str) -> bool:
@@ -578,6 +592,7 @@ def _result(
     *,
     attempts: int,
     stuck_replans: int,
+    applied: AppliedReplan | None = None,
 ) -> StuckReplanResult:
     return StuckReplanResult(
         ran=True,
@@ -588,4 +603,6 @@ def _result(
         attempts=attempts,
         stuck_replans=stuck_replans,
         pending_task_id=target.pending_task_id,
+        added_ids=applied.added_ids if applied is not None else (),
+        deferred_ids=applied.deferred_ids if applied is not None else (),
     )

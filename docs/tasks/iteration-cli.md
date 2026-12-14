@@ -41,6 +41,9 @@ When non-default or set on the objective, it also appends (after streaks, before
 | `Protected paths: <n> pattern(s)` | `protected_paths` non-empty |
 | `Preserve paths: <n> pattern(s)` | `preserve_paths` non-empty |
 | `Pivot after: …` | `pivot_after is not None` |
+| `Check timeout: <n>s` | `check_timeout_seconds is not None` (including values auto-calibrated on Attempt 0) |
+| `Screen timeout: <n>s` | `screen_timeout_seconds is not None` (including values auto-calibrated on Attempt 0) |
+| `Latest failure: <kind>` (or `<kind> (<timeout>s)`) | latest measurement has `ok=False` and `failure_kind` is set |
 | `Latest validity: invalid (…)` | latest `ok=True` measurement has `valid=False` — failed constraint names are keys in `constraints` mapped to `false`, sorted, comma-separated |
 
 Legacy objectives with default `confirm_runs`, `min_delta`, `domain`, empty path lists, no `pivot_after`, and no invalid successful measurements omit these lines.

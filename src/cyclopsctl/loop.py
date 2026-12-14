@@ -338,6 +338,10 @@ class RunLoopResult:
     # Cloud tasks held after precondition or remote failure (not persisted between runs).
     held: dict[int, HeldTask] = field(default_factory=dict)
     maintenance_runs: int = 0
+    # Tasks added dynamically during this run (e.g. by gate or stuck replan).
+    added_tasks: int = 0
+    # Runnable task IDs still pending when the run stops on its cycle budget.
+    remaining_runnable_task_ids: tuple[int, ...] = ()
 
 
 def _resolve_router(
@@ -723,6 +727,24 @@ def _agent_prompt(
 
 def _default_sleep(seconds: float) -> None:
     time.sleep(seconds)
+
+
+def _remaining_runnable_task_ids(
+    config: CyclopsctlConfig,
+    *,
+    list_pending_fn: ListPendingTasksFn,
+) -> tuple[int, ...]:
+    """Return sorted remaining runnable task IDs after a cycle-capped stop."""
+    try:
+        pending_tasks = list_pending_fn(config.project_root, tag=config.tag)
+    except Exception:
+        return ()
+    ids: set[int] = set()
+    for task in pending_tasks:
+        numeric = getattr(task, "numeric_id", None)
+        if isinstance(numeric, int) and not isinstance(numeric, bool):
+            ids.add(numeric)
+    return tuple(sorted(ids))
 
 
 def _capture_queue_snapshot(
@@ -5199,6 +5221,7 @@ def _advance_when_no_eligible_task(
     iteration_state: dict[str, Any] | None = None,
     verification_tier_state: dict[str, int] | None = None,
     interrupt: RunInterruptController | None = None,
+    on_tasks_added: Callable[[tuple[int, ...], str], None] | None = None,
 ) -> _PhaseIdleAction:
     """PRD steps 2–6 when no task is eligible. ``retry`` does not consume a cycle.
 
@@ -5321,6 +5344,8 @@ def _advance_when_no_eligible_task(
         )
         if replan.ran:
             if replan.outcome == "applied":
+                if replan.added_ids and on_tasks_added is not None:
+                    on_tasks_added(replan.added_ids, f"gate {pending_replan.gate_id} replan")
                 _refresh_handover_after_phase_change(
                     config,
                     tag=tag,
@@ -5384,6 +5409,8 @@ def _advance_when_no_eligible_task(
                     target_phase=follow.target_phase,
                 )
                 if replan.ran and replan.outcome == "applied":
+                    if replan.added_ids and on_tasks_added is not None:
+                        on_tasks_added(replan.added_ids, f"gate {follow.gate_id} replan")
                     _refresh_handover_after_phase_change(
                         config,
                         tag=tag,
@@ -5519,6 +5546,8 @@ def _advance_when_no_eligible_task(
             stuck_replans=stuck.stuck_replans,
         )
         if stuck.outcome == "applied":
+            if stuck.added_ids and on_tasks_added is not None:
+                on_tasks_added(stuck.added_ids, f"stuck replan ({stuck.phase})")
             _refresh_handover_after_phase_change(
                 config,
                 tag=tag,
@@ -6287,8 +6316,13 @@ def run_cycles(
             log=log,
         )
         raise
+    review_config = (
+        replace(config, cycles=config.cycles + result.added_tasks)
+        if result.added_tasks
+        else config
+    )
     _run_end_context_review(
-        config,
+        review_config,
         result,
         log=log,
         tracker=tracker,
@@ -6444,6 +6478,35 @@ def _run_cycle_loop(
             resume=_resume_after_recovery,
         )
 
+    def _expand_task_budget(added_ids: tuple[int, ...], source: str) -> None:
+        nonlocal config, tasks_remaining, max_total_attempts
+        count = len(added_ids)
+        if count <= 0:
+            return
+        tasks_remaining += count
+        new_total = config.cycles + count
+        config = replace(config, cycles=new_total)
+        recovery_state.config = config
+        max_total_attempts = _max_total_loop_attempts(config)
+        result.added_tasks += count
+        update_desk_run_result_context(
+            cycles_requested=new_total,
+            tasks_added=result.added_tasks,
+        )
+        dashboard_state = getattr(log, "state", None)
+        if dashboard_state is not None and hasattr(dashboard_state, "set_total_cycles"):
+            dashboard_state.set_total_cycles(new_total)
+        ids_text = ", ".join(str(task_id) for task_id in added_ids)
+        log.log_warning(
+            f"Added {count} task(s) from {source} (IDs: {ids_text}); "
+            f"task budget expanded to {new_total} ({tasks_remaining} remaining)",
+            added_task_ids=list(added_ids),
+            added_count=count,
+            total_cycles=new_total,
+            tasks_remaining=tasks_remaining,
+            source=source,
+        )
+
     def _consume_task_budget() -> None:
         nonlocal tasks_remaining, iteration_free, iteration_spins
         iteration_spins = 0
@@ -6586,6 +6649,7 @@ def _run_cycle_loop(
                         iteration_state=iteration_state,
                         verification_tier_state=verification_tier_state,
                         interrupt=interrupt,
+                        on_tasks_added=_expand_task_budget,
                     )
                 except Exception as exc:
                     if _offer_exception_recovery(exc):
@@ -6983,6 +7047,11 @@ def _run_cycle_loop(
                 if held_stop == "stop":
                     return result
 
+        if not result.empty_queue and not config.dry_run:
+            result.remaining_runnable_task_ids = _remaining_runnable_task_ids(
+                config,
+                list_pending_fn=raw_list_pending,
+            )
         tracker.mark_completed()
         if result.completed_cycles > 0 and not config.dry_run:
             completed_task_ids_run = [

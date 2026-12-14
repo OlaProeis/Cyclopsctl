@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass
 import inspect
 import json
@@ -103,6 +104,7 @@ class DeskRunResult(TypedDict, total=False):
     exit_code: int
     cycles_finished: int
     cycles_requested: int
+    tasks_added: int
     tag: str
     task_id: int | None
     error_type: str
@@ -297,6 +299,28 @@ def _set_run_status(queue: QueueFile, run_id: str, status: str, last_event: str)
     return touched
 
 
+def _result_tasks_added(result: Mapping[str, Any] | None) -> int:
+    if result is None:
+        return 0
+    value = result.get("tasks_added")
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
+def _apply_tasks_added_to_target(target: Row | ManualRun, tasks_added: int) -> None:
+    """Grow integer task budgets when replanning inserted tasks during the run."""
+    if tasks_added <= 0:
+        return
+    if isinstance(target, Row):
+        if isinstance(target.cycles, int) and not isinstance(target.cycles, bool):
+            target.cycles += tasks_added
+    elif isinstance(target.cycles_requested, int) and not isinstance(
+        target.cycles_requested, bool
+    ):
+        target.cycles_requested += tasks_added
+
+
 def _apply_result_to_row(desk_dir: Path, run_id: str, queue: QueueFile) -> bool:
     """Apply ``results/<run-id>.json`` onto the matching row and manual run.
 
@@ -316,9 +340,14 @@ def _apply_result_to_row(desk_dir: Path, run_id: str, queue: QueueFile) -> bool:
         return False
     reason = payload.get("reason")
     last_event = reason.strip() if isinstance(reason, str) and reason.strip() else f"result {outcome}"
-    if not _rows_for_run(queue, run_id) and not _manual_runs_for_run(queue, run_id):
+    rows = _rows_for_run(queue, run_id)
+    manual_runs = _manual_runs_for_run(queue, run_id)
+    if not rows and not manual_runs:
         logger.warning("result %s matches no queue row or manual run", path)
         return True
+    tasks_added = _result_tasks_added(payload)
+    for target in (*rows, *manual_runs):
+        _apply_tasks_added_to_target(target, tasks_added)
     _set_run_status(queue, run_id, status, last_event)
     return True
 
@@ -1280,8 +1309,10 @@ def apply_outcome(
 
     resolved_exit_code = exit_code if exit_code is not None else _result_exit_code(result)
     error_type = _result_error_type(result)
+    tasks_added = _result_tasks_added(result)
 
     for target in targets:
+        _apply_tasks_added_to_target(target, tasks_added)
         if error_type:
             target.last_error_type = error_type
         if resolved_exit_code is not None:

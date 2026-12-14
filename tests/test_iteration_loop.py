@@ -1537,3 +1537,173 @@ def test_hypothesis_and_strategy_attach_to_saved_measurement(tmp_path: Path) -> 
     assert stored.measurements[1].strategy == "explore"
 
 
+def test_baseline_timeout_calibration_persists_and_lets_subsequent_attempt_succeed(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from cyclopsctl.iteration_measure import run_iteration_measure
+    from cyclopsctl.iteration_plan import load_iteration_ledger
+    from cyclopsctl.verification import VerificationResult
+
+    _seed(
+        tmp_path,
+        [_task(1, status="done")],
+        _objective(
+            check="python -m pytest harness/tests/test_harness.py",
+            check_timeout_seconds=60,
+            max_failures=3,
+            protected_paths=["harness/**"],
+        ),
+    )
+
+    seen_timeouts: list[tuple[str, float]] = []
+
+    def fake_runner(command: str, **kwargs: object) -> VerificationResult:
+        timeout = float(kwargs["timeout_seconds"])  # type: ignore[arg-type]
+        seen_timeouts.append((command, timeout))
+        if "pytest" in command and len(seen_timeouts) == 1:
+            return VerificationResult(
+                command=command,
+                exit_code=None,
+                duration_seconds=60.0,
+                log_path=tmp_path / "m.log",
+                output_tail="harness/tests/test_harness.py ...",
+                timed_out=True,
+            )
+        if "pytest" in command:
+            return VerificationResult(
+                command=command,
+                exit_code=0,
+                duration_seconds=84.0,
+                log_path=tmp_path / "m.log",
+                output_tail="4 passed",
+            )
+        score = 50.0 if len([c for c, _ in seen_timeouts if "score" in c]) == 1 else 62.0
+        return VerificationResult(
+            command=command,
+            exit_code=0,
+            duration_seconds=10.0,
+            log_path=tmp_path / "m.log",
+            output_tail=json.dumps({"score": score}),
+        )
+
+    def real_measure(objective, **kwargs):
+        return run_iteration_measure(objective, runner=fake_runner, **kwargs)
+
+    res0 = advance_iteration(
+        tmp_path,
+        tag=TAG,
+        config=IterationConfig(measure_timeout_seconds=600),
+        clock=_clock_at("2026-06-01T00:00:00+00:00"),
+        measure=real_measure,
+        snapshot=lambda *a, **k: "base000",
+        diffstat=lambda *a, **k: "",
+        restore=lambda *a, **k: False,
+        commit_tree=lambda *a, **k: "win000",
+        plan=lambda *a, **k: IterationPlanRun(outcome="barren", barren_plans=1, reason="ok"),
+    )
+    assert res0 == "idle"
+    stored0 = load_objective(resolve_objectives_path(tmp_path), TAG)
+    assert stored0 is not None
+    assert stored0.check_timeout_seconds == 126
+    assert stored0.best is not None
+    assert stored0.best.score == 50.0
+    assert stored0.measurements[0].ok is True
+    assert stored0.measurements[0].stage_durations == {"check": 84.0, "measure": 10.0}
+    ledger0 = load_iteration_ledger(tmp_path, tag=TAG)
+    assert any("checkTimeoutSeconds calibrated from 60s -> 126s" in n for e in ledger0 for n in e.get("notes", []))
+
+    res1 = advance_iteration(
+        tmp_path,
+        tag=TAG,
+        config=IterationConfig(measure_timeout_seconds=600),
+        clock=_clock_at("2026-06-01T01:00:00+00:00"),
+        measure=real_measure,
+        diffstat=lambda *a, **k: "",
+        restore=lambda *a, **k: False,
+        commit_tree=lambda *a, **k: "win001",
+        plan=lambda *a, **k: IterationPlanRun(outcome="barren", barren_plans=1, reason="ok"),
+    )
+    assert res1 == "idle"
+    stored1 = load_objective(resolve_objectives_path(tmp_path), TAG)
+    assert stored1 is not None
+    assert stored1.best is not None
+    assert stored1.best.score == 62.0
+    # Attempt 1 used the calibrated 126s check timeout directly without re-probing.
+    assert seen_timeouts[-2] == ("python -m pytest harness/tests/test_harness.py", 126.0)
+
+
+def test_baseline_timeout_stops_without_burning_max_failures(tmp_path: Path) -> None:
+    import json
+
+    from cyclopsctl.iteration import resolve_iteration_log_path
+    from cyclopsctl.iteration_measure import run_iteration_measure
+    from cyclopsctl.verification import VerificationResult
+
+    _seed(
+        tmp_path,
+        [_task(1, status="done")],
+        _objective(
+            check="python -m pytest harness/tests/test_harness.py",
+            check_timeout_seconds=60,
+            max_failures=3,
+            protected_paths=["harness/**"],
+        ),
+    )
+
+    def always_timeout(command: str, **kwargs: object) -> VerificationResult:
+        timeout = float(kwargs["timeout_seconds"])  # type: ignore[arg-type]
+        return VerificationResult(
+            command=command,
+            exit_code=None,
+            duration_seconds=timeout,
+            log_path=tmp_path / "m.log",
+            output_tail="harness/tests/test_harness.py ...",
+            timed_out=True,
+        )
+
+    plan_called = False
+
+    def fail_if_planned(*_a, **_k):
+        nonlocal plan_called
+        plan_called = True
+        raise AssertionError("planner must not be called on baseline_timeout")
+
+    res = advance_iteration(
+        tmp_path,
+        tag=TAG,
+        config=IterationConfig(measure_timeout_seconds=600),
+        clock=_clock_at("2026-06-01T00:00:00+00:00"),
+        measure=lambda objective, **kw: run_iteration_measure(
+            objective, runner=always_timeout, **kw
+        ),
+        snapshot=lambda *a, **k: "base000",
+        restore=lambda *a, **k: False,
+        plan=fail_if_planned,
+    )
+    assert res == "finished"
+    assert plan_called is False
+    stored = load_objective(resolve_objectives_path(tmp_path), TAG)
+    assert stored is not None
+    assert stored.status == "stopped"
+    assert stored.reason == "baseline_timeout"
+    assert len(stored.measurements) == 1
+    assert stored.measurements[0].failure_kind == "check_timeout"
+    assert stored.measurements[0].timeout_seconds == 180.0
+
+    log_lines = resolve_iteration_log_path(tmp_path).read_text(encoding="utf-8").splitlines()
+    assert len(log_lines) == 1
+    entry = json.loads(log_lines[0])
+    assert entry["outcome"] == "baseline_timeout"
+    assert entry["failure_kind"] == "check_timeout"
+    assert entry["timeout_seconds"] == 180.0
+
+    facts_path = tmp_path / ".cyclopsctl" / "memory" / "facts.jsonl"
+    assert facts_path.is_file()
+    facts_text = facts_path.read_text(encoding="utf-8")
+    assert "baseline_timeout" in facts_text
+    assert "harness/**" in facts_text
+
+
+

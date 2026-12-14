@@ -218,6 +218,7 @@ def write_result_once(
     failure_class: str = "",
     failure_fingerprint: str = "",
     internal_error_bundle: str = "",
+    tasks_added: int = 0,
 ) -> bool:
     """Write ``desk_dir/results/<run-id>.json`` once; return False if it already exists."""
     path = result_path(desk_dir, run_id)
@@ -234,6 +235,8 @@ def write_result_once(
         "error_type": error_type,
         "reason": reason,
     }
+    if tasks_added > 0:
+        payload["tasks_added"] = int(tasks_added)
     if failure_class or failure_fingerprint or internal_error_bundle:
         payload["failure_class"] = failure_class
         payload["failure_fingerprint"] = failure_fingerprint
@@ -355,6 +358,8 @@ class RunOutcomeReport:
 
     exception: BaseException | None = None
     cycles_finished: int | None = None
+    cycles_requested: int | None = None
+    tasks_added: int = 0
     task_id: int | None = None
     internal_error_bundle: str = ""
     reason: str = ""
@@ -430,11 +435,16 @@ def run_with_result(
         caught = exc
         exit_code = _exit_code_for_exception(exc)
 
+    tasks_added = 0
     if report is not None:
         if caught is None and report.exception is not None:
             caught = report.exception
         if report.cycles_finished is not None:
             cycles_finished = int(report.cycles_finished)
+        if report.cycles_requested is not None:
+            cycles_requested = int(report.cycles_requested)
+        if report.tasks_added > 0:
+            tasks_added = int(report.tasks_added)
         if report.task_id is not None:
             task_id = int(report.task_id)
 
@@ -465,6 +475,7 @@ def run_with_result(
         failure_class=failure_class,
         failure_fingerprint=fingerprint,
         internal_error_bundle=bundle_name,
+        tasks_added=tasks_added,
     )
     return exit_code
 

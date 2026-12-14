@@ -2325,3 +2325,55 @@ def test_row_restart_argv_preserves_row_routing_tiers_and_no_fable(tmp_path: Pat
     assert "--composer-tier" in argv and argv[argv.index("--composer-tier") + 1] == "fast"
     assert "--grok-tier" in argv and argv[argv.index("--grok-tier") + 1] == "fast"
     assert "--no-fable" in argv
+
+
+def test_apply_outcome_grows_integer_cycles_by_tasks_added_for_restart(tmp_path: Path) -> None:
+    """When a run added tasks before crashing, Desk grows the integer row budget for restarts."""
+    desk_dir = _desk_layout(tmp_path)
+    row = _queue_row("row-a", "running", "run1", cycles=16)
+    row.done_at_start = 0
+    all_row = _queue_row("row-all", "running", "run2", cycles="all")
+    all_row.done_at_start = 0
+    queue = QueueFile(rows=[row, all_row])
+
+    # 4 tasks completed before host_pressure, and gate replan inserted 2 more (18 total, 14 left).
+    tasks_after = _tasks(*(["done"] * 4 + ["pending"] * 14))
+    apply_outcome(
+        desk_dir,
+        queue,
+        "run1",
+        {
+            "run_id": "run1",
+            "outcome": "host_pressure",
+            "exit_code": 2,
+            "cycles_finished": 4,
+            "cycles_requested": 18,
+            "tasks_added": 2,
+            "tag": row.tag,
+        },
+        lambda _tag: tasks_after,
+        lambda _row: None,
+        lambda _target, _cycles: None,
+    )
+    assert row.cycles == 18
+    assert compute_remaining_cycles(row, lambda _tag: tasks_after) == 14
+
+    # An "all" row keeps its symbolic "all" budget untouched.
+    apply_outcome(
+        desk_dir,
+        queue,
+        "run2",
+        {
+            "run_id": "run2",
+            "outcome": "host_pressure",
+            "exit_code": 2,
+            "cycles_finished": 4,
+            "cycles_requested": 18,
+            "tasks_added": 2,
+            "tag": all_row.tag,
+        },
+        lambda _tag: tasks_after,
+        lambda _row: None,
+        lambda _target, _cycles: None,
+    )
+    assert all_row.cycles == "all"

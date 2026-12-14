@@ -17,11 +17,15 @@ Each line includes:
 | `kind` | `measure` or `plan` |
 | `outcome` | See below |
 | `score` | Present on successful measure lines only |
-| `rejection_reason` | Present when the measure failed but the loop continues, or when the planner sets `reason` |
+| `rejection_reason` | Present when the measure failed (including `baseline_timeout`), or when the planner sets `reason` |
+| `failure_kind` | Optional structured failure category (`check_timeout`, `check_nonzero`, `measure_timeout`, `protected_path`, etc.) on failed measure lines |
+| `stage_durations` | Optional per-stage wall-clock seconds (`check`, `screen`, `measure`, `confirm`) on measure lines |
+| `exit_code` | Optional failing process exit code on failed measure lines |
+| `timeout_seconds` | Optional wall-clock limit that expired on timed-out measure lines |
 
 **Measure** `outcome`:
 
-- A terminal stop reason (`attempts`, `failures`, `target`, `plateau`, `deadline`) when stop rules fire after the record is saved
+- A terminal stop reason (`attempts`, `failures`, `target`, `plateau`, `deadline`, `baseline_timeout`) when stop rules fire (or Attempt 0 baseline times out) after the record is saved
 - `failed` when the measurement is not ok and the loop continues to plan
 - `continued` when the measurement is ok and planning runs
 

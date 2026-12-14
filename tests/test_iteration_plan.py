@@ -1182,3 +1182,61 @@ def test_applied_plan_carries_hypothesis_and_strategy(tmp_path: Path) -> None:
     assert result.outcome == "applied"
     assert result.hypothesis == "Try a sparse basis."
     assert result.strategy == "formalize"
+
+
+def test_planner_prompt_and_ledger_surface_failure_kind_and_timing(tmp_path: Path) -> None:
+    stamp = "2026-12-02T00:00:00+00:00"
+    obj = IterationObjective(
+        measure="python score.py",
+        check="python -m pytest harness/tests/test_harness.py",
+        direction="max",
+        max_attempts=5,
+        plateau=3,
+        max_failures=3,
+        deadline=None,
+        status="running",
+        reason=None,
+        barren_plans=0,
+        check_timeout_seconds=60,
+        protected_paths=["harness/**"],
+        measurements=[
+            Measurement(
+                n=0,
+                ok=True,
+                score=40.0,
+                at=stamp,
+                stage_durations={"check": 45.0, "measure": 11.2},
+            ),
+            Measurement(
+                n=1,
+                ok=False,
+                at=stamp,
+                error="check timed out",
+                failure_kind="check_timeout",
+                stage_durations={"check": 60.0},
+                timeout_seconds=60.0,
+            ),
+        ],
+    )
+    series = json.loads(format_score_series(obj.measurements))
+    assert series[0]["stage_durations"] == {"check": 45.0, "measure": 11.2}
+    assert series[1]["failure_kind"] == "check_timeout"
+    assert series[1]["stage_durations"] == {"check": 60.0}
+
+    ledger = json.loads(format_experiment_ledger(obj, tasks=[]))
+    assert ledger[1]["failure_kind"] == "check_timeout"
+    assert ledger[1]["timeout_seconds"] == 60.0
+    assert ledger[1]["stage_durations"] == {"check": 60.0}
+
+    kwargs = _minimal_planner_kwargs(pre_restore_diffstat="")
+    kwargs.update(
+        latest_measurement_json=json.dumps(obj.measurements[-1].to_dict(), indent=2),
+        score_series_json=format_score_series(obj.measurements),
+        experiment_ledger_json=format_experiment_ledger(obj, tasks=[]),
+    )
+    prompt = render_iteration_planner_prompt(obj, **kwargs)
+    assert "## Timeout diagnostics" in prompt
+    assert "check_timeout" in prompt
+    assert "60.00s" in prompt
+    assert "n=0: 45.00s" in prompt
+    assert "harness/**" in prompt

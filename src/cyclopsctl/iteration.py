@@ -24,7 +24,9 @@ not restore because of the interrupt, and raises ``RunInterruptedError``.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import logging
+import sys
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -59,12 +61,15 @@ from cyclopsctl.iteration_tree import (
     restore_winning_tree,
     snapshot_baseline_tree,
 )
+from cyclopsctl.memory import record_runtime_fact
 from cyclopsctl.tasks.store import (
     TaskStoreNotFoundError,
     load_tag_tasks,
     resolve_tasks_json_path,
     save_tag_tasks,
 )
+
+logger = logging.getLogger(__name__)
 
 AdvanceResult = Literal["idle", "promoted", "finished"]
 
@@ -298,6 +303,52 @@ def _measure_and_maybe_plan(
     if strategy is not None:
         record.strategy = strategy
 
+    calibration_notes = _record_timeout_calibrations(
+        project_root,
+        tag=tag,
+        calibrations=measured.timeout_calibrations,
+    )
+
+    if measured.baseline_timed_out:
+        objective.measurements.append(record)
+        objective.status = "stopped"
+        objective.reason = "baseline_timeout"
+        save_objective(resolve_objectives_path(project_root), tag, objective)
+        _append_measure_audit(
+            project_root,
+            tag=tag,
+            record=record,
+            stop_reason="baseline_timeout",
+            clock=clock,
+        )
+        append_iteration_ledger(
+            project_root,
+            tag=tag,
+            kind="measure",
+            n=record.n,
+            attempt=0,
+            failure_kind=record.failure_kind,
+            stage_durations=record.stage_durations,
+            exit_code=record.exit_code,
+            timeout_seconds=record.timeout_seconds,
+            notes=calibration_notes or None,
+            timestamp=clock() if clock is not None else None,
+        )
+        _record_baseline_timeout_diagnosis(
+            project_root,
+            tag=tag,
+            objective=objective,
+            record=record,
+        )
+        _restore(
+            project_root,
+            objective,
+            became_best=False,
+            restore=restore,
+            preserve_paths=preserve_paths,
+        )
+        return "finished"
+
     tree: str | None = None
     if (
         record.ok
@@ -354,6 +405,11 @@ def _measure_and_maybe_plan(
         n=record.n,
         attempt=_latest_attempt_number(_load_tasks(project_root, tag)),
         diffstat=captured_diffstat,
+        failure_kind=record.failure_kind,
+        stage_durations=record.stage_durations,
+        exit_code=record.exit_code,
+        timeout_seconds=record.timeout_seconds,
+        notes=calibration_notes or None,
         timestamp=clock() if clock is not None else None,
     )
     _restore(
@@ -631,6 +687,63 @@ def resolve_iteration_log_path(project_root: Path) -> Path:
     return (project_root.resolve() / ITERATION_LOG_REL).resolve()
 
 
+def _record_timeout_calibrations(
+    project_root: Path,
+    *,
+    tag: str,
+    calibrations: tuple[Any, ...],
+) -> list[str]:
+    notes: list[str] = []
+    for cal in calibrations:
+        note = cal.note()
+        notes.append(note)
+        logger.warning("iteration tag %s: %s", tag, note)
+        record_runtime_fact(
+            project_root,
+            f"Iteration tag {tag}: {note}.",
+            source_task=None,
+            extra_tags=("iteration",),
+        )
+    return notes
+
+
+def _record_baseline_timeout_diagnosis(
+    project_root: Path,
+    *,
+    tag: str,
+    objective: IterationObjective,
+    record: Measurement,
+) -> None:
+    stage = "screen" if record.failure_kind == "screen_timeout" else "check"
+    command = objective.screen if stage == "screen" else objective.check
+    timeout_part = (
+        f" after {int(round(record.timeout_seconds))}s"
+        if record.timeout_seconds is not None
+        else ""
+    )
+    protected_part = ""
+    if objective.protected_paths:
+        protected_part = (
+            f" Protected paths ({', '.join(objective.protected_paths)}) prevent "
+            "the planner from trimming a slow protected check."
+        )
+    detail = (
+        f"Baseline {stage} timed out{timeout_part} on Attempt 0 before any "
+        f"iteration edits (`{command or stage}`). Stopped with reason "
+        f"`baseline_timeout` instead of burning maxFailures.{protected_part} "
+        f"Increase {stage}TimeoutSeconds / measure_timeout_seconds or lighten "
+        f"the {stage} command."
+    )
+    logger.warning("iteration tag %s: %s", tag, detail)
+    record_runtime_fact(
+        project_root,
+        f"Iteration tag {tag}: {detail}",
+        source_task=None,
+        extra_tags=("iteration",),
+    )
+    print(f"iteration baseline stopped: reason=baseline_timeout ({detail})", file=sys.stderr)
+
+
 def append_iteration_log(
     project_root: Path,
     *,
@@ -639,6 +752,10 @@ def append_iteration_log(
     outcome: str,
     score: int | float | None = None,
     rejection_reason: str | None = None,
+    failure_kind: str | None = None,
+    stage_durations: Mapping[str, float] | None = None,
+    exit_code: int | None = None,
+    timeout_seconds: float | None = None,
     timestamp: datetime | None = None,
     log_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -663,6 +780,17 @@ def append_iteration_log(
     reason = _optional_log_text(rejection_reason)
     if reason is not None:
         record["rejection_reason"] = reason
+    cleaned_failure_kind = _optional_log_text(failure_kind)
+    if cleaned_failure_kind is not None:
+        record["failure_kind"] = cleaned_failure_kind
+    if stage_durations:
+        record["stage_durations"] = {
+            str(k): round(float(v), 2) for k, v in stage_durations.items()
+        }
+    if exit_code is not None and not isinstance(exit_code, bool):
+        record["exit_code"] = int(exit_code)
+    if timeout_seconds is not None and not isinstance(timeout_seconds, bool):
+        record["timeout_seconds"] = float(timeout_seconds)
 
     path = log_path or resolve_iteration_log_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -682,7 +810,9 @@ def _append_measure_audit(
 ) -> None:
     if stop_reason is not None:
         outcome = stop_reason
-        rejection: str | None = None
+        rejection: str | None = (
+            record.error if (stop_reason == "baseline_timeout" and not record.ok) else None
+        )
     elif not record.ok:
         outcome = "failed"
         rejection = record.error
@@ -696,6 +826,10 @@ def _append_measure_audit(
         outcome=outcome,
         score=record.score if record.ok else None,
         rejection_reason=rejection,
+        failure_kind=record.failure_kind if not record.ok else None,
+        stage_durations=record.stage_durations,
+        exit_code=record.exit_code if not record.ok else None,
+        timeout_seconds=record.timeout_seconds if not record.ok else None,
         timestamp=clock() if clock is not None else None,
     )
 

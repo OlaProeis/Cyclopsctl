@@ -29,7 +29,8 @@ On **`launch`**, the flag is forwarded on the assembled `run` argv the same way 
 
 After a successful non-dry run, stderr prints one line from `format_post_run_completion_message`:
 
-- Normal stop: `Completed N task(s) at <project-root>.`
+- Normal stop (no remaining runnable tasks): `Completed N task(s) at <project-root>.`
+- Partial stop (cycle/task budget reached with runnable tasks still pending): `PARTIAL: Completed N task(s) at <project-root> — R runnable task(s) remain (#id1, #id2, ...).` (caps displayed IDs at 10 with `+{extra} more`).
 - Empty queue: `Task queue empty (...). Completed N task(s) in this run at <project-root>.`
 - Optional ` Skipped M completed task(s).` when `--resume` skipped work.
 - When `RunLoopResult.reopen_attempts` or `recovery_attempts` is non-zero: append ` (R reopen(s), A recovery attempt(s))` with both counts shown.

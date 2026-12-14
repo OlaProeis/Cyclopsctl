@@ -24,7 +24,26 @@ Each command is invoked with its own `timeout_seconds`:
 | `screen` | `objective.screen_timeout_seconds`, else `config.screen_timeout_seconds`, else `config.measure_timeout_seconds` |
 | `measure` and confirm-on-win reruns | `config.measure_timeout_seconds` |
 
-A missing stage timeout is `None` and falls through. Screen timeout and non-zero screen exit still skip measure (`screen timed out`, `screen failed`).
+A missing stage timeout is `None` and falls through.
+
+## Failure taxonomy, timing telemetry, and baseline calibration
+
+Every stage records rounded wall-clock duration in `stage_durations` (`check`, `screen`, `measure`, and `confirm` when confirm-on-win runs) on both passing and failing `Measurement` records.
+
+Stage failures record a structured `failure_kind` alongside `error`, `exit_code`, and `timeout_seconds`:
+
+| Stage | Timeout | Launch error | Non-zero exit |
+|-------|---------|--------------|---------------|
+| `check` | `check timed out` (`check_timeout`) | `<launch_error>` (`check_launch_error`) | `check failed` (`check_nonzero`) |
+| `screen` | `screen timed out` (`screen_timeout`) | `<launch_error>` (`screen_launch_error`) | `screen failed` (`screen_nonzero`) |
+| `measure` | `timed out` (`measure_timeout`) | `<launch_error>` (`measure_launch_error`) | `exit <code>` (`measure_nonzero`) |
+
+Protected-path rejections use `protected_path`, unparseable exit-0 measure output uses `no_score`, and confirmation-run failures use `confirm_failed`.
+
+On **Attempt 0** (`attempt_index == 0`), when `check` or `screen` times out below the ceiling (`max(config.measure_timeout_seconds, stage_timeout)`), `run_iteration_measure` re-runs that stage once with a probe timeout of `min(ceiling, max(ceil(stage_timeout * 3), ceil(stage_timeout) + 60))`:
+
+- **Probe passes** in `T_base` seconds: `objective.check_timeout_seconds` (or `screen_timeout_seconds`) is calibrated to `min(ceiling, max(prev + 1, ceil(T_base * 1.5)))`, a `TimeoutCalibration` is attached to `IterationMeasureRun.timeout_calibrations`, and measurement continues directly to the next stage with zero failures consumed.
+- **Probe still times out** (or the stage timeout was already at the ceiling): `IterationMeasureRun.baseline_timed_out` is set to `True` so `advance_iteration` stops with `status="stopped"`, `reason="baseline_timeout"` instead of burning `maxFailures`.
 
 ## `valid` and `constraints`
 

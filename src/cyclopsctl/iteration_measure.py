@@ -22,13 +22,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from cyclopsctl.iteration_config import IterationConfig
 from cyclopsctl.iteration_objectives import (
     Clock,
     IterationObjective,
     Measurement,
+    MeasurementFailureKind,
     ObjectiveReason,
     apply_iteration_measurement,
     begin_iteration_measurement,
@@ -38,13 +39,49 @@ from cyclopsctl.iteration_tree import verify_protected_paths
 from cyclopsctl.verification import VerificationResult, run_verification_command
 
 CHECK_FAILED = "check failed"
+CHECK_TIMED_OUT = "check timed out"
 SCREEN_FAILED = "screen failed"
 SCREEN_TIMED_OUT = "screen timed out"
 MEASURE_TIMED_OUT = "timed out"
 NO_SCORE = "no score"
+
+FAILURE_CHECK_TIMEOUT: MeasurementFailureKind = "check_timeout"
+FAILURE_CHECK_NONZERO: MeasurementFailureKind = "check_nonzero"
+FAILURE_CHECK_LAUNCH: MeasurementFailureKind = "check_launch_error"
+FAILURE_SCREEN_TIMEOUT: MeasurementFailureKind = "screen_timeout"
+FAILURE_SCREEN_NONZERO: MeasurementFailureKind = "screen_nonzero"
+FAILURE_SCREEN_LAUNCH: MeasurementFailureKind = "screen_launch_error"
+FAILURE_MEASURE_TIMEOUT: MeasurementFailureKind = "measure_timeout"
+FAILURE_MEASURE_NONZERO: MeasurementFailureKind = "measure_nonzero"
+FAILURE_MEASURE_LAUNCH: MeasurementFailureKind = "measure_launch_error"
+FAILURE_NO_SCORE: MeasurementFailureKind = "no_score"
+FAILURE_PROTECTED_PATH: MeasurementFailureKind = "protected_path"
+FAILURE_CONFIRM_FAILED: MeasurementFailureKind = "confirm_failed"
+
 _MAX_PARTS = 100
 
 Runner = Callable[..., VerificationResult]
+
+
+@dataclass(frozen=True)
+class TimeoutCalibration:
+    """Automatic baseline timeout calibration recorded on Attempt 0."""
+
+    stage: Literal["check", "screen"]
+    previous_seconds: int
+    calibrated_seconds: int
+    baseline_runtime_seconds: float
+
+    @property
+    def setting_name(self) -> str:
+        return "checkTimeoutSeconds" if self.stage == "check" else "screenTimeoutSeconds"
+
+    def note(self) -> str:
+        return (
+            f"{self.setting_name} calibrated from {self.previous_seconds}s -> "
+            f"{self.calibrated_seconds}s based on baseline runtime "
+            f"({self.baseline_runtime_seconds:.1f}s)"
+        )
 
 
 def iteration_measure_log_path(project_root: Path, n: int) -> Path:
@@ -248,6 +285,12 @@ class IterationMeasureRun:
     cost: float | None = None
     valid: bool = True
     constraints: dict[str, bool] | None = None
+    failure_kind: MeasurementFailureKind | None = None
+    stage_durations: dict[str, float] | None = None
+    failed_exit_code: int | None = None
+    failed_timeout_seconds: float | None = None
+    timeout_calibrations: tuple[TimeoutCalibration, ...] = ()
+    baseline_timed_out: bool = False
 
     def failure_record(self, *, at: str) -> Measurement | None:
         """Failure measurement for the caller to store.
@@ -264,6 +307,10 @@ class IterationMeasureRun:
             log=iteration_measure_log_rel(self.n),
             error=self.error,
             cost=self.cost,
+            failure_kind=self.failure_kind,
+            stage_durations=dict(self.stage_durations) if self.stage_durations else None,
+            exit_code=self.failed_exit_code,
+            timeout_seconds=self.failed_timeout_seconds,
         )
 
     def measurement_record(self, *, at: str) -> Measurement | None:
@@ -271,6 +318,7 @@ class IterationMeasureRun:
         if self.interrupted:
             return None
         log_path = iteration_measure_log_rel(self.n)
+        durations = dict(self.stage_durations) if self.stage_durations else None
         if self.error is not None:
             return Measurement(
                 n=self.n,
@@ -279,6 +327,10 @@ class IterationMeasureRun:
                 log=log_path,
                 error=self.error,
                 cost=self.cost,
+                failure_kind=self.failure_kind,
+                stage_durations=durations,
+                exit_code=self.failed_exit_code,
+                timeout_seconds=self.failed_timeout_seconds,
             )
         if not self.measure_ran:
             return None
@@ -294,6 +346,7 @@ class IterationMeasureRun:
                 cost=self.cost,
                 valid=self.valid,
                 constraints=None if self.constraints is None else dict(self.constraints),
+                stage_durations=durations,
             )
         parsed = parse_measure_payload(self.output_tail)
         if not parsed.ok:
@@ -304,6 +357,8 @@ class IterationMeasureRun:
                 log=log_path,
                 parts=parsed.parts,
                 error=parsed.error,
+                failure_kind=FAILURE_NO_SCORE,
+                stage_durations=durations,
             )
         return Measurement(
             n=self.n,
@@ -315,6 +370,7 @@ class IterationMeasureRun:
             cost=parsed.cost,
             valid=parsed.valid,
             constraints=None if parsed.constraints is None else dict(parsed.constraints),
+            stage_durations=durations,
         )
 
 
@@ -375,6 +431,8 @@ def _confirm_on_win(
     last_constraints = parsed_initial.constraints
     last_tail = initial.output_tail
     last_exit = initial.measure_exit_code
+    durations = dict(initial.stage_durations) if initial.stage_durations else {}
+    confirm_seconds = 0.0
 
     for k in range(1, objective.confirm_runs):
         confirm_log = iteration_measure_confirm_log_path(project_root, n, k)
@@ -386,6 +444,8 @@ def _confirm_on_win(
             timeout_seconds=timeout_seconds,
             stop_requested=stop_requested,
         )
+        confirm_seconds += max(0.0, float(measured.duration_seconds))
+        durations["confirm"] = round(confirm_seconds, 2)
         if measured.interrupted:
             return IterationMeasureRun(
                 n=n,
@@ -400,6 +460,8 @@ def _confirm_on_win(
                 measure_ran=True,
                 screen_ran=screen_ran,
                 screen_exit_code=screen_exit,
+                stage_durations=dict(durations),
+                timeout_calibrations=initial.timeout_calibrations,
             )
         stage_error = _measure_stage_error(measured)
         parsed_confirm = parse_measure_payload(measured.output_tail)
@@ -421,6 +483,11 @@ def _confirm_on_win(
                 screen_ran=screen_ran,
                 screen_exit_code=screen_exit,
                 cost=_sum_reported_costs(costs),
+                failure_kind=FAILURE_CONFIRM_FAILED,
+                stage_durations=dict(durations),
+                failed_exit_code=measured.exit_code if not measured.timed_out else None,
+                failed_timeout_seconds=timeout_seconds if measured.timed_out else None,
+                timeout_calibrations=initial.timeout_calibrations,
             )
         assert parsed_score is not None
         samples.append(parsed_score)
@@ -452,6 +519,8 @@ def _confirm_on_win(
         cost=_sum_reported_costs(costs),
         valid=last_valid,
         constraints=None if last_constraints is None else dict(last_constraints),
+        stage_durations=dict(durations) if durations else None,
+        timeout_calibrations=initial.timeout_calibrations,
     )
 
 
@@ -548,6 +617,116 @@ def _write_protected_path_log(log_path: Path, violations: list[str]) -> None:
     log_path.write_text(body, encoding="utf-8")
 
 
+def _stage_duration_seconds(result: VerificationResult) -> float:
+    return round(max(0.0, float(result.duration_seconds)), 2)
+
+
+def _baseline_probe_timeout(stage_timeout: float, ceiling: int) -> float | None:
+    if stage_timeout >= float(ceiling):
+        return None
+    escalated = max(int(math.ceil(stage_timeout * 3)), int(math.ceil(stage_timeout)) + 60)
+    return float(min(ceiling, escalated))
+
+
+def _calibrated_timeout_seconds(
+    previous_timeout: float,
+    baseline_runtime_seconds: float,
+    ceiling: int,
+) -> int:
+    prev_int = int(math.ceil(previous_timeout))
+    suggested = max(prev_int + 1, int(math.ceil(baseline_runtime_seconds * 1.5)))
+    return min(ceiling, suggested)
+
+
+def _run_stage_with_baseline_calibration(
+    objective: IterationObjective,
+    *,
+    stage: Literal["check", "screen"],
+    command: str,
+    invoke: Runner,
+    project_root: Path,
+    log_path: Path,
+    stage_timeout: float,
+    ceiling: int,
+    attempt_index: int,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[VerificationResult, float, TimeoutCalibration | None, bool]:
+    """Run ``check`` or ``screen``, probing once on baseline Attempt 0 timeout.
+
+    Returns ``(result, effective_timeout_seconds, calibration, baseline_timed_out)``.
+    """
+    result = _invoke(
+        invoke,
+        command,
+        project_root=project_root,
+        log_path=log_path,
+        timeout_seconds=stage_timeout,
+        stop_requested=stop_requested,
+    )
+    if result.interrupted or not result.timed_out or attempt_index != 0:
+        return result, stage_timeout, None, False
+
+    probe_timeout = _baseline_probe_timeout(stage_timeout, ceiling)
+    if probe_timeout is None:
+        return result, stage_timeout, None, True
+
+    probe = _invoke(
+        invoke,
+        command,
+        project_root=project_root,
+        log_path=log_path,
+        timeout_seconds=probe_timeout,
+        stop_requested=stop_requested,
+    )
+    if probe.interrupted:
+        return probe, probe_timeout, None, False
+    if probe.passed:
+        calibrated = _calibrated_timeout_seconds(
+            stage_timeout,
+            max(0.0, float(probe.duration_seconds)),
+            ceiling,
+        )
+        if stage == "check":
+            objective.check_timeout_seconds = calibrated
+        else:
+            objective.screen_timeout_seconds = calibrated
+        calibration = TimeoutCalibration(
+            stage=stage,
+            previous_seconds=int(math.ceil(stage_timeout)),
+            calibrated_seconds=calibrated,
+            baseline_runtime_seconds=_stage_duration_seconds(probe),
+        )
+        return probe, float(calibrated), calibration, False
+    return probe, probe_timeout, None, bool(probe.timed_out)
+
+
+def _classify_stage_failure(
+    stage: Literal["check", "screen", "measure"],
+    result: VerificationResult,
+    timeout_seconds: float,
+) -> tuple[str | None, MeasurementFailureKind | None, int | None, float | None]:
+    """Return ``(error, failure_kind, failed_exit_code, failed_timeout_seconds)``."""
+    if result.timed_out:
+        if stage == "check":
+            return CHECK_TIMED_OUT, FAILURE_CHECK_TIMEOUT, None, timeout_seconds
+        if stage == "screen":
+            return SCREEN_TIMED_OUT, FAILURE_SCREEN_TIMEOUT, None, timeout_seconds
+        return MEASURE_TIMED_OUT, FAILURE_MEASURE_TIMEOUT, None, timeout_seconds
+    if result.launch_error:
+        if stage == "check":
+            return result.launch_error, FAILURE_CHECK_LAUNCH, None, None
+        if stage == "screen":
+            return result.launch_error, FAILURE_SCREEN_LAUNCH, None, None
+        return result.launch_error, FAILURE_MEASURE_LAUNCH, None, None
+    if result.exit_code != 0:
+        if stage == "check":
+            return CHECK_FAILED, FAILURE_CHECK_NONZERO, result.exit_code, None
+        if stage == "screen":
+            return SCREEN_FAILED, FAILURE_SCREEN_NONZERO, result.exit_code, None
+        return f"exit {result.exit_code}", FAILURE_MEASURE_NONZERO, result.exit_code, None
+    return None, None, None, None
+
+
 def run_iteration_measure(
     objective: IterationObjective,
     *,
@@ -562,10 +741,19 @@ def run_iteration_measure(
 ) -> IterationMeasureRun:
     """Run ``check``, then ``screen``, then ``measure``, each with its own timeout.
 
-    A check that does not exit 0 records ``check failed`` and skips screen and
-    measure. A screen timeout records ``screen timed out``; a non-zero screen
-    exit records ``screen failed``. Either skips measure. An interrupted command
-    records nothing.
+    A check timeout records ``check timed out`` (``check_timeout``); a non-zero
+    check exit records ``check failed`` (``check_nonzero``). Either skips screen
+    and measure. A screen timeout records ``screen timed out``; a non-zero
+    screen exit records ``screen failed``. Either skips measure. An interrupted
+    command records nothing.
+
+    On Attempt 0 (baseline), a ``check`` or ``screen`` timeout below
+    ``config.measure_timeout_seconds`` is probed once with an escalated timeout
+    (capped at ``measure_timeout_seconds``). When the probe passes, the
+    objective's stage timeout is calibrated to ``ceil(T_base * 1.5)`` and
+    measurement continues with zero failures consumed. When the baseline still
+    times out, ``baseline_timed_out`` is set so the loop can stop with an
+    explicit diagnosis instead of burning ``maxFailures``.
 
     On attempts at index 1 or later, when protected paths and a reference tree
     are set, a protected-path diff runs before any command. Violations skip
@@ -610,21 +798,35 @@ def run_iteration_measure(
                 output_tail="",
                 check_ran=False,
                 measure_ran=False,
+                failure_kind=FAILURE_PROTECTED_PATH,
             )
+
+    stage_durations: dict[str, float] = {}
+    calibrations: list[TimeoutCalibration] = []
 
     check_exit: int | None = None
     check_ran = False
     if objective.check:
-        check = _invoke(
-            invoke,
-            objective.check,
-            project_root=project_root,
-            log_path=log_path,
-            timeout_seconds=check_timeout,
-            stop_requested=stop_requested,
+        check_ceiling = max(int(config.measure_timeout_seconds), int(math.ceil(check_timeout)))
+        check, effective_check_timeout, check_cal, check_baseline_to = (
+            _run_stage_with_baseline_calibration(
+                objective,
+                stage="check",
+                command=objective.check,
+                invoke=invoke,
+                project_root=project_root,
+                log_path=log_path,
+                stage_timeout=check_timeout,
+                ceiling=check_ceiling,
+                attempt_index=attempt_index,
+                stop_requested=stop_requested,
+            )
         )
         check_exit = check.exit_code
         check_ran = True
+        stage_durations["check"] = _stage_duration_seconds(check)
+        if check_cal is not None:
+            calibrations.append(check_cal)
         stopped = _stage_stop(
             check,
             n=n,
@@ -637,33 +839,54 @@ def run_iteration_measure(
         )
         if stopped is not None:
             return stopped
-        if not check.passed:
+        check_error, check_kind, check_failed_code, check_failed_to = _classify_stage_failure(
+            "check",
+            check,
+            effective_check_timeout,
+        )
+        if check_error is not None:
             return IterationMeasureRun(
                 n=n,
                 log_path=log_path,
                 interrupted=False,
-                error=CHECK_FAILED,
+                error=check_error,
                 check_exit_code=check_exit,
                 measure_exit_code=None,
                 timed_out=check.timed_out,
                 output_tail=check.output_tail,
                 check_ran=True,
                 measure_ran=False,
+                failure_kind=check_kind,
+                stage_durations=dict(stage_durations),
+                failed_exit_code=check_failed_code,
+                failed_timeout_seconds=check_failed_to,
+                timeout_calibrations=tuple(calibrations),
+                baseline_timed_out=check_baseline_to,
             )
 
     screen_exit: int | None = None
     screen_ran = False
     if objective.screen:
-        screened = _invoke(
-            invoke,
-            objective.screen,
-            project_root=project_root,
-            log_path=log_path,
-            timeout_seconds=screen_timeout,
-            stop_requested=stop_requested,
+        screen_ceiling = max(int(config.measure_timeout_seconds), int(math.ceil(screen_timeout)))
+        screened, effective_screen_timeout, screen_cal, screen_baseline_to = (
+            _run_stage_with_baseline_calibration(
+                objective,
+                stage="screen",
+                command=objective.screen,
+                invoke=invoke,
+                project_root=project_root,
+                log_path=log_path,
+                stage_timeout=screen_timeout,
+                ceiling=screen_ceiling,
+                attempt_index=attempt_index,
+                stop_requested=stop_requested,
+            )
         )
         screen_exit = screened.exit_code
         screen_ran = True
+        stage_durations["screen"] = _stage_duration_seconds(screened)
+        if screen_cal is not None:
+            calibrations.append(screen_cal)
         stopped = _stage_stop(
             screened,
             n=n,
@@ -676,14 +899,11 @@ def run_iteration_measure(
         )
         if stopped is not None:
             return stopped
-        if screened.timed_out:
-            screen_error: str | None = SCREEN_TIMED_OUT
-        elif screened.launch_error:
-            screen_error = screened.launch_error
-        elif screened.exit_code != 0:
-            screen_error = SCREEN_FAILED
-        else:
-            screen_error = None
+        screen_error, screen_kind, screen_failed_code, screen_failed_to = _classify_stage_failure(
+            "screen",
+            screened,
+            effective_screen_timeout,
+        )
         if screen_error is not None:
             return IterationMeasureRun(
                 n=n,
@@ -698,6 +918,12 @@ def run_iteration_measure(
                 measure_ran=False,
                 screen_ran=True,
                 screen_exit_code=screen_exit,
+                failure_kind=screen_kind,
+                stage_durations=dict(stage_durations),
+                failed_exit_code=screen_failed_code,
+                failed_timeout_seconds=screen_failed_to,
+                timeout_calibrations=tuple(calibrations),
+                baseline_timed_out=screen_baseline_to,
             )
 
     measured = _invoke(
@@ -708,6 +934,7 @@ def run_iteration_measure(
         timeout_seconds=measure_timeout,
         stop_requested=stop_requested,
     )
+    stage_durations["measure"] = _stage_duration_seconds(measured)
     if measured.interrupted:
         return IterationMeasureRun(
             n=n,
@@ -722,14 +949,14 @@ def run_iteration_measure(
             measure_ran=True,
             screen_ran=screen_ran,
             screen_exit_code=screen_exit,
+            stage_durations=dict(stage_durations),
+            timeout_calibrations=tuple(calibrations),
         )
-    error: str | None = None
-    if measured.timed_out:
-        error = MEASURE_TIMED_OUT
-    elif measured.launch_error:
-        error = measured.launch_error
-    elif measured.exit_code != 0:
-        error = f"exit {measured.exit_code}"
+    error, measure_kind, measure_failed_code, measure_failed_to = _classify_stage_failure(
+        "measure",
+        measured,
+        measure_timeout,
+    )
     parsed_measure = parse_measure_payload(measured.output_tail) if error is None else None
     finished = IterationMeasureRun(
         n=n,
@@ -746,6 +973,11 @@ def run_iteration_measure(
         screen_exit_code=screen_exit,
         valid=True if parsed_measure is None else parsed_measure.valid,
         constraints=None if parsed_measure is None else parsed_measure.constraints,
+        failure_kind=measure_kind,
+        stage_durations=dict(stage_durations),
+        failed_exit_code=measure_failed_code,
+        failed_timeout_seconds=measure_failed_to,
+        timeout_calibrations=tuple(calibrations),
     )
     return _confirm_on_win(
         objective,

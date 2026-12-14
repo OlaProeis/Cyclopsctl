@@ -20,6 +20,20 @@ OBJECTIVES_VERSION = 1
 ObjectiveDirection = Literal["max", "min"]
 ObjectiveDomain = Literal["default", "research", "lean"]
 MeasurementStrategy = Literal["exploit", "explore", "falsify", "formalize"]
+MeasurementFailureKind = Literal[
+    "check_timeout",
+    "check_nonzero",
+    "check_launch_error",
+    "screen_timeout",
+    "screen_nonzero",
+    "screen_launch_error",
+    "measure_timeout",
+    "measure_nonzero",
+    "measure_launch_error",
+    "no_score",
+    "protected_path",
+    "confirm_failed",
+]
 ObjectiveStatus = Literal["pending", "running", "done", "stopped"]
 ObjectiveReason = Literal[
     "attempts",
@@ -30,11 +44,28 @@ ObjectiveReason = Literal[
     "deadline",
     "planner",
     "operator",
+    "baseline_timeout",
 ]
 
 _DIRECTIONS = frozenset({"max", "min"})
 _DOMAINS = frozenset({"default", "research", "lean"})
 _STRATEGIES = frozenset({"exploit", "explore", "falsify", "formalize"})
+_FAILURE_KINDS = frozenset(
+    {
+        "check_timeout",
+        "check_nonzero",
+        "check_launch_error",
+        "screen_timeout",
+        "screen_nonzero",
+        "screen_launch_error",
+        "measure_timeout",
+        "measure_nonzero",
+        "measure_launch_error",
+        "no_score",
+        "protected_path",
+        "confirm_failed",
+    }
+)
 _STATUSES = frozenset({"pending", "running", "done", "stopped"})
 _TERMINAL_STATUSES = frozenset({"done", "stopped"})
 _REASONS = frozenset(
@@ -47,6 +78,7 @@ _REASONS = frozenset(
         "deadline",
         "planner",
         "operator",
+        "baseline_timeout",
     }
 )
 _DOCUMENT_KEYS = frozenset({"version", "tags"})
@@ -96,17 +128,27 @@ _OPTIONAL_OBJECTIVE_KEYS = frozenset(
     }
 )
 _MEASUREMENT_RESEARCH_KEYS = frozenset({"valid", "constraints", "hypothesis", "strategy"})
+_MEASUREMENT_TELEMETRY_KEYS = frozenset({"stageDurations"})
+_MEASUREMENT_FAIL_DIAGNOSTIC_KEYS = frozenset({"failureKind", "exitCode", "timeoutSeconds"})
 _MEASUREMENT_OK_REQUIRED_KEYS = frozenset({"n", "ok", "score", "parts", "log", "at", "tree"})
 _MEASUREMENT_OK_KEYS = (
-    _MEASUREMENT_OK_REQUIRED_KEYS | frozenset({"samples", "cost"}) | _MEASUREMENT_RESEARCH_KEYS
+    _MEASUREMENT_OK_REQUIRED_KEYS
+    | frozenset({"samples", "cost"})
+    | _MEASUREMENT_RESEARCH_KEYS
+    | _MEASUREMENT_TELEMETRY_KEYS
 )
 _MEASUREMENT_FAIL_REQUIRED_KEYS = frozenset({"n", "ok", "error", "parts", "log", "at", "tree"})
 _MEASUREMENT_FAIL_KEYS = (
-    _MEASUREMENT_FAIL_REQUIRED_KEYS | frozenset({"cost"}) | _MEASUREMENT_RESEARCH_KEYS
+    _MEASUREMENT_FAIL_REQUIRED_KEYS
+    | frozenset({"cost"})
+    | _MEASUREMENT_RESEARCH_KEYS
+    | _MEASUREMENT_TELEMETRY_KEYS
+    | _MEASUREMENT_FAIL_DIAGNOSTIC_KEYS
 )
 _BEST_KEYS = frozenset({"n", "score", "tree", "at"})
 _MAX_COMMAND_LEN = 400
 _MAX_PARTS = 100
+_MAX_STAGE_DURATIONS = 20
 _MAX_PATH_GLOBS = 50
 _MAX_CONSTRAINTS = 50
 _MAX_HYPOTHESIS_LEN = 500
@@ -150,6 +192,10 @@ class Measurement:
     constraints: dict[str, bool] | None = None
     hypothesis: str | None = None
     strategy: MeasurementStrategy | None = None
+    failure_kind: MeasurementFailureKind | None = None
+    stage_durations: dict[str, float] | None = None
+    exit_code: int | None = None
+    timeout_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -164,6 +210,12 @@ class Measurement:
             payload["score"] = self.score
         else:
             payload["error"] = self.error
+            if self.failure_kind is not None:
+                payload["failureKind"] = self.failure_kind
+            if self.exit_code is not None:
+                payload["exitCode"] = self.exit_code
+            if self.timeout_seconds is not None:
+                payload["timeoutSeconds"] = self.timeout_seconds
         if self.samples is not None:
             payload["samples"] = list(self.samples)
         if self.cost is not None:
@@ -176,6 +228,10 @@ class Measurement:
             payload["hypothesis"] = self.hypothesis
         if self.strategy is not None:
             payload["strategy"] = self.strategy
+        if self.stage_durations:
+            payload["stageDurations"] = {
+                str(k): round(float(v), 2) for k, v in self.stage_durations.items()
+            }
         return payload
 
 
@@ -761,6 +817,32 @@ def _strategy(value: Any, *, label: str) -> MeasurementStrategy:
     return value  # type: ignore[return-value]
 
 
+def _failure_kind(value: Any, *, label: str) -> MeasurementFailureKind:
+    if not isinstance(value, str) or value not in _FAILURE_KINDS:
+        allowed = ", ".join(sorted(_FAILURE_KINDS))
+        raise ObjectivesCorruptError(f"{label} must be one of: {allowed}")
+    return value  # type: ignore[return-value]
+
+
+def _stage_durations(value: Any, *, label: str) -> dict[str, float]:
+    if not isinstance(value, dict) or not value:
+        raise ObjectivesCorruptError(f"{label} must be a non-empty object of finite numbers >= 0")
+    if len(value) > _MAX_STAGE_DURATIONS:
+        raise ObjectivesCorruptError(f"{label} has more than {_MAX_STAGE_DURATIONS} keys")
+    out: dict[str, float] = {}
+    for key, raw in value.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ObjectivesCorruptError(f"{label} keys must be non-empty strings")
+        out[key] = _non_negative_finite_number(raw, label=f"{label}[{key!r}]")
+    return out
+
+
+def _exit_code(value: Any, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ObjectivesCorruptError(f"{label} must be an integer")
+    return value
+
+
 def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
     label = f"tag {tag!r} measurements[{index}]"
     if not isinstance(data, dict):
@@ -789,6 +871,10 @@ def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
     constraints: dict[str, bool] | None = None
     hypothesis: str | None = None
     strategy: MeasurementStrategy | None = None
+    failure_kind: MeasurementFailureKind | None = None
+    stage_durations: dict[str, float] | None = None
+    exit_code: int | None = None
+    timeout_seconds: float | None = None
     if ok:
         score = _finite_number(data.get("score"), label=f"{label}.score")
         if "samples" in data:
@@ -798,6 +884,14 @@ def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
         if not isinstance(error_raw, str) or not error_raw.strip() or "\n" in error_raw:
             raise ObjectivesCorruptError(f"{label}.error must be a non-empty string")
         error = error_raw
+        if "failureKind" in data:
+            failure_kind = _failure_kind(data.get("failureKind"), label=f"{label}.failureKind")
+        if "exitCode" in data:
+            exit_code = _exit_code(data.get("exitCode"), label=f"{label}.exitCode")
+        if "timeoutSeconds" in data:
+            timeout_seconds = _positive_finite_number(
+                data.get("timeoutSeconds"), label=f"{label}.timeoutSeconds"
+            )
     if "cost" in data:
         cost = _non_negative_finite_number(data.get("cost"), label=f"{label}.cost")
     if "valid" in data:
@@ -811,6 +905,10 @@ def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
         hypothesis = _hypothesis(data.get("hypothesis"), label=f"{label}.hypothesis")
     if "strategy" in data:
         strategy = _strategy(data.get("strategy"), label=f"{label}.strategy")
+    if "stageDurations" in data:
+        stage_durations = _stage_durations(
+            data.get("stageDurations"), label=f"{label}.stageDurations"
+        )
     return Measurement(
         n=n,
         ok=ok,
@@ -826,6 +924,10 @@ def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
         constraints=constraints,
         hypothesis=hypothesis,
         strategy=strategy,
+        failure_kind=failure_kind,
+        stage_durations=stage_durations,
+        exit_code=exit_code,
+        timeout_seconds=timeout_seconds,
     )
 
 

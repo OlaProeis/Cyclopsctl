@@ -17,6 +17,10 @@ Unphased tags and `run --dry-run` skip this path. Dry-run never starts gate comm
 
 A pass or an applied patch is what refreshes the handover. Waiting and failed stops also rewrite it so the Task ID 0 text names the gate.
 
+## Dynamic task-budget expansion on replan
+
+When an `applied` gate replan or stuck replan adds new tasks (`len(outcome.added_ids) > 0`), `_expand_task_budget` in `loop.py` automatically expands the run's task budget (`tasks_remaining`, `RunLoopResult.added_tasks`, and the attempt safety cap) by the number of newly added tasks, emits a stderr notice, and notifies the live TUI (`on_tasks_added` / `set_total_cycles`). This ensures a `--cycles N` / `--tasks N` run that originally matched the queue size does not stop short because a replan inserted follow-up work. Desk runs also record `tasks_added` and `cycles_requested` in `desk_run.py` / `desk.py`.
+
 After a task cycle, `write_next_handover` may return no next task while a gate still holds later phases. `_run_single_cycle` skips `_raise_if_queue_blocked` when `load_phase_queue_hold` is non-null so the next resolve can run gate evaluation or replan instead of failing mid-run (`tests/test_phase_acceptance_unattended.py`).
 
 The loop allows at most 32 of these non-cycle steps per run, then stops with `phase_stop` `error` so a replan that never settles cannot spin.

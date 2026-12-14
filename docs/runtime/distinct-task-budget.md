@@ -34,6 +34,8 @@ the loop exits cleanly with `RunLoopResult.phase_stop = "attempt_limit"`, `phase
 |-------|---------|
 | `completed_tasks` | Distinct task ids that consumed the budget this run |
 | `completed_cycles` | Same value as `completed_tasks` (backward compatibility) |
+| `added_tasks` | Extra distinct-task budget slots automatically added by gate/stuck replans during this run |
+| `remaining_runnable_task_ids` | Tuple of runnable pending task ids still left in the queue when the loop ends on a non-empty budget cap (non-dry-run) |
 | `reopen_attempts` | Path-breach reopen turns in this run |
 | `recovery_attempts` | Recovery-agent turns (when loop hooks record them) |
 

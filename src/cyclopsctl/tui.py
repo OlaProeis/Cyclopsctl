@@ -694,6 +694,11 @@ class RunDashboardState:
                 clean_main_completed_cycles=int(self.clean_main_completed_cycles),
             )
 
+    def set_total_cycles(self, total_cycles: int) -> None:
+        """Update the displayed task budget (e.g. after a replan adds tasks)."""
+        with self._lock:
+            self.total_cycles = int(total_cycles)
+
     def begin_clean_main(
         self,
         cycle_number: int,

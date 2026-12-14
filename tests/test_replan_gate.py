@@ -215,6 +215,61 @@ def test_valid_patch_applies_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "phases" in facts
 
 
+def test_valid_patch_exposes_added_and_deferred_ids(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write_queue(root)
+    add_patch = json.dumps(
+        {
+            "summary": "add two follow-up tasks",
+            "ops": [
+                {
+                    "op": "add",
+                    "ref": "extra-1",
+                    "task": {
+                        "title": "Extra 1",
+                        "description": "first extra",
+                        "details": "details",
+                        "testStrategy": "pytest",
+                        "priority": "medium",
+                        "dependencies": [],
+                        "modelTier": "low",
+                    },
+                    "reason": "needed after orient",
+                },
+                {
+                    "op": "add",
+                    "ref": "extra-2",
+                    "task": {
+                        "title": "Extra 2",
+                        "description": "second extra",
+                        "details": "details",
+                        "testStrategy": "pytest",
+                        "priority": "medium",
+                        "dependencies": ["extra-1"],
+                        "modelTier": "low",
+                    },
+                    "reason": "needed after extra-1",
+                },
+            ],
+        }
+    )
+    create_agent, send_fn, _agents, _prompts, _models, _runs = _scripted_agent([add_patch])
+
+    result = run_pending_gate_replan(
+        root,
+        tag=TAG,
+        phases=_settings(),
+        budget=_budget(),
+        create_agent=create_agent,
+        send_fn=send_fn,
+    )
+
+    assert result.ran is True
+    assert result.outcome == "applied"
+    assert result.added_ids == (4, 5)
+    assert result.deferred_ids == ()
+
+
 def test_double_reject_records_rejected_and_continues(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     _write_queue(root)

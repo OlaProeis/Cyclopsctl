@@ -275,3 +275,27 @@ def test_run_command_prints_task_based_banner(
     err = capsys.readouterr().err
     assert f"Completed 3 task(s) at {tmp_path}." in err
     assert "(1 reopen(s), 2 recovery attempt(s))" in err
+
+
+def test_completion_banner_partial_when_runnable_tasks_remain(tmp_path: Path) -> None:
+    result = RunLoopResult(
+        completed_cycles=16,
+        completed_tasks=16,
+        remaining_runnable_task_ids=(15, 16),
+    )
+    line = format_post_run_completion_message(result, tmp_path)
+    assert (
+        line
+        == f"PARTIAL: Completed 16 task(s) at {tmp_path} — "
+        "2 runnable task(s) remain (#15, #16)."
+    )
+
+    many = RunLoopResult(
+        completed_cycles=2,
+        completed_tasks=2,
+        remaining_runnable_task_ids=tuple(range(3, 15)),
+    )
+    many_line = format_post_run_completion_message(many, tmp_path)
+    assert "PARTIAL: Completed 2 task(s)" in many_line
+    assert "12 runnable task(s) remain" in many_line
+    assert "+2 more" in many_line

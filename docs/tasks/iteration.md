@@ -83,6 +83,7 @@ After each saved measurement, the **first** matching rule sets `status=done` and
 | `plateau` | Enough successful non-improving scores in a row ≥ `plateau` (failures skipped) |
 | `deadline` | Wall-clock deadline reached |
 | `planner` | Two planner replies in a row added no valid tasks (“barren”) |
+| `baseline_timeout` | Attempt 0 baseline `check` or `screen` still timed out after automatic timeout calibration escalation (`status=stopped`, no `maxFailures` burned) |
 
 Precedence among automatic rules on each saved measurement is **attempts** → **failures** → **target** → **budget** → **plateau** → **deadline** (`matching_stop_reason` in `iteration_objectives.py`). Full streak math: `docs/tasks/iteration-stop-rules.md`.
 
@@ -96,7 +97,7 @@ Optional fields on the tag objective (from PRD parse JSON and `[iteration]` defa
 |-------|------|
 | **protectedPaths** / `protected_paths` | POSIX globs for assets that must not change between measure steps. On attempt ≥ 1, measure pre-checks the worktree against `best.tree` (or `baseline_tree` when no best yet); violations skip check, screen, and measure with `protected path modified:`. Not checked on the first measurement (`n == 0`). Detail: `docs/tasks/iteration-measure-stages.md`, `docs/tasks/iteration-protected-paths.md`. |
 | **preservePaths** / `preserve_paths` | Globs kept across winning-tree restore and iteration commits; excluded from planner diffstat code counts (footer lists preserved artifact touches). Baseline tree snapshot at first measure omits these paths. |
-| **checkTimeoutSeconds** / **screenTimeoutSeconds** | Per-stage wall clocks for check and screen only. Fallback: matching `[iteration]` keys, then `measure_timeout_seconds`. Measure and confirm-on-win reruns always use `measure_timeout_seconds`. |
+| **checkTimeoutSeconds** / **screenTimeoutSeconds** | Per-stage wall clocks for check and screen only. Fallback: matching `[iteration]` keys, then `measure_timeout_seconds`. On Attempt 0 (baseline), a check/screen timeout below `measure_timeout_seconds` is probed once at an escalated timeout (`min(ceiling, max(3×, +60s))`); if the probe passes, the stage timeout is calibrated to `ceil(T_base × 1.5)` and saved without consuming `maxFailures`, and if it still times out the loop stops with `stopped` / `baseline_timeout`. Measure and confirm-on-win reruns always use `measure_timeout_seconds`. |
 | **pivotAfter** / `pivot_after` | Plateau streak at which the planner prompt injects a stagnation-pivot section (`iteration-plan-hypothesis.md`). Should be `< plateau`. |
 | **domain** | `default`, `research`, or `lean` — selects bundled planner domain guidance (`iteration-domain-prompts.md`) and implementation handover snippets. |
 
@@ -122,7 +123,7 @@ cyclopsctl lean measure [--project-root PATH] [--lean-dir REL] ...
 
 | Command | Purpose |
 |---------|---------|
-| `iterate status` | Objective, caps, plateau/failure streaks, winning score, **Winning ref** when git has `refs/cyclopsctl/best/<tag>`; plain mode may show domain, path lists, pivot, and latest validity |
+| `iterate status` | Objective, caps, plateau/failure streaks, winning score, **Winning ref** when git has `refs/cyclopsctl/best/<tag>`; plain mode may show domain, path lists, pivot, configured/calibrated check/screen timeouts, latest failure kind, and latest validity |
 | `iterate stop` | Confirm (or `--yes` on non-TTY), refuse while a run or agent session is active, defer attempt tasks, save `stopped`/`operator`, restore from `best.tree` when set |
 | `lean check` / `lean measure` | Lake build, cheat scan, axiom audit (check), and progress JSON (measure) — see `docs/cli/lean-cli.md` |
 

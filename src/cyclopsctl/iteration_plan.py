@@ -244,6 +244,10 @@ def format_score_series(measurements: Sequence[Measurement]) -> str:
             entry["score"] = item.score
         else:
             entry["error"] = item.error
+            if item.failure_kind is not None:
+                entry["failure_kind"] = item.failure_kind
+        if item.stage_durations:
+            entry["stage_durations"] = dict(item.stage_durations)
         series.append(entry)
     return json.dumps(series, indent=2, ensure_ascii=False)
 
@@ -287,6 +291,11 @@ def append_iteration_ledger(
     constraints: Mapping[str, bool] | None = None,
     hypothesis: str | None = None,
     strategy: str | None = None,
+    failure_kind: str | None = None,
+    stage_durations: Mapping[str, float] | None = None,
+    exit_code: int | None = None,
+    timeout_seconds: float | None = None,
+    notes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Append one compact experiment-ledger line for the planner."""
     ts = timestamp or datetime.now(timezone.utc)
@@ -313,6 +322,19 @@ def append_iteration_ledger(
         record["hypothesis"] = cleaned_hypothesis
     if strategy:
         record["strategy"] = strategy
+    if failure_kind and failure_kind.strip():
+        record["failure_kind"] = failure_kind.strip()
+    if stage_durations:
+        record["stage_durations"] = {
+            str(k): round(float(v), 2) for k, v in stage_durations.items()
+        }
+    if exit_code is not None and not isinstance(exit_code, bool):
+        record["exit_code"] = int(exit_code)
+    if timeout_seconds is not None and not isinstance(timeout_seconds, bool):
+        record["timeout_seconds"] = float(timeout_seconds)
+    cleaned_notes = [note.strip() for note in (notes or ()) if isinstance(note, str) and note.strip()]
+    if cleaned_notes:
+        record["notes"] = cleaned_notes
 
     path = ledger_path or resolve_iteration_ledger_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -435,6 +457,14 @@ def format_experiment_ledger(
             row["score"] = item.score
         else:
             row["error"] = item.error
+            if item.failure_kind is not None:
+                row["failure_kind"] = item.failure_kind
+            if item.exit_code is not None:
+                row["exit_code"] = item.exit_code
+            if item.timeout_seconds is not None:
+                row["timeout_seconds"] = item.timeout_seconds
+        if item.stage_durations:
+            row["stage_durations"] = dict(item.stage_durations)
         if item.parts:
             row["parts"] = dict(item.parts)
         if attempt_num is not None:
@@ -446,6 +476,11 @@ def format_experiment_ledger(
         diffstat_text = meta.get("diffstat")
         if isinstance(diffstat_text, str) and diffstat_text.strip():
             row["diffstat"] = diffstat_text.strip()
+        meta_notes = meta.get("notes")
+        if isinstance(meta_notes, list):
+            cleaned_meta_notes = [n.strip() for n in meta_notes if isinstance(n, str) and n.strip()]
+            if cleaned_meta_notes:
+                row["notes"] = cleaned_meta_notes
         if not item.valid:
             row["valid"] = False
         if item.constraints:
@@ -500,6 +535,7 @@ def build_iteration_planner_prompt(
             "MEASURE_LOG_TAIL": log_tail,
             "TASK_SUMMARIES_JSON": task_summaries_json.strip() or "[]",
             "MAX_NEW_TASKS": str(max(1, int(max_new_tasks))),
+            "TIMEOUT_DIAGNOSTIC_SECTION": _timeout_diagnostic_section(objective),
             "STAGNATION_PIVOT_SECTION": _stagnation_pivot_section(objective),
             "DOMAIN_GUIDANCE": _domain_guidance(objective),
         },
@@ -1387,6 +1423,60 @@ def _git(
         )
     except OSError as exc:
         return subprocess.CompletedProcess(args, 127, "", str(exc))
+
+
+def _timeout_diagnostic_section(objective: IterationObjective | None) -> str:
+    if objective is None or not objective.measurements:
+        return ""
+    latest = objective.measurements[-1]
+    if latest.ok or latest.failure_kind not in (
+        "check_timeout",
+        "screen_timeout",
+        "measure_timeout",
+    ):
+        return ""
+    stage = latest.failure_kind.split("_", 1)[0]
+    command = (
+        objective.check
+        if stage == "check"
+        else objective.screen
+        if stage == "screen"
+        else objective.measure
+    )
+    elapsed = (
+        f"{latest.stage_durations[stage]:.2f}s"
+        if latest.stage_durations and stage in latest.stage_durations
+        else "unknown"
+    )
+    budget = (
+        f"{latest.timeout_seconds:g}s"
+        if latest.timeout_seconds is not None
+        else "configured timeout"
+    )
+    lines = [
+        "## Timeout diagnostics",
+        "",
+        f"The latest attempt (n={latest.n}) failed with `{latest.failure_kind}` "
+        f"(not a test assertion failure): `{stage}` ran for {elapsed} and hit the "
+        f"{budget} timeout (`{command or stage}`).",
+    ]
+    recent_timings = [
+        f"n={item.n}: {item.stage_durations[stage]:.2f}s"
+        f"{' (timed out)' if (not item.ok and item.failure_kind == latest.failure_kind) else ''}"
+        for item in objective.measurements[-5:]
+        if item.stage_durations and stage in item.stage_durations
+    ]
+    if recent_timings:
+        lines.append(f"Recent `{stage}` wall times: {', '.join(recent_timings)}.")
+    if objective.protected_paths:
+        lines.append(
+            "Protected paths (`"
+            + "`, `".join(objective.protected_paths)
+            + "`) cannot be edited; optimize non-protected hot paths called by the "
+            f"`{stage}` command rather than modifying protected files."
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _stagnation_pivot_section(objective: IterationObjective | None) -> str:

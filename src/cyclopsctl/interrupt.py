@@ -24,6 +24,7 @@ class DeskRunResultContext:
     run_id: str | None = None
     cycles_finished: int = 0
     cycles_requested: int = 0
+    tasks_added: int = 0
     tag: str = ""
     task_id: int | None = None
 
@@ -37,6 +38,7 @@ def set_desk_run_result_context(
     run_id: str | None,
     cycles_finished: int = 0,
     cycles_requested: int = 0,
+    tasks_added: int = 0,
     tag: str = "",
     task_id: int | None = None,
 ) -> None:
@@ -47,6 +49,7 @@ def set_desk_run_result_context(
         run_id=run_id,
         cycles_finished=cycles_finished,
         cycles_requested=cycles_requested,
+        tasks_added=tasks_added,
         tag=tag,
         task_id=task_id,
     )
@@ -61,6 +64,8 @@ def clear_desk_run_result_context() -> None:
 def update_desk_run_result_context(
     *,
     cycles_finished: int | None = None,
+    cycles_requested: int | None = None,
+    tasks_added: int | None = None,
     task_id: int | None = None,
 ) -> None:
     """Update live progress on the active desk result context, if set."""
@@ -68,6 +73,10 @@ def update_desk_run_result_context(
         return
     if cycles_finished is not None:
         _desk_result_context.cycles_finished = int(cycles_finished)
+    if cycles_requested is not None:
+        _desk_result_context.cycles_requested = int(cycles_requested)
+    if tasks_added is not None:
+        _desk_result_context.tasks_added = int(tasks_added)
     if task_id is not None:
         _desk_result_context.task_id = int(task_id)
 
@@ -84,6 +93,9 @@ def _write_desk_stopped_before_cleanup() -> None:
     try:
         from cyclopsctl.desk_run import write_result_once
 
+        extra: dict[str, int] = {}
+        if ctx.tasks_added > 0:
+            extra["tasks_added"] = ctx.tasks_added
         write_result_once(
             ctx.desk_dir,
             ctx.run_id,
@@ -95,6 +107,7 @@ def _write_desk_stopped_before_cleanup() -> None:
             ctx.task_id,
             "",
             "",
+            **extra,
         )
     except Exception:
         pass

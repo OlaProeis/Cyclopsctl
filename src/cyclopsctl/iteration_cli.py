@@ -165,6 +165,17 @@ def format_iterate_status_plain(
         lines.append(f"Preserve paths: {count} pattern(s)")
     if objective.pivot_after is not None:
         lines.append(f"Pivot after: {objective.pivot_after}")
+    if objective.check_timeout_seconds is not None:
+        lines.append(f"Check timeout: {objective.check_timeout_seconds}s")
+    if objective.screen_timeout_seconds is not None:
+        lines.append(f"Screen timeout: {objective.screen_timeout_seconds}s")
+    if objective.measurements and not objective.measurements[-1].ok:
+        latest_fail = objective.measurements[-1]
+        if latest_fail.failure_kind is not None:
+            detail = latest_fail.failure_kind
+            if latest_fail.timeout_seconds is not None:
+                detail += f" ({latest_fail.timeout_seconds:g}s)"
+            lines.append(f"Latest failure: {detail}")
     latest_ok = _latest_ok_measurement(objective.measurements)
     if latest_ok is not None and not latest_ok.valid:
         failed = _failed_constraint_names(latest_ok.constraints)

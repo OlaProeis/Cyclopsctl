@@ -406,3 +406,247 @@ def test_failed_gate_keeps_its_exit_and_lists_held_tasks(
     output = capsys.readouterr().out
     assert "task 1 needs the repository in the cloud" in output
     assert "commit and push, then run again" in output
+
+
+def test_gate_replan_added_tasks_expand_task_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When gate replan inserts new tasks, the run budget grows so all tasks finish."""
+    root = tmp_path / "repo"
+    _seed_repo(root)
+    _write_phases(root, replan=True, mechanical=None)
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 1,
+                "title": "Orient task",
+                "status": "pending",
+                "dependencies": [],
+                "phase": "orient",
+                "modelTier": "low",
+            },
+            {
+                "id": 2,
+                "title": "Calibrate task A",
+                "status": "pending",
+                "dependencies": [],
+                "phase": "calibrate",
+                "modelTier": "low",
+            },
+            {
+                "id": 3,
+                "title": "Calibrate task B",
+                "status": "pending",
+                "dependencies": [],
+                "phase": "calibrate",
+                "modelTier": "low",
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+
+    def _replan(project_root: Path, *, tag: str, **_kwargs):
+        tasks_path = project_root / ".cyclopsctl" / "tasks" / "tasks.json"
+        tasks = load_tag_tasks(tasks_path, tag=tag)
+        tasks.extend(
+            [
+                {
+                    "id": 4,
+                    "title": "Inserted calibrate C",
+                    "status": "pending",
+                    "dependencies": [],
+                    "phase": "calibrate",
+                    "modelTier": "low",
+                },
+                {
+                    "id": 5,
+                    "title": "Inserted calibrate D",
+                    "status": "pending",
+                    "dependencies": [],
+                    "phase": "calibrate",
+                    "modelTier": "low",
+                },
+            ]
+        )
+        save_tag_tasks(tasks_path, tasks, tag=tag, merge=False)
+        state_path = resolve_phase_state_path(project_root)
+        state = load_phase_state(state_path, tag)
+        state.gates["G0"].replan = "applied"
+        save_phase_state(state_path, state)
+        return GateReplanResult(
+            ran=True,
+            outcome="applied",
+            gate_id="G0",
+            finished_phase="orient",
+            target_phase="calibrate",
+            attempts=1,
+            added_ids=(4, 5),
+        )
+
+    monkeypatch.setattr("cyclopsctl.phases.replan_gate.run_pending_gate_replan", _replan)
+
+    # Launched with exact initial task count (3); gate replan inserts 2 more -> all 5 finish.
+    result = run_cycles(
+        _config(root, cycles=3),
+        router=_router(),
+        session_factory=_session_factory(root),
+    )
+
+    assert result.added_tasks == 2
+    assert result.completed_tasks == 5
+    assert result.completed_cycles == 5
+    assert [outcome.task_id for outcome in result.outcomes] == [1, 2, 3, 4, 5]
+    stored = load_tag_tasks(root / ".cyclopsctl" / "tasks" / "tasks.json", tag="master")
+    assert all(task["status"] == "done" for task in stored)
+
+
+def test_pending_gate_replan_added_tasks_expand_task_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-existing pending gate replan that inserts tasks also expands the budget."""
+    root = tmp_path / "repo"
+    _seed_repo(root)
+    _write_phases(root, replan=True, mechanical=None)
+    _seed_tasks(root)  # task 1 done, task 2 pending
+    save_phase_state(
+        resolve_phase_state_path(root),
+        PhaseTagState(
+            tag="master",
+            gates={"G0": GateRuntimeState(state="passed", replan="pending")},
+        ),
+        merge=False,
+    )
+
+    def _replan(project_root: Path, *, tag: str, **_kwargs):
+        tasks_path = project_root / ".cyclopsctl" / "tasks" / "tasks.json"
+        tasks = load_tag_tasks(tasks_path, tag=tag)
+        tasks.append(
+            {
+                "id": 3,
+                "title": "Inserted calibrate follow-up",
+                "status": "pending",
+                "dependencies": [],
+                "phase": "calibrate",
+                "modelTier": "low",
+            }
+        )
+        save_tag_tasks(tasks_path, tasks, tag=tag, merge=False)
+        state_path = resolve_phase_state_path(project_root)
+        state = load_phase_state(state_path, tag)
+        state.gates["G0"].replan = "applied"
+        save_phase_state(state_path, state)
+        return GateReplanResult(
+            ran=True,
+            outcome="applied",
+            gate_id="G0",
+            finished_phase="orient",
+            target_phase="calibrate",
+            attempts=1,
+            added_ids=(3,),
+        )
+
+    monkeypatch.setattr("cyclopsctl.phases.replan_gate.run_pending_gate_replan", _replan)
+
+    result = run_cycles(
+        _config(root, cycles=1),
+        router=_router(),
+        session_factory=_session_factory(root),
+    )
+
+    assert result.added_tasks == 1
+    assert result.completed_tasks == 2
+    assert [outcome.task_id for outcome in result.outcomes] == [2, 3]
+
+
+def test_stuck_replan_added_tasks_expand_task_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When stuck replan inserts an unblocking task, the task budget grows to include it."""
+    from cyclopsctl.phases.replan_stuck import StuckReplanResult
+
+    root = tmp_path / "repo"
+    _seed_repo(root)
+    _write_phases(root, replan=False, mechanical=None)
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 1,
+                "title": "Orient done",
+                "status": "done",
+                "dependencies": [],
+                "phase": "orient",
+                "modelTier": "low",
+            },
+            {
+                "id": 2,
+                "title": "Blocked calibrate task",
+                "status": "pending",
+                "dependencies": [99],
+                "phase": "calibrate",
+                "modelTier": "low",
+            },
+            {
+                "id": 99,
+                "title": "Deferred blocker",
+                "status": "deferred",
+                "dependencies": [],
+                "phase": "calibrate",
+                "modelTier": "low",
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    save_phase_state(
+        resolve_phase_state_path(root),
+        PhaseTagState(
+            tag="master",
+            gates={"G0": GateRuntimeState(state="passed", replan=None)},
+        ),
+        merge=False,
+    )
+
+    def _stuck(project_root: Path, *, tag: str, **_kwargs):
+        tasks_path = project_root / ".cyclopsctl" / "tasks" / "tasks.json"
+        tasks = load_tag_tasks(tasks_path, tag=tag)
+        for task in tasks:
+            if task["id"] == 2:
+                task["dependencies"] = [100]
+        tasks.append(
+            {
+                "id": 100,
+                "title": "Unblocking prerequisite",
+                "status": "pending",
+                "dependencies": [],
+                "phase": "calibrate",
+                "modelTier": "low",
+            }
+        )
+        save_tag_tasks(tasks_path, tasks, tag=tag, merge=False)
+        return StuckReplanResult(
+            ran=True,
+            stopped=False,
+            reason=None,
+            phase="calibrate",
+            outcome="applied",
+            attempts=1,
+            stuck_replans=1,
+            pending_task_id=2,
+            added_ids=(100,),
+        )
+
+    monkeypatch.setattr("cyclopsctl.phases.replan_stuck.run_stuck_replan", _stuck)
+
+    # Launched with 1 pending task; stuck replan adds task 100 -> both 100 and 2 complete.
+    result = run_cycles(
+        _config(root, cycles=1),
+        router=_router(),
+        session_factory=_session_factory(root),
+    )
+
+    assert result.added_tasks == 1
+    assert result.completed_tasks == 2
+    assert [outcome.task_id for outcome in result.outcomes] == [100, 2]

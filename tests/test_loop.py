@@ -1370,7 +1370,7 @@ def test_run_cycles_captures_queue_snapshot_from_list_pending(
         return _pending_tasks(8, 9, 10)
 
     with caplog.at_level(logging.INFO, logger="cyclopsctl.cycle"):
-        run_cycles(
+        result = run_cycles(
             cfg,
             get_next_task_fn=scripted_next_task(8, 9),
             list_pending_tasks_fn=list_pending,
@@ -1378,7 +1378,9 @@ def test_run_cycles_captures_queue_snapshot_from_list_pending(
             session_factory=_make_session_factory(project_tree, on_update=on_update),
         )
 
-    assert len(list_calls) == 1
+    # Once for the cycle queue snapshot and once for post-run remaining runnable IDs.
+    assert len(list_calls) == 2
+    assert result.remaining_runnable_task_ids == (8, 9, 10)
     assert "Queue: [●8] [9] [10] (3 pending)" in caplog.text
 
 

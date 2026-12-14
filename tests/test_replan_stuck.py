@@ -209,6 +209,45 @@ def test_deferred_dependency_unblocks_in_the_same_run(tmp_path: Path) -> None:
     assert lines[0]["outcome"] == "applied"
 
 
+def test_stuck_replan_exposes_added_ids(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _write_queue(root, _blocked_ship())
+    add_patch = json.dumps(
+        {
+            "summary": "add replacement task and rewire dep",
+            "ops": [
+                {
+                    "op": "add",
+                    "ref": "unblock",
+                    "task": {
+                        "title": "Replacement blocker",
+                        "description": "unblock task 2",
+                        "details": "details",
+                        "testStrategy": "pytest",
+                        "priority": "high",
+                        "dependencies": [],
+                        "modelTier": "medium",
+                    },
+                    "reason": "replace deferred dep",
+                },
+                {
+                    "op": "edit",
+                    "id": "2",
+                    "set": {"dependencies": ["unblock"]},
+                    "reason": "depend on replacement",
+                },
+            ],
+        }
+    )
+
+    result = _run(root, [add_patch])
+
+    assert result.ran is True
+    assert result.outcome == "applied"
+    assert result.added_ids == (3,)
+    assert result.deferred_ids == ()
+
+
 def test_three_empty_patches_then_stuck_cap(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     _write_queue(root, _blocked_ship())

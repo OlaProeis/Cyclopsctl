@@ -25,7 +25,7 @@ Each tag entry (`IterationObjective`):
 | `maxFailures` | `max_failures` | Required integer `>= 1` (omitting it is invalid) |
 | `deadline` | `deadline` | `null` or an ISO-8601 instant with a timezone (`Z` accepted) |
 | `status` | `status` | `pending`, `running`, `done`, or `stopped` |
-| `reason` | `reason` | Required terminal reason when status is `done` or `stopped` (`attempts`, `failures`, `target`, `budget`, `plateau`, `deadline`, `planner`, `operator`); must be `null` otherwise |
+| `reason` | `reason` | Required terminal reason when status is `done` or `stopped` (`attempts`, `failures`, `target`, `budget`, `plateau`, `deadline`, `planner`, `operator`, `baseline_timeout`); must be `null` otherwise |
 | `barrenPlans` | `barren_plans` | Integer `>= 0` |
 | `measurements` | `measurements` | List; index must equal `n` |
 | `best` | `best` | `null` or `{n, score, tree, at}` |
@@ -53,6 +53,10 @@ Unknown keys on the document or an objective are rejected. Optional objective ke
 - `constraints`: optional non-empty `str -> bool` object (max 50 keys, omitted when `None`).
 - `hypothesis`: optional non-empty string of at most 500 characters (omitted when `None`).
 - `strategy`: optional `"exploit"`, `"explore"`, `"falsify"`, or `"formalize"` (omitted when `None`).
+- `stageDurations`: optional non-empty object mapping stage names (e.g. `check`, `screen`, `measure`, `confirm`) to finite wall-clock seconds `>= 0` (max 20 keys; allowed on both `ok: true` and `ok: false`, omitted when `None`).
+- `failureKind`: optional on `ok: false` only (omitted when `None`); one of `check_timeout`, `check_nonzero`, `check_launch_error`, `screen_timeout`, `screen_nonzero`, `screen_launch_error`, `measure_timeout`, `measure_nonzero`, `measure_launch_error`, `no_score`, `protected_path`, `confirm_failed`.
+- `exitCode`: optional integer on `ok: false` only (omitted when `None`).
+- `timeoutSeconds`: optional finite number `> 0` on `ok: false` only (omitted when `None`).
 
 ### Improvement and cost helpers
 

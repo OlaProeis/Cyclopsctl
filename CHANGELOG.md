@@ -6,6 +6,15 @@ Newest entries first. The update phase appends one entry per completed task.
 
 ## [0.2.0] - 2026-12-14
 
+### Iteration baseline timeout calibration, failure taxonomy, and stage timing telemetry
+- Fixed `check` timeout classification in `iteration_measure.py` (`check timed out` / `check_timeout` instead of collapsing into `check failed`), added structured `failure_kind`, `stage_durations`, `exit_code`, and `timeout_seconds` across `Measurement` (`objectives.json`), `iteration.jsonl`, `iteration-ledger.jsonl`, and `cyclopsctl iterate status --format plain`.
+- Added Attempt 0 baseline timeout auto-calibration for `check` and `screen` (probes once up to `measure_timeout_seconds`, calibrates to `ceil(T_base * 1.5)` without consuming `maxFailures`, or stops with `status="stopped"`, `reason="baseline_timeout"` and an actionable runtime fact).
+- Added `{{TIMEOUT_DIAGNOSTIC_SECTION}}` to `iterate-prompt.md` so the planner sees elapsed time vs budget, recent wall times, and `protectedPaths` after timeout failures. See `docs/tasks/iteration-measure-stages.md`, `docs/tasks/iteration-advance.md`, and `docs/tasks/iteration-planner-prompt.md`.
+
+### Dynamic replan task-budget expansion and `PARTIAL:` completion banner
+- Expanded the run loop's distinct-task budget (`_expand_task_budget` / `RunLoopResult.added_tasks`) automatically when gate or stuck replans add tasks, propagating the updated total to the TUI and desk run metadata.
+- Populated `RunLoopResult.remaining_runnable_task_ids` at cycle-cap stops and updated `format_post_run_completion_message` to print `PARTIAL: Completed N task(s) ... — R runnable task(s) remain (#...)` when runnable tasks are still pending. See `docs/tasks/phase-loop.md`, `docs/runtime/distinct-task-budget.md`, and `docs/cli/run-task-budget-flags.md`.
+
 ### Task 17 — Document research iteration controls and Lean 4 CLI across docs/ and README.md
 - Expanded `docs/cli/lean-cli.md` (axiom audit, JSON contracts), research/Lean sections in `docs/tasks/iteration.md` and iteration config hubs, `README.md` links to the lean CLI; `tests/test_readme_docs.py` asserts README and `docs/index.md` cover `cyclopsctl lean check` / `measure`.
 

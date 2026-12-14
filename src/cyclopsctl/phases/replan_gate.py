@@ -84,6 +84,8 @@ class GateReplanResult:
     finished_phase: str | None
     target_phase: str | None
     attempts: int
+    added_ids: tuple[int, ...] = ()
+    deferred_ids: tuple[int, ...] = ()
 
     @property
     def continues(self) -> bool:
@@ -151,7 +153,7 @@ def run_pending_gate_replan(
     if first.outcome != "rejected":
         _store_replan_outcome(root, tag, pending.gate_id, first.outcome)
         _record_applied_fact(root, pending, first, source_attempt=1)
-        return _result(pending, first.outcome, attempts=1)
+        return _result(pending, first.outcome, attempts=1, applied=first.applied)
 
     repair = _repair_prompt(invalid_response=first.raw_patch, error_message=first.reason or "")
     second = _one_attempt(
@@ -178,7 +180,7 @@ def run_pending_gate_replan(
             second.reason,
             pending.target_phase,
         )
-    return _result(pending, second.outcome, attempts=2)
+    return _result(pending, second.outcome, attempts=2, applied=second.applied)
 
 
 def find_pending_gate_replan(project_root: Path, tag: str) -> PendingGateReplan | None:
@@ -435,6 +437,7 @@ def _result(
     outcome: GateReplanOutcomeName,
     *,
     attempts: int,
+    applied: AppliedReplan | None = None,
 ) -> GateReplanResult:
     return GateReplanResult(
         ran=True,
@@ -443,4 +446,6 @@ def _result(
         finished_phase=pending.finished_phase,
         target_phase=pending.target_phase,
         attempts=attempts,
+        added_ids=applied.added_ids if applied is not None else (),
+        deferred_ids=applied.deferred_ids if applied is not None else (),
     )

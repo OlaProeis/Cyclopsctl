@@ -1278,3 +1278,173 @@ def test_advance_iteration_measure_stop_skips_plan_log(tmp_path: Path) -> None:
     assert record["kind"] == "measure"
     assert record["outcome"] == "attempts"
     assert "rejection_reason" not in record
+
+
+def test_check_timeout_classified_distinctly_from_nonzero_on_attempt_1(tmp_path: Path) -> None:
+    from cyclopsctl.iteration_measure import (
+        CHECK_TIMED_OUT,
+        FAILURE_CHECK_NONZERO,
+        FAILURE_CHECK_TIMEOUT,
+    )
+
+    def timeout_runner(command: str, **_kwargs: object) -> VerificationResult:
+        return VerificationResult(
+            command=command,
+            exit_code=None,
+            duration_seconds=60.05,
+            log_path=tmp_path / "x.log",
+            output_tail="harness/tests/test_harness.py ...",
+            timed_out=True,
+        )
+
+    run_to = run_iteration_measure(
+        _pending_objective(
+            check="python -m pytest harness/tests/test_harness.py",
+            check_timeout_seconds=60,
+        ),
+        project_root=tmp_path,
+        n=1,
+        attempt_index=1,
+        config=IterationConfig(measure_timeout_seconds=600),
+        runner=timeout_runner,
+    )
+    assert run_to.error == CHECK_TIMED_OUT
+    assert run_to.failure_kind == FAILURE_CHECK_TIMEOUT
+    assert run_to.failed_timeout_seconds == 60.0
+    assert run_to.stage_durations == {"check": 60.05}
+    assert run_to.baseline_timed_out is False
+    rec_to = run_to.measurement_record(at=AT)
+    assert rec_to is not None
+    assert rec_to.failure_kind == "check_timeout"
+    assert rec_to.timeout_seconds == 60.0
+    assert rec_to.stage_durations == {"check": 60.05}
+
+    def nonzero_runner(command: str, **_kwargs: object) -> VerificationResult:
+        return VerificationResult(
+            command=command,
+            exit_code=2,
+            duration_seconds=3.4,
+            log_path=tmp_path / "x.log",
+            output_tail="FAILED test_invariant",
+            timed_out=False,
+        )
+
+    run_nz = run_iteration_measure(
+        _pending_objective(
+            check="python -m pytest harness/tests/test_harness.py",
+            check_timeout_seconds=60,
+        ),
+        project_root=tmp_path,
+        n=1,
+        attempt_index=1,
+        config=IterationConfig(measure_timeout_seconds=600),
+        runner=nonzero_runner,
+    )
+    assert run_nz.error == CHECK_FAILED
+    assert run_nz.failure_kind == FAILURE_CHECK_NONZERO
+    assert run_nz.failed_exit_code == 2
+    assert run_nz.failed_timeout_seconds is None
+    assert run_nz.stage_durations == {"check": 3.4}
+    rec_nz = run_nz.measurement_record(at=AT)
+    assert rec_nz is not None
+    assert rec_nz.failure_kind == "check_nonzero"
+    assert rec_nz.exit_code == 2
+
+
+def test_baseline_check_timeout_auto_calibrates_and_continues_to_measure(tmp_path: Path) -> None:
+    calls: list[tuple[str, float]] = []
+
+    def runner(command: str, **kwargs: object) -> VerificationResult:
+        timeout = float(kwargs["timeout_seconds"])  # type: ignore[arg-type]
+        calls.append((command, timeout))
+        if "pytest" in command and len(calls) == 1:
+            return VerificationResult(
+                command=command,
+                exit_code=None,
+                duration_seconds=60.0,
+                log_path=tmp_path / "x.log",
+                output_tail="harness/tests/test_harness.py ...",
+                timed_out=True,
+            )
+        if "pytest" in command:
+            return VerificationResult(
+                command=command,
+                exit_code=0,
+                duration_seconds=90.0,
+                log_path=tmp_path / "x.log",
+                output_tail="4 passed in 90.0s",
+            )
+        return VerificationResult(
+            command=command,
+            exit_code=0,
+            duration_seconds=12.5,
+            log_path=tmp_path / "x.log",
+            output_tail='{"score": 55.25}',
+        )
+
+    obj = _pending_objective(
+        check="python -m pytest harness/tests/test_harness.py",
+        check_timeout_seconds=60,
+    )
+    run = run_iteration_measure(
+        obj,
+        project_root=tmp_path,
+        n=0,
+        attempt_index=0,
+        config=IterationConfig(measure_timeout_seconds=600),
+        runner=runner,
+    )
+    assert calls == [
+        ("python -m pytest harness/tests/test_harness.py", 60.0),
+        ("python -m pytest harness/tests/test_harness.py", 180.0),
+        ("python score.py", 600.0),
+    ]
+    assert run.error is None
+    assert run.baseline_timed_out is False
+    assert obj.check_timeout_seconds == 135
+    assert len(run.timeout_calibrations) == 1
+    assert "60s -> 135s" in run.timeout_calibrations[0].note()
+    assert run.stage_durations == {"check": 90.0, "measure": 12.5}
+    record = run.measurement_record(at=AT)
+    assert record is not None
+    assert record.ok is True
+    assert record.score == 55.25
+    assert record.stage_durations == {"check": 90.0, "measure": 12.5}
+
+
+def test_baseline_check_timeout_sets_baseline_timed_out_when_probe_also_times_out(
+    tmp_path: Path,
+) -> None:
+    from cyclopsctl.iteration_measure import CHECK_TIMED_OUT, FAILURE_CHECK_TIMEOUT
+
+    timeouts_seen: list[float] = []
+
+    def runner(command: str, **kwargs: object) -> VerificationResult:
+        timeout = float(kwargs["timeout_seconds"])  # type: ignore[arg-type]
+        timeouts_seen.append(timeout)
+        return VerificationResult(
+            command=command,
+            exit_code=None,
+            duration_seconds=timeout,
+            log_path=tmp_path / "x.log",
+            output_tail="still stuck",
+            timed_out=True,
+        )
+
+    obj = _pending_objective(check="python -m pytest slow.py", check_timeout_seconds=60)
+    run = run_iteration_measure(
+        obj,
+        project_root=tmp_path,
+        n=0,
+        attempt_index=0,
+        config=IterationConfig(measure_timeout_seconds=600),
+        runner=runner,
+    )
+    assert timeouts_seen == [60.0, 180.0]
+    assert run.error == CHECK_TIMED_OUT
+    assert run.failure_kind == FAILURE_CHECK_TIMEOUT
+    assert run.baseline_timed_out is True
+    assert run.failed_timeout_seconds == 180.0
+    assert run.measure_ran is False
+    assert obj.check_timeout_seconds == 60
+

@@ -985,6 +985,14 @@ def _completed_task_count_for_banner(result: RunLoopResult) -> int:
     return result.completed_tasks or result.completed_cycles
 
 
+def _format_remaining_task_ids(task_ids: tuple[int, ...], *, limit: int = 10) -> str:
+    shown = [f"#{task_id}" for task_id in task_ids[:limit]]
+    extra = len(task_ids) - limit
+    if extra > 0:
+        shown.append(f"+{extra} more")
+    return ", ".join(shown)
+
+
 def format_post_run_completion_message(
     result: RunLoopResult,
     project_root: Path,
@@ -1002,6 +1010,14 @@ def format_post_run_completion_message(
         return (
             f"Task queue empty{tag_part}. "
             f"Completed {count} task(s) in this run at {project_root}."
+            f"{skipped_part}{stats}"
+        )
+    if result.remaining_runnable_task_ids:
+        remaining = len(result.remaining_runnable_task_ids)
+        ids_text = _format_remaining_task_ids(result.remaining_runnable_task_ids)
+        return (
+            f"PARTIAL: Completed {count} task(s) at {project_root} — "
+            f"{remaining} runnable task(s) remain ({ids_text})."
             f"{skipped_part}{stats}"
         )
     return f"Completed {count} task(s) at {project_root}.{skipped_part}{stats}"
@@ -1567,6 +1583,8 @@ def _record_outcome_report(
     *,
     exc: BaseException | None = None,
     cycles_finished: int | None = None,
+    cycles_requested: int | None = None,
+    tasks_added: int | None = None,
     task_id: int | None = None,
     internal_error_bundle: str = "",
     reason: str = "",
@@ -1577,6 +1595,18 @@ def _record_outcome_report(
         outcome_report.exception = exc  # type: ignore[attr-defined]
     if cycles_finished is not None:
         outcome_report.cycles_finished = int(cycles_finished)  # type: ignore[attr-defined]
+    if cycles_requested is None or tasks_added is None:
+        from cyclopsctl.interrupt import get_desk_run_result_context
+
+        ctx = get_desk_run_result_context()
+        if cycles_requested is None and ctx.tasks_added > 0 and ctx.cycles_requested > 0:
+            cycles_requested = int(ctx.cycles_requested)
+        if tasks_added is None and ctx.tasks_added > 0:
+            tasks_added = int(ctx.tasks_added)
+    if cycles_requested is not None:
+        outcome_report.cycles_requested = int(cycles_requested)  # type: ignore[attr-defined]
+    if tasks_added is not None and tasks_added > 0:
+        outcome_report.tasks_added = int(tasks_added)  # type: ignore[attr-defined]
     if task_id is not None:
         outcome_report.task_id = int(task_id)  # type: ignore[attr-defined]
     if internal_error_bundle:
@@ -1962,6 +1992,8 @@ def _execute_loaded_run(
         _record_outcome_report(
             outcome_report,
             cycles_finished=result.completed_cycles,
+            cycles_requested=int(config.cycles) + result.added_tasks,
+            tasks_added=result.added_tasks,
         )
         print_run_summary(
             result.outcomes,

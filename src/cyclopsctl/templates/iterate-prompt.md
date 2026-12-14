@@ -79,6 +79,8 @@ Id, title, status, and `attempt` when present — cyclopsctl does not send full 
 {{TASK_SUMMARIES_JSON}}
 ```
 
+{{TIMEOUT_DIAGNOSTIC_SECTION}}
+
 {{STAGNATION_PIVOT_SECTION}}
 
 {{DOMAIN_GUIDANCE}}

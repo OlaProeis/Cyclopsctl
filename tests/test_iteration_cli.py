@@ -608,3 +608,37 @@ def test_iterate_stop_terminal_objective_no_op(
     captured = capsys.readouterr()
     assert code == 0
     assert "already done" in captured.out
+
+
+def test_iterate_status_plain_shows_timeout_and_failure_kind(tmp_path: Path) -> None:
+    from cyclopsctl.iteration_cli import format_iterate_status_plain
+    from cyclopsctl.iteration_objectives import Measurement
+
+    obj = IterationObjective(
+        measure="python -m harness.measure_research",
+        check="python -m pytest harness/tests/test_harness.py",
+        direction="max",
+        max_attempts=10,
+        plateau=4,
+        max_failures=3,
+        deadline=None,
+        status="stopped",
+        reason="baseline_timeout",
+        barren_plans=0,
+        check_timeout_seconds=135,
+        measurements=[
+            Measurement(
+                n=0,
+                ok=False,
+                at="2026-12-14T15:39:41+00:00",
+                error="check timed out",
+                failure_kind="check_timeout",
+                timeout_seconds=180.0,
+                stage_durations={"check": 180.0},
+            )
+        ],
+    )
+    rendered = format_iterate_status_plain(tag="phase-2", objective=obj, project_root=tmp_path)
+    assert "Reason: baseline_timeout" in rendered
+    assert "Check timeout: 135s" in rendered
+    assert "Latest failure: check_timeout (180s)" in rendered

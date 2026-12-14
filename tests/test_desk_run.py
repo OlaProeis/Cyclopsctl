@@ -865,3 +865,45 @@ def test_run_with_result_captures_cycles_finished_on_completion(
     data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
     assert data["outcome"] == "completed"
     assert data["cycles_finished"] == 2
+    assert "tasks_added" not in data
+
+
+def test_run_with_result_records_expanded_cycles_and_tasks_added(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from cyclopsctl.cli import _execute_loaded_run
+    from cyclopsctl.desk_run import RunOutcomeReport
+    from cyclopsctl.loop import RunLoopResult
+
+    monkeypatch.setattr("cyclopsctl.cli.run_preflight", lambda: "test-key")
+    monkeypatch.setattr(
+        "cyclopsctl.cli.run_cycles",
+        lambda *_a, **_kw: RunLoopResult(
+            completed_cycles=5,
+            completed_tasks=5,
+            added_tasks=2,
+            dry_run=True,
+        ),
+    )
+
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    run_id = "e" * 32
+    code = run_with_result(
+        desk_dir,
+        run_id,
+        _execute_loaded_run,
+        args=argparse.Namespace(no_env=True),
+        config=_minimal_cli_config(tmp_path),
+        outcome_report=RunOutcomeReport(),
+        cycles_finished=0,
+        cycles_requested=3,
+        tag="phase-a",
+        task_id=None,
+    )
+    assert code == 0
+    data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
+    assert data["outcome"] == "completed"
+    assert data["cycles_finished"] == 5
+    assert data["cycles_requested"] == 5
+    assert data["tasks_added"] == 2

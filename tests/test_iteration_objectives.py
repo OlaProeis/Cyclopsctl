@@ -647,3 +647,112 @@ def test_valid_false_measurement_gating_on_best_target_and_streaks() -> None:
     assert obj.reason == "plateau"
     assert plateau_streak(obj.measurements, obj.best) == 2
 
+
+def test_round_trip_failure_taxonomy_stage_durations_and_baseline_timeout(
+    objectives_path: Path,
+) -> None:
+    obj = IterationObjective(
+        measure="python -m harness.measure_research",
+        check="python -m pytest harness/tests/test_harness.py",
+        direction="max",
+        max_attempts=10,
+        plateau=4,
+        max_failures=3,
+        deadline=None,
+        status="stopped",
+        reason="baseline_timeout",
+        barren_plans=0,
+        check_timeout_seconds=180,
+        measurements=[
+            Measurement(
+                n=0,
+                ok=False,
+                at=AT,
+                log=".cyclopsctl/logs/iteration-measure-0.log",
+                error="check timed out",
+                failure_kind="check_timeout",
+                stage_durations={"check": 180.0},
+                timeout_seconds=180.0,
+            ),
+            Measurement(
+                n=1,
+                ok=False,
+                at=AT,
+                log=".cyclopsctl/logs/iteration-measure-1.log",
+                error="check failed",
+                failure_kind="check_nonzero",
+                stage_durations={"check": 4.25},
+                exit_code=1,
+            ),
+            Measurement(
+                n=2,
+                ok=True,
+                score=42.5,
+                at=AT,
+                stage_durations={"check": 8.5, "screen": 2.0, "measure": 15.2},
+            ),
+        ],
+    )
+    save_objective(objectives_path, "phase-2", obj)
+    loaded = load_objective(objectives_path, "phase-2")
+    assert loaded is not None
+    assert loaded.status == "stopped"
+    assert loaded.reason == "baseline_timeout"
+    assert loaded.measurements[0].failure_kind == "check_timeout"
+    assert loaded.measurements[0].timeout_seconds == 180.0
+    assert loaded.measurements[0].stage_durations == {"check": 180.0}
+    assert loaded.measurements[1].failure_kind == "check_nonzero"
+    assert loaded.measurements[1].exit_code == 1
+    assert loaded.measurements[1].stage_durations == {"check": 4.25}
+    assert loaded.measurements[2].stage_durations == {
+        "check": 8.5,
+        "screen": 2.0,
+        "measure": 15.2,
+    }
+
+
+def test_rejects_invalid_failure_kind_and_stage_durations(objectives_path: Path) -> None:
+    bad_kind = {
+        "measure": "python score.py",
+        "direction": "max",
+        "maxAttempts": 3,
+        "plateau": 2,
+        "maxFailures": 2,
+        "deadline": None,
+        "status": "running",
+        "reason": None,
+        "barrenPlans": 0,
+        "best": None,
+        "measurements": [
+            {
+                "n": 0,
+                "ok": False,
+                "error": "check failed",
+                "failureKind": "bogus_kind",
+                "parts": {},
+                "log": None,
+                "at": AT,
+                "tree": None,
+            }
+        ],
+    }
+    with pytest.raises(ObjectivesCorruptError, match="failureKind"):
+        IterationObjective.from_dict(bad_kind, tag="master")
+
+    bad_durations = dict(bad_kind)
+    bad_durations["measurements"] = [
+        {
+            "n": 0,
+            "ok": True,
+            "score": 1.0,
+            "stageDurations": {"check": -1.0},
+            "parts": {},
+            "log": None,
+            "at": AT,
+            "tree": None,
+        }
+    ]
+    with pytest.raises(ObjectivesCorruptError, match="stageDurations"):
+        IterationObjective.from_dict(bad_durations, tag="master")
+
+
