@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,9 @@ _ITERATION_KEYS: frozenset[str] = frozenset(
         "measure_timeout_seconds",
         "plan_timeout_seconds",
         "model",
+        "confirm_runs",
+        "min_delta",
+        "max_cost",
     }
 )
 
@@ -36,6 +40,9 @@ class IterationConfig:
     measure_timeout_seconds: int = 600
     plan_timeout_seconds: int = 900
     model: str = DEFAULT_ITERATION_MODEL
+    confirm_runs: int = 1
+    min_delta: float = 0.0
+    max_cost: float | None = None
 
 
 def _parse_positive_int(key: str, raw: Any) -> int:
@@ -49,6 +56,38 @@ def _parse_positive_int(key: str, raw: Any) -> int:
         ) from exc
     if value < 1:
         raise IterationConfigError(f"iteration.{key} must be >= 1 (got: {value})")
+    return value
+
+
+def _parse_non_negative_float(key: str, raw: Any) -> float:
+    if isinstance(raw, bool):
+        raise IterationConfigError(f"iteration.{key} must be a float")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise IterationConfigError(
+            f"iteration.{key} must be a float >= 0.0 (got: {raw!r})"
+        ) from exc
+    if not math.isfinite(value):
+        raise IterationConfigError(f"iteration.{key} must be a finite float")
+    if value < 0.0:
+        raise IterationConfigError(f"iteration.{key} must be >= 0.0 (got: {value})")
+    return value
+
+
+def _parse_optional_positive_float(key: str, raw: Any) -> float:
+    if isinstance(raw, bool):
+        raise IterationConfigError(f"iteration.{key} must be a float")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise IterationConfigError(
+            f"iteration.{key} must be a float > 0.0 (got: {raw!r})"
+        ) from exc
+    if not math.isfinite(value):
+        raise IterationConfigError(f"iteration.{key} must be a finite float")
+    if value <= 0.0:
+        raise IterationConfigError(f"iteration.{key} must be > 0.0 (got: {value})")
     return value
 
 
@@ -132,6 +171,27 @@ def parse_iteration_config(
         defaults.model if model_raw is None else _parse_model("model", model_raw)
     )
 
+    confirm_runs_raw = _pick("confirm_runs")
+    confirm_runs = (
+        defaults.confirm_runs
+        if confirm_runs_raw is None
+        else _parse_positive_int("confirm_runs", confirm_runs_raw)
+    )
+
+    min_delta_raw = _pick("min_delta")
+    min_delta = (
+        defaults.min_delta
+        if min_delta_raw is None
+        else _parse_non_negative_float("min_delta", min_delta_raw)
+    )
+
+    max_cost_raw = _pick("max_cost")
+    max_cost = (
+        None
+        if max_cost_raw is None
+        else _parse_optional_positive_float("max_cost", max_cost_raw)
+    )
+
     return IterationConfig(
         max_attempts=max_attempts,
         plateau=plateau,
@@ -140,4 +200,7 @@ def parse_iteration_config(
         measure_timeout_seconds=measure_timeout_seconds,
         plan_timeout_seconds=plan_timeout_seconds,
         model=model,
+        confirm_runs=confirm_runs,
+        min_delta=min_delta,
+        max_cost=max_cost,
     )
