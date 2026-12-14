@@ -29,8 +29,15 @@ Each tag entry (`IterationObjective`):
 | `barrenPlans` | `barren_plans` | Integer `>= 0` |
 | `measurements` | `measurements` | List; index must equal `n` |
 | `best` | `best` | `null` or `{n, score, tree, at}` |
+| `protectedPaths` | `protected_paths` | Optional list of relative POSIX globs (max 50; omitted when empty; no overlap with `preservePaths`) |
+| `preservePaths` | `preserve_paths` | Optional list of relative POSIX globs (max 50; omitted when empty; must not overlap `.git`, `.cyclopsctl`, or `protectedPaths`) |
+| `checkTimeoutSeconds` | `check_timeout_seconds` | Optional integer `>= 1` (default `None`, omitted when `None`; rejects `null` and booleans) |
+| `screenTimeoutSeconds` | `screen_timeout_seconds` | Optional integer `>= 1` (default `None`, omitted when `None`; rejects `null` and booleans) |
+| `pivotAfter` | `pivot_after` | Optional integer `>= 1` (default `None`, omitted when `None`; rejects `null` and booleans) |
+| `domain` | `domain` | Optional `"default"`, `"research"`, or `"lean"` (default `"default"`, omitted when `"default"`) |
+| `baselineTree` | `baseline_tree` | Optional commit SHA with no whitespace (default `None`, omitted when `None`; rejects `null`) |
 
-Unknown keys on the document or an objective are rejected. Optional objective keys (`check`, `target`, `screen`, `confirmRuns`, `minDelta`, `maxCost`) are omitted from `to_dict` when at their default/`None`.
+Unknown keys on the document or an objective are rejected. Optional objective keys (`check`, `target`, `screen`, `confirmRuns`, `minDelta`, `maxCost`, `protectedPaths`, `preservePaths`, `checkTimeoutSeconds`, `screenTimeoutSeconds`, `pivotAfter`, `domain`, `baselineTree`) are omitted from `to_dict` when at their default/`None`.
 
 ### Measurements
 
@@ -42,10 +49,14 @@ Unknown keys on the document or an objective are rejected. Optional objective ke
 - `tree`: `null` or a commit SHA with no whitespace. `best.tree` is required (not null).
 - `samples`: optional on `ok: true` only (omitted when `None`); non-empty list of finite numbers (booleans rejected).
 - `cost`: optional on `ok: true` and `ok: false` (omitted when `None`); finite number `>= 0` (booleans rejected).
+- `valid`: optional boolean (default `True`, omitted when `True`). When `False` on an `ok: true` measurement, the record never updates `best`, never triggers `target`, resets `failure_streak`, and increments `plateau_streak`.
+- `constraints`: optional non-empty `str -> bool` object (max 50 keys, omitted when `None`).
+- `hypothesis`: optional non-empty string of at most 500 characters (omitted when `None`).
+- `strategy`: optional `"exploit"`, `"explore"`, `"falsify"`, or `"formalize"` (omitted when `None`).
 
 ### Improvement and cost helpers
 
-- `is_strict_improvement(direction, score, best, *, min_delta=0.0)` returns `True` when `best is None`, otherwise `score > best.score + min_delta` (`max`) or `score < best.score - min_delta` (`min`). `apply_iteration_measurement` passes `objective.min_delta`.
+- `is_strict_improvement(direction, score, best, *, min_delta=0.0, valid=True)` returns `False` when `valid` is `False`; otherwise `True` when `best is None`, or `score > best.score + min_delta` (`max`) / `score < best.score - min_delta` (`min`). `apply_iteration_measurement` passes `objective.min_delta` and `measurement.valid`.
 - `total_cost(measurements)` sums non-`None` `cost` values across both `ok: true` and `ok: false` measurements (returning `0.0` when absent).
 
 ## Stop rules after a measurement
