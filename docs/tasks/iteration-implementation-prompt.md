@@ -14,7 +14,11 @@ The tag objective comes from `load_objective` for `_iteration_tag(config, lookup
 ## Section contents
 
 - Measure command (always) and check command (only when `objective.check` is set)
+- Screen command (only when `objective.screen` is set)
 - Direction phrase (`higher is better` / `lower is better`)
+- Confirm runs with median confirmation note (only when `confirm_runs > 1`)
+- Minimum improvement / `min_delta` (only when `min_delta > 0`)
+- Budget `spent / max_cost` via `total_cost(measurements)` (only when `max_cost` is set)
 - Attempt number, winning score (`none` when no `best`), latest measurement JSON (`{}` when empty)
 - Worktree note, cyclopsctl-owned measure after the task, and do-not rules (no commit, no `.cyclopsctl` edits, no `cyclopsctl tasks set-status`)
 
@@ -22,7 +26,7 @@ Cyclopsctl does not run measure during the agent session; scoring stays in `adva
 
 ## Tests
 
-- `tests/test_iteration_prompt.py` — section fields, omitted check, min direction, empty best/measurements
+- `tests/test_iteration_prompt.py` — section fields, omitted check and optional v2 lines at defaults, configured screen/confirm/min_delta/budget, min direction, empty best/measurements
 - `tests/test_iteration_loop.py` — attempt cycle implementation prompt includes `## Iteration`
 
 Attempt cycles still skip verify, update, and per-task commit (`docs/tasks/iteration-cycle-hook.md`).

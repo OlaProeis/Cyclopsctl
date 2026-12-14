@@ -29,6 +29,38 @@ def _objective(**overrides: object) -> IterationObjective:
     return IterationObjective(**payload)  # type: ignore[arg-type]
 
 
+def test_iteration_section_omits_optional_fields_at_defaults() -> None:
+    text = render_iteration_implementation_section(objective=_objective(), attempt=1)
+    assert "Screen command:" not in text
+    assert "Confirm runs:" not in text
+    assert "Minimum improvement (min_delta):" not in text
+    assert "Budget:" not in text
+
+
+def test_iteration_section_includes_optional_fields_when_configured() -> None:
+    measurement = Measurement(
+        n=1,
+        ok=True,
+        at=_AT,
+        score=0.5,
+        tree="refs/heads/cyclopsctl-iteration-demo-1",
+        cost=2.25,
+    )
+    objective = _objective(
+        screen="python screen.py",
+        confirm_runs=3,
+        min_delta=0.01,
+        max_cost=100.0,
+        measurements=[measurement],
+    )
+    text = render_iteration_implementation_section(objective=objective, attempt=1)
+
+    assert "Screen command: `python screen.py`" in text
+    assert "Confirm runs: 3 (median score must beat best)" in text
+    assert "Minimum improvement (min_delta): 0.01" in text
+    assert "Budget: 2.25 / 100.0" in text
+
+
 def test_iteration_section_includes_measure_attempt_and_rules() -> None:
     measurement = Measurement(
         n=1,
