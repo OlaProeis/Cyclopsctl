@@ -30,3 +30,5 @@ Tests: `tests/test_lean.py`
 - `parse_print_axioms_output(output: str) -> dict[str, tuple[str, ...]]`: parses both `'<decl>' depends on axioms: [...]` and `'<decl>' does not depend on any axioms`.
 - `build_audit_source(modules, declarations) -> str`: renders `import <mod>` and `#print axioms <decl>` lines.
 - `audit_lean_axioms(workspace, *, modules, declarations, allow_sorry=False, timeout=300.0, run_fn=None) -> AxiomAuditResult`: writes `.cyclopsctl/tmp/lean-audit.lean`, invokes `["lake", "env", "lean", str(audit_file)]`, and returns `AxiomAuditResult` with per-declaration `DeclarationAxioms`, `missing_declarations`, and `ok`.
+
+`lean_check` and `lean_measure` call these helpers after `lake build`. See `docs/tasks/lean-check-measure.md`.

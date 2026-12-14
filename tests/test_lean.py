@@ -8,9 +8,14 @@ from pathlib import Path
 
 from cyclopsctl.lean import (
     STANDARD_AXIOMS,
+    LeanWorkspaceError,
     audit_lean_axioms,
     build_audit_source,
+    lean_check,
+    lean_measure,
     parse_print_axioms_output,
+    resolve_lake_workspace,
+    run_lake_build,
     scan_lean_source,
     scan_lean_workspace,
     strip_lean_comments_and_strings,
@@ -251,3 +256,156 @@ def test_audit_lean_axioms_handles_nonzero_exit_and_missing_decl(tmp_path: Path)
     assert res_fail.returncode == 1
     assert res_fail.error is not None
     assert res_fail.missing_declarations == ("Pkg.missing",)
+
+
+def _write_workspace(root: Path, *, with_sorry: bool) -> None:
+    (root / "lakefile.lean").write_text("package demo\n", encoding="utf-8")
+    statements = root / "Statements"
+    statements.mkdir()
+    (statements / "Goal.lean").write_text(
+        textwrap.dedent(
+            """\
+            namespace Statements
+            theorem goal : True := trivial
+            end Statements
+            """
+        ),
+        encoding="utf-8",
+    )
+    proofs = "theorem helper : True := trivial\nlemma step : True := trivial\n"
+    if with_sorry:
+        proofs += "theorem leftover : True := by\n  sorry\n"
+    (root / "Proofs.lean").write_text(proofs, encoding="utf-8")
+
+
+def _runner(axiom_stdout: str, *, build_code: int = 0):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *, cwd=None, timeout=None):
+        calls.append(list(cmd))
+        if list(cmd)[:2] == ["lake", "build"]:
+            return subprocess.CompletedProcess(
+                cmd, build_code, stdout="built\n", stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout=axiom_stdout, stderr="")
+
+    return fake_run, calls
+
+
+def test_resolve_lake_workspace_requires_lakefile(tmp_path: Path):
+    project = tmp_path / "proj"
+    project.mkdir()
+    try:
+        resolve_lake_workspace(project, ".")
+        raised = False
+    except LeanWorkspaceError:
+        raised = True
+    assert raised
+    (project / "lean" ).mkdir()
+    (project / "lean" / "lakefile.toml").write_text("", encoding="utf-8")
+    assert resolve_lake_workspace(project, "lean") == (project / "lean").resolve()
+
+
+def test_run_lake_build_timeout_and_interrupt(tmp_path: Path):
+    (tmp_path / "lakefile.lean").write_text("package demo\n", encoding="utf-8")
+
+    def boom(cmd, *, cwd=None, timeout=None):
+        raise subprocess.TimeoutExpired(cmd, timeout or 1)
+
+    timed = run_lake_build(tmp_path, targets=["Demo"], timeout=5, run_fn=boom)
+    assert timed.ok is False
+    assert timed.timed_out is True
+    assert timed.returncode == 124
+
+    stopped = run_lake_build(tmp_path, run_fn=boom, interrupt=lambda: True)
+    assert stopped.interrupted is True
+    assert stopped.returncode == 130
+
+
+def test_lean_check_clean_build_and_axioms(tmp_path: Path):
+    _write_workspace(tmp_path, with_sorry=False)
+    fake_run, calls = _runner(
+        "'Statements.Goal.Statements.goal' does not depend on any axioms\n"
+    )
+    report = lean_check(
+        tmp_path,
+        statements_dir="Statements",
+        run_fn=fake_run,
+    )
+    assert report.ok is True
+    assert report.exit_code == 0
+    assert report.findings == ()
+    assert report.theorems == ("Statements.Goal.Statements.goal",)
+    assert report.axiom_audit is not None
+    assert report.axiom_audit.ok is True
+    assert calls[0] == ["lake", "build"]
+    assert calls[1][:3] == ["lake", "env", "lean"]
+
+
+def test_lean_check_fails_on_build_error(tmp_path: Path):
+    _write_workspace(tmp_path, with_sorry=False)
+    fake_run, calls = _runner("", build_code=1)
+    report = lean_check(
+        tmp_path,
+        theorems=["Statements.Goal.Statements.goal"],
+        run_fn=fake_run,
+    )
+    assert report.ok is False
+    assert report.exit_code == 1
+    assert report.build.ok is False
+    assert report.axiom_audit is None
+    assert len(calls) == 1
+
+
+def test_lean_check_fails_on_cheat_axioms(tmp_path: Path):
+    _write_workspace(tmp_path, with_sorry=False)
+    fake_run, _calls = _runner(
+        "'Statements.Goal.Statements.goal' depends on axioms: [propext, sorryAx]\n"
+    )
+    report = lean_check(
+        tmp_path,
+        theorems=["Statements.Goal.Statements.goal"],
+        run_fn=fake_run,
+    )
+    assert report.ok is False
+    assert report.exit_code == 1
+    assert report.axiom_audit is not None
+    assert report.axiom_audit.declarations[0].disallowed_axioms == ("sorryAx",)
+
+
+def test_lean_measure_score_parts_and_cheat_invalid(tmp_path: Path):
+    _write_workspace(tmp_path, with_sorry=True)
+    fake_run, _calls = _runner(
+        "'Statements.Goal.Statements.goal' depends on axioms: [Classical.choice]\n"
+    )
+    payload = lean_measure(
+        tmp_path,
+        statements_dir="Statements",
+        run_fn=fake_run,
+    )
+    assert payload["score"] == 108.0
+    assert payload["valid"] is True
+    assert payload["constraints"] == {
+        "build_ok": True,
+        "no_cheat_axioms": True,
+        "no_forbidden_syntax": True,
+    }
+    assert payload["parts"] == {
+        "targets_total": 1,
+        "targets_proved": 1,
+        "lemmas_proved": 2,
+        "sorry_count": 1,
+        "cheat_violations": 0,
+    }
+
+    (tmp_path / "Cheat.lean").write_text("axiom planted : False\n", encoding="utf-8")
+    cheated = lean_measure(
+        tmp_path,
+        statements_dir="Statements",
+        run_fn=fake_run,
+    )
+    assert cheated["valid"] is False
+    assert cheated["constraints"]["no_forbidden_syntax"] is False
+    assert cheated["parts"]["cheat_violations"] >= 1
+    assert cheated["parts"]["targets_proved"] == 1
+    assert cheated["score"] == payload["score"]

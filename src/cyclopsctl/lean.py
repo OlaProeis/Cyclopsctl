@@ -1,4 +1,4 @@
-"""Lean 4 static cheat scanner and kernel axiom auditor."""
+"""Lean 4 Lake runner, static cheat scanner, kernel axiom auditor, and scorer."""
 
 from __future__ import annotations
 
@@ -47,6 +47,29 @@ _RE_NO_AXIOMS = re.compile(
     re.MULTILINE,
 )
 
+_LEAN_NAME = r"(?:[A-Za-z_][\w']*|«[^»]+»)"
+_RE_NAMESPACE = re.compile(rf"^[ \t]*namespace\s+({_LEAN_NAME})\s*$")
+_RE_NAMESPACE_END = re.compile(rf"^[ \t]*end(?:\s+({_LEAN_NAME}))?\s*$")
+_RE_THEOREM_OR_LEMMA = re.compile(
+    rf"^[ \t]*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
+    rf"(theorem|lemma)\s+({_LEAN_NAME})\b"
+)
+_RE_OF_REDUCE_BOOL = re.compile(r"\bLean\.ofReduceBool\b")
+_RE_TRUST_COMPILER = re.compile(r"\bLean\.trustCompiler\b")
+
+_CHEAT_FINDING_KINDS: frozenset[str] = frozenset(
+    {
+        "axiom",
+        "extern",
+        "implemented_by",
+        "unsafe",
+        "opaque",
+        "native_decide",
+    }
+)
+
+InterruptCheck = Callable[[], bool]
+
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -84,6 +107,55 @@ class AxiomAuditResult:
     returncode: int
     stdout: str
     stderr: str
+    error: str | None = None
+
+
+class LeanWorkspaceError(Exception):
+    """Raised when a Lake workspace cannot be resolved."""
+
+
+@dataclass(frozen=True)
+class LakeBuildResult:
+    """Result of one ``lake build`` invocation."""
+
+    ok: bool
+    returncode: int
+    stdout: str
+    stderr: str
+    error: str | None = None
+    timed_out: bool = False
+    interrupted: bool = False
+
+
+@dataclass(frozen=True)
+class LeanDecl:
+    """A ``theorem`` or ``lemma`` found in a Lean source file."""
+
+    kind: str
+    name: str
+    module: str
+    path: str
+    line: int
+    body: str
+
+    @property
+    def qualified_name(self) -> str:
+        if self.module:
+            return f"{self.module}.{self.name}"
+        return self.name
+
+
+@dataclass(frozen=True)
+class LeanCheckReport:
+    """Structured ``lean_check`` report, including a process-style exit status."""
+
+    ok: bool
+    exit_code: int
+    workspace: Path
+    build: LakeBuildResult
+    findings: tuple[StaticFinding, ...]
+    theorems: tuple[str, ...]
+    axiom_audit: AxiomAuditResult | None
     error: str | None = None
 
 
@@ -382,3 +454,486 @@ def audit_lean_axioms(
         stderr=stderr,
         error=error,
     )
+
+
+def resolve_lake_workspace(project_root: Path, lean_dir: str = ".") -> Path:
+    """Resolve ``project_root / lean_dir`` and require a Lake manifest."""
+    root = (Path(project_root) / lean_dir).resolve()
+    if not root.is_dir():
+        raise LeanWorkspaceError(f"Lean directory does not exist: {root}")
+    has_manifest = (root / "lakefile.lean").is_file() or (root / "lakefile.toml").is_file()
+    if not has_manifest:
+        raise LeanWorkspaceError(
+            f"No lakefile.lean or lakefile.toml in Lake workspace: {root}"
+        )
+    return root
+
+
+def _module_name_for_file(workspace: Path, file_path: Path) -> str:
+    rel = file_path.resolve().relative_to(workspace.resolve()).as_posix()
+    if rel.endswith(".lean"):
+        rel = rel[: -len(".lean")]
+    return rel.replace("/", ".")
+
+
+def _iter_theorem_lemma_decls(source: str) -> list[tuple[str, str, int, str]]:
+    """Return ``(kind, namespace-qualified name, line, body)`` for theorems and lemmas."""
+    stripped = strip_lean_comments_and_strings(source)
+    lines = stripped.splitlines()
+    ns_stack: list[str] = []
+    decls: list[tuple[str, str, int, str]] = []
+    current: tuple[str, str, int, list[str]] | None = None
+
+    def close_current() -> None:
+        nonlocal current
+        if current is None:
+            return
+        kind, name, line_no, body_lines = current
+        decls.append((kind, name, line_no, "\n".join(body_lines)))
+        current = None
+
+    for idx, line in enumerate(lines):
+        ns_match = _RE_NAMESPACE.match(line)
+        end_match = _RE_NAMESPACE_END.match(line)
+        decl_match = _RE_THEOREM_OR_LEMMA.match(line)
+        if ns_match or end_match or decl_match:
+            close_current()
+        if ns_match:
+            ns_stack.append(ns_match.group(1))
+            continue
+        if end_match:
+            ended = end_match.group(1)
+            if ended and ended in ns_stack:
+                while ns_stack and ns_stack[-1] != ended:
+                    ns_stack.pop()
+                if ns_stack:
+                    ns_stack.pop()
+            elif ns_stack:
+                ns_stack.pop()
+            continue
+        if decl_match:
+            kind = decl_match.group(1)
+            local_name = decl_match.group(2)
+            qualified = ".".join([*ns_stack, local_name])
+            current = (kind, qualified, idx + 1, [line])
+            continue
+        if current is not None:
+            current[3].append(line)
+    close_current()
+    return decls
+
+
+def iter_lean_declarations(workspace: Path) -> list[LeanDecl]:
+    """Collect theorem and lemma declarations under a Lake workspace."""
+    root = workspace.resolve()
+    decls: list[LeanDecl] = []
+    for dir_path, dirnames, filenames in os.walk(root, followlinks=False):
+        if os.path.islink(dir_path):
+            dirnames.clear()
+            continue
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _SKIP_DIR_NAMES
+            and not os.path.islink(os.path.join(dir_path, d))
+        )
+        for name in sorted(filenames):
+            if not name.endswith(".lean"):
+                continue
+            file_path = Path(dir_path) / name
+            if file_path.is_symlink():
+                continue
+            rel = file_path.relative_to(root).as_posix()
+            module = _module_name_for_file(root, file_path)
+            text = file_path.read_text(encoding="utf-8", errors="replace")
+            for kind, qual_name, line_no, body in _iter_theorem_lemma_decls(text):
+                decls.append(
+                    LeanDecl(
+                        kind=kind,
+                        name=qual_name,
+                        module=module,
+                        path=rel,
+                        line=line_no,
+                        body=body,
+                    )
+                )
+    decls.sort(key=lambda item: (item.path, item.line, item.qualified_name))
+    return decls
+
+
+def discover_target_theorems(
+    workspace: Path,
+    *,
+    theorems: Sequence[str] = (),
+    statements_dir: str | None = None,
+) -> tuple[str, ...]:
+    """Resolve target theorems from explicit names and/or a statements directory."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in theorems:
+        name = raw.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        ordered.append(name)
+
+    if statements_dir is not None and str(statements_dir).strip():
+        root = workspace.resolve()
+        statements_root = (root / statements_dir).resolve()
+        try:
+            statements_root.relative_to(root)
+        except ValueError as exc:
+            raise LeanWorkspaceError(
+                f"statements dir escapes the Lake workspace: {statements_dir}"
+            ) from exc
+        if not statements_root.is_dir():
+            raise LeanWorkspaceError(
+                f"statements dir does not exist: {statements_root}"
+            )
+        prefix = statements_root.relative_to(root).as_posix()
+        for decl in iter_lean_declarations(root):
+            if decl.kind != "theorem":
+                continue
+            if not _path_under_statements(decl.path, prefix):
+                continue
+            if decl.qualified_name in seen:
+                continue
+            seen.add(decl.qualified_name)
+            ordered.append(decl.qualified_name)
+    return tuple(ordered)
+
+
+def _path_under_statements(rel_path: str, prefix: str) -> bool:
+    if prefix in ("", "."):
+        return True
+    if prefix.endswith(".lean"):
+        return rel_path == prefix
+    folder = prefix.rstrip("/")
+    return rel_path == folder or rel_path.startswith(folder + "/")
+
+
+def _modules_for_theorems(theorems: Sequence[str]) -> list[str]:
+    modules: list[str] = []
+    for name in theorems:
+        if "." not in name:
+            continue
+        module = name.rsplit(".", 1)[0]
+        if module not in modules:
+            modules.append(module)
+    return modules
+
+
+def _decode_output(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def run_lake_build(
+    workspace: Path,
+    *,
+    targets: Sequence[str] = (),
+    timeout: float | None = 300.0,
+    run_fn: SubprocessRunner | None = None,
+    interrupt: InterruptCheck | None = None,
+) -> LakeBuildResult:
+    """Run ``lake build`` in ``workspace`` via ``subprocess_util`` (or ``run_fn``)."""
+    if interrupt is not None and interrupt():
+        return LakeBuildResult(
+            ok=False,
+            returncode=130,
+            stdout="",
+            stderr="",
+            error="interrupted",
+            interrupted=True,
+        )
+
+    cmd = ["lake", "build", *[t for t in targets if t]]
+    runner = run_fn or run_text
+    try:
+        completed = runner(cmd, cwd=str(workspace), timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        return LakeBuildResult(
+            ok=False,
+            returncode=124,
+            stdout=_decode_output(getattr(exc, "stdout", None)),
+            stderr=_decode_output(getattr(exc, "stderr", None)),
+            error=f"lake build timed out after {timeout}s",
+            timed_out=True,
+        )
+    except OSError as exc:
+        return LakeBuildResult(
+            ok=False,
+            returncode=1,
+            stdout="",
+            stderr="",
+            error=str(exc),
+        )
+
+    stdout = completed.stdout or ""
+    stderr = completed.stderr or ""
+    ok = completed.returncode == 0
+    error = None if ok else f"lake build exited with code {completed.returncode}"
+    return LakeBuildResult(
+        ok=ok,
+        returncode=completed.returncode,
+        stdout=stdout,
+        stderr=stderr,
+        error=error,
+    )
+
+
+def lean_check(
+    project_root: Path,
+    *,
+    lean_dir: str = ".",
+    targets: Sequence[str] = (),
+    theorems: Sequence[str] = (),
+    statements_dir: str | None = None,
+    allow_sorry: bool = False,
+    allow_native_decide: bool = False,
+    allow_opaque: bool = False,
+    timeout: float | None = 300.0,
+    run_fn: SubprocessRunner | None = None,
+    interrupt: InterruptCheck | None = None,
+) -> LeanCheckReport:
+    """Build, scan for forbidden syntax, then audit kernel axioms for target theorems."""
+    workspace = resolve_lake_workspace(project_root, lean_dir)
+    target_theorems = discover_target_theorems(
+        workspace,
+        theorems=theorems,
+        statements_dir=statements_dir,
+    )
+    build = run_lake_build(
+        workspace,
+        targets=targets,
+        timeout=timeout,
+        run_fn=run_fn,
+        interrupt=interrupt,
+    )
+
+    findings: tuple[StaticFinding, ...] = ()
+    audit: AxiomAuditResult | None = None
+    if not build.interrupted and not build.timed_out:
+        findings = tuple(
+            scan_lean_workspace(
+                workspace,
+                allow_sorry=allow_sorry,
+                allow_native_decide=allow_native_decide,
+                allow_opaque=allow_opaque,
+            )
+        )
+        if build.ok and target_theorems:
+            if interrupt is not None and interrupt():
+                build = LakeBuildResult(
+                    ok=False,
+                    returncode=130,
+                    stdout=build.stdout,
+                    stderr=build.stderr,
+                    error="interrupted",
+                    interrupted=True,
+                )
+            else:
+                audit = audit_lean_axioms(
+                    workspace,
+                    modules=_modules_for_theorems(target_theorems),
+                    declarations=target_theorems,
+                    allow_sorry=allow_sorry,
+                    timeout=timeout,
+                    run_fn=run_fn,
+                )
+
+    errors: list[str] = []
+    if build.error:
+        errors.append(build.error)
+    if findings:
+        errors.append(f"{len(findings)} forbidden construct(s)")
+    if audit is not None and not audit.ok:
+        errors.append(audit.error or "forbidden axioms")
+
+    ok = build.ok and not findings and (audit is None or audit.ok)
+    if build.interrupted:
+        exit_code = 130
+    elif build.timed_out:
+        exit_code = 124
+    elif ok:
+        exit_code = 0
+    else:
+        exit_code = 1
+
+    return LeanCheckReport(
+        ok=ok,
+        exit_code=exit_code,
+        workspace=workspace,
+        build=build,
+        findings=findings,
+        theorems=target_theorems,
+        axiom_audit=audit,
+        error="; ".join(errors) if errors else None,
+    )
+
+
+def _body_has_sorry(body: str) -> bool:
+    stripped = strip_lean_comments_and_strings(body)
+    return bool(_RE_SORRY.search(stripped) or _RE_ADMIT.search(stripped))
+
+
+def _body_passes_static_scan(
+    body: str,
+    *,
+    allow_native_decide: bool,
+    allow_opaque: bool,
+) -> bool:
+    findings = scan_lean_source(
+        body,
+        allow_sorry=True,
+        allow_native_decide=allow_native_decide,
+        allow_opaque=allow_opaque,
+    )
+    return not findings
+
+
+def _count_token(pattern: re.Pattern[str], text: str) -> int:
+    return len(pattern.findall(text))
+
+
+def lean_measure(
+    project_root: Path,
+    *,
+    lean_dir: str = ".",
+    targets: Sequence[str] = (),
+    theorems: Sequence[str] = (),
+    statements_dir: str | None = None,
+    allow_native_decide: bool = False,
+    allow_opaque: bool = False,
+    timeout: float | None = 300.0,
+    run_fn: SubprocessRunner | None = None,
+    interrupt: InterruptCheck | None = None,
+) -> dict[str, object]:
+    """Score Lean progress after ``lake build``.
+
+    ``score = 100.0 * targets_proved + 5.0 * lemmas_proved - 2.0 * sorry_count``.
+    ``valid`` is false when cheat violations or forbidden axioms are present.
+    """
+    workspace = resolve_lake_workspace(project_root, lean_dir)
+    target_names = discover_target_theorems(
+        workspace,
+        theorems=theorems,
+        statements_dir=statements_dir,
+    )
+    target_set = set(target_names)
+    build = run_lake_build(
+        workspace,
+        targets=targets,
+        timeout=timeout,
+        run_fn=run_fn,
+        interrupt=interrupt,
+    )
+
+    decls = iter_lean_declarations(workspace)
+    sorry_count = 0
+    cheat_violations = 0
+    lemmas_proved = 0
+    proved_names: set[str] = set()
+
+    root = workspace.resolve()
+    lean_files: list[Path] = []
+    for dir_path, dirnames, filenames in os.walk(root, followlinks=False):
+        if os.path.islink(dir_path):
+            dirnames.clear()
+            continue
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _SKIP_DIR_NAMES
+            and not os.path.islink(os.path.join(dir_path, d))
+        )
+        for name in sorted(filenames):
+            if name.endswith(".lean"):
+                file_path = Path(dir_path) / name
+                if not file_path.is_symlink():
+                    lean_files.append(file_path)
+
+    for file_path in lean_files:
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+        stripped = strip_lean_comments_and_strings(text)
+        rel = file_path.relative_to(root).as_posix()
+        findings = scan_lean_source(
+            text,
+            path=rel,
+            allow_sorry=True,
+            allow_native_decide=allow_native_decide,
+            allow_opaque=allow_opaque,
+        )
+        cheat_violations += sum(1 for f in findings if f.kind in _CHEAT_FINDING_KINDS)
+        sorry_count += _count_token(_RE_SORRY, stripped) + _count_token(_RE_ADMIT, stripped)
+        cheat_violations += _count_token(_RE_OF_REDUCE_BOOL, stripped)
+        cheat_violations += _count_token(_RE_TRUST_COMPILER, stripped)
+
+    for decl in decls:
+        if decl.kind == "lemma" or (
+            decl.kind == "theorem" and decl.qualified_name not in target_set
+        ):
+            if _body_has_sorry(decl.body):
+                continue
+            if not _body_passes_static_scan(
+                decl.body,
+                allow_native_decide=allow_native_decide,
+                allow_opaque=allow_opaque,
+            ):
+                continue
+            lemmas_proved += 1
+        elif decl.kind == "theorem" and not _body_has_sorry(decl.body):
+            proved_names.add(decl.qualified_name)
+
+    forbidden_axioms = False
+    audited_ok: set[str] = set()
+    if build.ok and target_names and not build.interrupted:
+        audit = audit_lean_axioms(
+            workspace,
+            modules=_modules_for_theorems(target_names),
+            declarations=target_names,
+            allow_sorry=False,
+            timeout=timeout,
+            run_fn=run_fn,
+        )
+        forbidden_axioms = any(not item.ok for item in audit.declarations)
+        for item in audit.declarations:
+            if item.ok:
+                audited_ok.add(item.declaration)
+
+    source_theorems = {decl.qualified_name for decl in decls if decl.kind == "theorem"}
+    if build.ok:
+        targets_proved = 0
+        for name in target_names:
+            if name not in audited_ok:
+                continue
+            if name in source_theorems and name not in proved_names:
+                continue
+            targets_proved += 1
+    else:
+        targets_proved = 0
+
+    no_forbidden_syntax = cheat_violations == 0
+    no_cheat_axioms = not forbidden_axioms
+    valid = no_forbidden_syntax and no_cheat_axioms
+    score = 100.0 * targets_proved + 5.0 * lemmas_proved - 2.0 * sorry_count
+
+    return {
+        "score": score,
+        "valid": valid,
+        "constraints": {
+            "build_ok": build.ok,
+            "no_cheat_axioms": no_cheat_axioms,
+            "no_forbidden_syntax": no_forbidden_syntax,
+        },
+        "parts": {
+            "targets_total": len(target_names),
+            "targets_proved": targets_proved,
+            "lemmas_proved": lemmas_proved,
+            "sorry_count": sorry_count,
+            "cheat_violations": cheat_violations,
+        },
+    }
