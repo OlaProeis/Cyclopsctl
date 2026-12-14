@@ -48,6 +48,19 @@ Unknown keys on the document or an objective are rejected. Optional objective ke
 - `is_strict_improvement(direction, score, best, *, min_delta=0.0)` returns `True` when `best is None`, otherwise `score > best.score + min_delta` (`max`) or `score < best.score - min_delta` (`min`). `apply_iteration_measurement` passes `objective.min_delta`.
 - `total_cost(measurements)` sums non-`None` `cost` values across both `ok: true` and `ok: false` measurements (returning `0.0` when absent).
 
+## Stop rules after a measurement
+
+`apply_iteration_measurement` updates `best` when the new record is `ok: true` and strictly improves per `min_delta`, then evaluates `matching_stop_reason`. The **first** match sets `status=done` and `reason`:
+
+1. **attempts** — measurement count ≥ `max_attempts`
+2. **failures** — trailing failure streak ≥ `max_failures`
+3. **target** — this record improved `best` and the updated `best` meets `target`
+4. **budget** — `max_cost` is set and `total_cost(measurements)` ≥ `max_cost`
+5. **plateau** — plateau streak ≥ `plateau` (failures do not reset; non-improving successes count)
+6. **deadline** — `now` is at or past `deadline`
+
+The **attempts** cap wins when the same record would also match **plateau**, **budget**, or **deadline**. Operator **stop** uses `reason=operator` instead. Streak helpers and planner **barren** stops are documented in `docs/tasks/iteration-stop-rules.md`.
+
 ## Tests
 
 `tests/test_iteration_objectives.py` covers legacy v1 default loading and omission on save, round-trip with all v2 optional fields and `reason="budget"`, invalid-field rejection, `is_strict_improvement` with `min_delta`, `total_cost`, and `matching_stop_reason` precedence.
