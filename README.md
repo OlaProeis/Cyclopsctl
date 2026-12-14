@@ -1,17 +1,17 @@
-# Cyclopsctl: Cursor Task Orchestrator
+# Cyclopsctl: Grok Build Task Orchestrator
 
 [![GitHub](https://img.shields.io/badge/GitHub-OlaProeis%2FCyclopsctl-blue?logo=github)](https://github.com/OlaProeis/Cyclopsctl)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Built with Cursor](https://img.shields.io/badge/Built%20with-Cursor-000000?logo=cursor&logoColor=white)](https://cursor.com)
-[![Cursor SDK](https://img.shields.io/badge/Powered%20by-cursor--sdk-5b5bd6)](https://pypi.org/project/cursor-sdk/)
+[![Built with Grok Build](https://img.shields.io/badge/Built%20with-Grok%20Build-000000?logo=cursor&logoColor=white)](https://cursor.com)
+[![cursor-sdk](https://img.shields.io/badge/Powered%20by-cursor--sdk-5b5bd6)](https://pypi.org/project/cursor-sdk/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#prerequisites)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/OlaProeis/Cyclopsctl/pulls)
 [![AI-generated](https://img.shields.io/badge/Code-100%25%20AI--generated-purple)](#)
 
-**Run Cursor agents in structured, self-healing cycles from your terminal. Implement, verify, update, commit, repeat.**
+**Run Grok Build (formerly Cursor) agents in structured, self-healing cycles from your terminal. Implement, verify, update, commit, repeat.**
 
-Cyclopsctl is a Python CLI that drives [Cursor](https://cursor.com) agents end-to-end from a product requirements doc (`prd.md`). You write a PRD, run `cyclopsctl init` to build a native task queue with dependency tracking and model-tier sizing, then run `cyclopsctl launch` (or the Windows Pipeline Desk) to execute verified cycles until the queue drains.
+Cyclopsctl is a Python CLI that drives [Grok Build](https://cursor.com) agents end-to-end from a product requirements doc (`prd.md`). You write a PRD, run `cyclopsctl init` to build a native task queue with dependency tracking and model-tier sizing, then run `cyclopsctl launch` (or the Windows Pipeline Desk) to execute verified cycles until the queue drains.
 
 ![Cyclopsctl orchestration architecture](docs/images/workflow-overview.jpg)
 
@@ -96,7 +96,7 @@ If an existing repository is on an older cyclopsctl layout (for example legacy `
 
 ### Inside each local cycle
 
-1. **Implement (Fresh Cursor Agent):** Cyclopsctl marks the task `in-progress`, captures a per-task git baseline, routes the model by tier, and composes a focused prompt (`current-handover-prompt.md` + policy `ai-context.md` + matched topics + relevant facts). The agent implements the task and runs targeted tests only.
+1. **Implement (Fresh Grok Build Agent):** Cyclopsctl marks the task `in-progress`, captures a per-task git baseline, routes the model by tier, and composes a focused prompt (`current-handover-prompt.md` + policy `ai-context.md` + matched topics + relevant facts). The agent implements the task and runs targeted tests only.
    - **Path-breach guard:** Edits must stay within the task's `paths` (plus lockfiles owned by a listed manifest — e.g. a listed `Cargo.toml` allows the repo-root `Cargo.lock`). Any other edited path gets one same-agent repair pass before verification (move the change back in scope, or reopen the done dependency that owns that file). Introduced paths left behind are restored cleanly; repeated restores escalate to `[recovery]`. All attempts log to `.cyclopsctl/logs/path-repair.jsonl`. See [`docs/tasks/path-breach-repair.md`](docs/tasks/path-breach-repair.md).
 2. **Verify (Orchestrator-owned):** With `[verification] run_by = "orchestrator"` and `mode = "targeted"` (defaults), cyclopsctl auto-maps task and diff paths to a targeted test command (`pytest`, `cargo test`, `go test`, `jest`/`vitest`), skips subprocesses on docs-only changes, and runs the **full** suite every `full_every_n_cycles` (default `5`) and once before a tag closes green (`full_on_tag_complete = true`).
    - Ordinary non-zero failures trigger one immediate **flake retry** (`verify-cycle-N-flake.log`); if that passes, the fix agent is skipped and a flaky runtime fact is recorded.
@@ -156,7 +156,7 @@ Cyclopsctl is engineered for unattended, multi-hour builds on real repositories:
 - **Diagnostic recovery agent (`[recovery]`, on by default):** Automatically invokes a bounded repair agent on reopen loops, repeated path-breach restores, recoverable exits (`1`, `2`, `5`), and failed mechanical phase gates (`4`). Can diagnose and resolve, widen task paths, retry on a fallback model, or halt cleanly with an incident report. Human gates (`3`), cloud holds (`6`), and Ctrl+C (`130`) are never auto-recovered.
 - **Between-cycle run-health maintenance (`[maintenance]`, on by default):** Monitors verification telemetry across cycles and triggers a bounded maintenance pass (outside your `--tasks` budget) when the suite stays persistently red, degrades sharply in runtime, or hits chronic flakes.
 - **Dirty-tree & crash safeguards:** Optional `[git] require_clean_start = true` (default `false`) refuses to launch on dirty tracked source files; unhandled orchestrator exceptions write a crash bundle to `.cyclopsctl/logs/internal-error-*.txt`; `state.json` + `run-history.json` always reconcile against `tasks.json` as the single source of truth on `--resume`.
-- **Console isolation (Windows):** `cyclopsctl launch` detects IDE terminals (Cursor / VS Code) and opens the run in its own console window (`--console auto`) so an editor reload cannot freeze an overnight build.
+- **Console isolation (Windows):** `cyclopsctl launch` detects IDE terminals (Grok Build / VS Code) and opens the run in its own console window (`--console auto`) so an editor reload cannot freeze an overnight build.
 - **Durable logs (`.cyclopsctl/logs/`):** `cycles.jsonl`, `cyclopsctl.log`, `bridge.log`, `path-repair.jsonl`, `failure-recovery.jsonl`, and per-cycle `verify-cycle-N*.log` files survive terminal scrollback loss.
 
 Guides: [`docs/runtime/orchestrator-verification.md`](docs/runtime/orchestrator-verification.md), [`docs/runtime/resource-caps.md`](docs/runtime/resource-caps.md), [`docs/tasks/recovery-loop-wiring.md`](docs/tasks/recovery-loop-wiring.md), [`docs/runtime/maintenance-loop-wiring.md`](docs/runtime/maintenance-loop-wiring.md).
@@ -228,10 +228,10 @@ Guides: [`docs/tasks/iteration.md`](docs/tasks/iteration.md), [`docs/setup/itera
 
 ### Cloud tasks
 
-Tasks marked **`executor: "cloud"`** represent checks a local checkout cannot perform (e.g., browser walk-throughs or clean Ubuntu installs). When **`[cloud] enabled = true`** in `cyclopsctl.toml` (set automatically on `--mark-cloud` or answering yes at parse), cyclopsctl runs them on a Cursor-hosted cloud agent instead of a local implement → update cycle:
+Tasks marked **`executor: "cloud"`** represent checks a local checkout cannot perform (e.g., browser walk-throughs or clean Ubuntu installs). When **`[cloud] enabled = true`** in `cyclopsctl.toml` (set automatically on `--mark-cloud` or answering yes at parse), cyclopsctl runs them on a Grok Build-hosted cloud agent instead of a local implement → update cycle:
 
-- Billed as standard Cursor **usage** on your existing `CURSOR_API_KEY` (no second credential).
-- Before a `needsRepo` cloud task starts, cyclopsctl commits and pushes project files to GitHub `origin` (keeping `.cyclopsctl/` and `.env` uncommitted). Private repos must grant access to the Cursor GitHub app.
+- Billed as standard Grok Build **usage** on your existing `CURSOR_API_KEY` (no second credential).
+- Before a `needsRepo` cloud task starts, cyclopsctl commits and pushes project files to GitHub `origin` (keeping `.cyclopsctl/` and `.env` uncommitted). Private repos must grant access to the Grok Build GitHub app.
 - Results write to `.cyclopsctl/cloud/results/` (or the task's `resultPath`), skipping local update and `[verification]`. Ctrl+C during polling leaves the remote run active so the next run reattaches.
 - When cloud tasks block completion (`[cloud]` disabled, dirty `needsRepo` tree, or only cloud tasks left), cyclopsctl stops with **exit code `6`** and prints each held check. Guides: [`docs/tasks/cloud-cycle.md`](docs/tasks/cloud-cycle.md), [`docs/tasks/cloud-held-exit.md`](docs/tasks/cloud-held-exit.md).
 
@@ -277,7 +277,7 @@ Polls GitHub issues and pull requests via the local `gh` CLI into `.cyclopsctl/f
 | `cyclopsctl audit` | Read-only security/quality audit (optional scanners + worker/merge agents → `.cyclopsctl/audit/report.md`) |
 | `cyclopsctl factory` | GitHub listener (`factory listen`, `factory status`) |
 | `cyclopsctl status` | Crash-recovery state (`state.json`) and tag-scoped run history summary |
-| `cyclopsctl models` | List discovered Cursor models and tier/preset mappings |
+| `cyclopsctl models` | List discovered Grok Build models and tier/preset mappings |
 
 Shared flags across commands: `--project-root PATH`, `--config FILE`, `--no-env`, `--plain`. `cyclopsctl.toml` at `<project-root>` is auto-discovered. `python -m cyclopsctl …` is equivalent to `cyclopsctl …`.
 
@@ -325,7 +325,7 @@ See [`cyclopsctl.toml.example`](cyclopsctl.toml.example) for the complete TOML s
 | `ai-context/topics/*.md` | Update agent / human | Path- and tag-scoped subsystem docs selectively inlined per task |
 | `.cyclopsctl/memory/facts.jsonl` | Update agent + orchestrator | Durable project and runtime facts injected into implementation prompts |
 | `.cyclopsctl/project.json` | Orchestrator (`init` / `upgrade`) | Layout version (`v2`), installed `cyclopsctl` version, and applied migration history |
-| `.cursor/skills/cyclopsctl/SKILL.md` | Installed reference | Cursor agent skill for ad-hoc CLI usage outside orchestrated runs |
+| `.cursor/skills/cyclopsctl/SKILL.md` | Installed reference | Grok Build agent skill for ad-hoc CLI usage outside orchestrated runs |
 
 ---
 
