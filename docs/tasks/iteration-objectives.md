@@ -13,30 +13,41 @@ Each tag entry (`IterationObjective`):
 | JSON key | Field | Rules |
 |----------|--------|--------|
 | `measure` | `measure` | Required command: non-empty, at most 400 characters, no newline |
-| `check` | `check` | Optional; same command rules when present |
+| `check` | `check` | Optional; same command rules when present (rejects `null`) |
+| `screen` | `screen` | Optional; same command rules when present (rejects `null`) |
 | `direction` | `direction` | `max` or `min` |
 | `target` | `target` | Optional finite number when present |
+| `confirmRuns` | `confirm_runs` | Optional integer `>= 1` (default `1`, omitted on save when `1`; rejects booleans) |
+| `minDelta` | `min_delta` | Optional finite number `>= 0` (default `0.0`, omitted on save when `0.0`; rejects booleans) |
+| `maxCost` | `max_cost` | Optional finite number `> 0` (default `None`, omitted on save when `None`; rejects `null` and booleans) |
 | `maxAttempts` | `max_attempts` | Integer `>= 1` |
 | `plateau` | `plateau` | Integer `>= 1` |
 | `maxFailures` | `max_failures` | Required integer `>= 1` (omitting it is invalid) |
 | `deadline` | `deadline` | `null` or an ISO-8601 instant with a timezone (`Z` accepted) |
 | `status` | `status` | `pending`, `running`, `done`, or `stopped` |
-| `reason` | `reason` | Required terminal reason when status is `done` or `stopped` (`attempts`, `failures`, `target`, `plateau`, `deadline`, `planner`, `operator`); must be `null` otherwise |
+| `reason` | `reason` | Required terminal reason when status is `done` or `stopped` (`attempts`, `failures`, `target`, `budget`, `plateau`, `deadline`, `planner`, `operator`); must be `null` otherwise |
 | `barrenPlans` | `barren_plans` | Integer `>= 0` |
 | `measurements` | `measurements` | List; index must equal `n` |
 | `best` | `best` | `null` or `{n, score, tree, at}` |
 
-Unknown keys on the document or an objective are rejected. `check` and `target` are the only optional objective keys; they are omitted from `to_dict` when unset.
+Unknown keys on the document or an objective are rejected. Optional objective keys (`check`, `target`, `screen`, `confirmRuns`, `minDelta`, `maxCost`) are omitted from `to_dict` when at their default/`None`.
 
 ### Measurements
 
 `ok: true` requires `score` (finite number) and must not include `error`. `ok: false` requires a non-empty single-line `error` and must not include `score`. Both shapes require `n`, `ok`, `parts`, `log`, `at`, and `tree`.
 
-- `parts`: object, at most 20 keys; values are finite numbers or strings (booleans rejected).
+- `parts`: object, at most 100 keys; values are finite numbers or strings (booleans rejected).
 - `log`: `null` or a project-relative path (no absolute path, no `..`).
 - `at`: timezone-aware ISO-8601 instant.
 - `tree`: `null` or a commit SHA with no whitespace. `best.tree` is required (not null).
+- `samples`: optional on `ok: true` only (omitted when `None`); non-empty list of finite numbers (booleans rejected).
+- `cost`: optional on `ok: true` and `ok: false` (omitted when `None`); finite number `>= 0` (booleans rejected).
+
+### Improvement and cost helpers
+
+- `is_strict_improvement(direction, score, best, *, min_delta=0.0)` returns `True` when `best is None`, otherwise `score > best.score + min_delta` (`max`) or `score < best.score - min_delta` (`min`). `apply_iteration_measurement` passes `objective.min_delta`.
+- `total_cost(measurements)` sums non-`None` `cost` values across both `ok: true` and `ok: false` measurements (returning `0.0` when absent).
 
 ## Tests
 
-`tests/test_iteration_objectives.py` covers round-trip, a missing file, an invalid version, a bad measurement score, and check/target validation.
+`tests/test_iteration_objectives.py` covers legacy v1 default loading and omission on save, round-trip with all v2 optional fields and `reason="budget"`, invalid-field rejection, `is_strict_improvement` with `min_delta`, `total_cost`, and `matching_stop_reason` precedence.
