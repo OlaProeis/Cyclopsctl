@@ -21,6 +21,7 @@ from cyclopsctl.iteration_objectives import (
     plateau_streak,
     resolve_objectives_path,
     save_objective,
+    total_cost,
 )
 from cyclopsctl.iteration_tree import best_ref, restore_winning_tree
 from cyclopsctl.status import OperatorCommandRefused, refuse_operator_cli
@@ -130,6 +131,16 @@ def format_iterate_status_plain(
         f"Plateau streak: {plateau_streak(objective.measurements, objective.best)}",
         f"Failure streak: {failure_streak(objective.measurements)}",
     ]
+    if objective.screen is not None:
+        lines.append(f"Screen: {objective.screen}")
+    if objective.confirm_runs > 1:
+        lines.append(f"Confirm runs: {objective.confirm_runs}")
+    if objective.min_delta > 0:
+        lines.append(f"Min delta: {objective.min_delta}")
+    if any(m.cost is not None for m in objective.measurements) or objective.max_cost is not None:
+        lines.append(f"Total cost: {total_cost(objective.measurements)}")
+    if objective.max_cost is not None:
+        lines.append(f"Max cost: {objective.max_cost}")
     if objective.best is not None:
         lines.append(f"Winning score: {objective.best.score}")
     else:

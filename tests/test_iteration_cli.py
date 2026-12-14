@@ -95,6 +95,59 @@ def test_iterate_status_plain_with_fixture_objective(tmp_path: Path, capsys) -> 
     assert "Measurements: 1" in captured.out
     assert "Max attempts: 5" in captured.out
     assert "Winning score: 0.5" in captured.out
+    assert "Screen:" not in captured.out
+    assert "Confirm runs:" not in captured.out
+    assert "Min delta:" not in captured.out
+    assert "Total cost:" not in captured.out
+    assert "Max cost:" not in captured.out
+
+
+def test_iterate_status_plain_shows_optional_fields_when_configured(
+    tmp_path: Path, capsys
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    objective = IterationObjective(
+        measure="python score.py",
+        direction="max",
+        max_attempts=5,
+        plateau=3,
+        max_failures=2,
+        deadline=None,
+        status="running",
+        reason=None,
+        barren_plans=0,
+        screen="python filter.py",
+        confirm_runs=3,
+        min_delta=0.01,
+        max_cost=100.0,
+        measurements=[
+            Measurement(
+                n=0,
+                ok=True,
+                score=0.5,
+                at="2026-01-01T00:00:00+00:00",
+                cost=2.5,
+            ),
+            Measurement(
+                n=1,
+                ok=False,
+                at="2026-01-02T00:00:00+00:00",
+                error="measure failed",
+                cost=1.0,
+            ),
+        ],
+    )
+    save_objective(resolve_objectives_path(root), "master", objective)
+
+    code = main(["iterate", "status", "--project-root", str(root)])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Screen: python filter.py" in captured.out
+    assert "Confirm runs: 3" in captured.out
+    assert "Min delta: 0.01" in captured.out
+    assert "Total cost: 3.5" in captured.out
+    assert "Max cost: 100.0" in captured.out
 
 
 def test_iterate_status_json_with_fixture_objective(tmp_path: Path, capsys) -> None:
@@ -129,6 +182,58 @@ def test_iterate_status_json_with_fixture_objective(tmp_path: Path, capsys) -> N
     assert code == 0
     payload = json.loads(captured.out)
     assert payload == objective.to_dict()
+
+
+def test_iterate_status_json_includes_configured_optional_fields(
+    tmp_path: Path, capsys
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    objective = IterationObjective(
+        measure="python score.py",
+        direction="max",
+        max_attempts=5,
+        plateau=3,
+        max_failures=2,
+        deadline=None,
+        status="pending",
+        reason=None,
+        barren_plans=0,
+        screen="python filter.py",
+        confirm_runs=2,
+        min_delta=0.05,
+        max_cost=50.0,
+        measurements=[
+            Measurement(
+                n=0,
+                ok=True,
+                score=1.0,
+                at="2026-01-01T00:00:00+00:00",
+                cost=10.0,
+            )
+        ],
+    )
+    save_objective(resolve_objectives_path(root), "master", objective)
+
+    code = main(
+        [
+            "iterate",
+            "status",
+            "--project-root",
+            str(root),
+            "--format",
+            "json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert payload == objective.to_dict()
+    assert payload["screen"] == "python filter.py"
+    assert payload["confirmRuns"] == 2
+    assert payload["minDelta"] == 0.05
+    assert payload["maxCost"] == 50.0
+    assert payload["measurements"][0]["cost"] == 10.0
 
 
 def _running_objective(tree: str = "abc123") -> IterationObjective:
