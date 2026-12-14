@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from cyclopsctl.iteration_objectives import BestRecord, IterationObjective, Measurement
 from cyclopsctl.prompt import (
@@ -35,6 +36,12 @@ def test_iteration_section_omits_optional_fields_at_defaults() -> None:
     assert "Confirm runs:" not in text
     assert "Minimum improvement (min_delta):" not in text
     assert "Budget:" not in text
+    assert "Protected paths (DO NOT MODIFY):" not in text
+    assert "Preserved artifact paths" not in text
+    assert "Current hypothesis:" not in text
+    assert "Strategy:" not in text
+    assert "Research domain guidance" not in text
+    assert "Lean domain guidance" not in text
 
 
 def test_iteration_section_includes_optional_fields_when_configured() -> None:
@@ -116,3 +123,72 @@ def test_append_iteration_section_preserves_handover_body() -> None:
     assert combined.startswith(body.rstrip())
     assert "## Iteration" in combined
     assert "Attempt: 3" in combined
+
+
+def test_iteration_section_includes_protected_and_preserve_paths() -> None:
+    objective = _objective(
+        protected_paths=["src/core/**", "docs/invariants.md"],
+        preserve_paths=["experiments/**"],
+    )
+    text = render_iteration_implementation_section(objective=objective, attempt=1)
+    assert (
+        "Protected paths (DO NOT MODIFY): src/core/**, docs/invariants.md" in text
+    )
+    assert (
+        "Preserved artifact paths (persist across reverts): experiments/**" in text
+    )
+
+
+def test_iteration_section_includes_hypothesis_and_strategy() -> None:
+    text = render_iteration_implementation_section(
+        objective=_objective(),
+        attempt=2,
+        hypothesis="Switch to a sparse basis.",
+        strategy="explore",
+    )
+    assert "Current hypothesis: Switch to a sparse basis." in text
+    assert "Strategy: explore" in text
+
+
+def test_iteration_section_loads_planner_meta_from_project_root(tmp_path: Path) -> None:
+    meta_dir = tmp_path / ".cyclopsctl"
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "iteration-planner-meta.json").write_text(
+        json.dumps(
+            {
+                "tag": "demo",
+                "hypothesis": "Test counterexample at n=0.",
+                "strategy": "falsify",
+            }
+        ),
+        encoding="utf-8",
+    )
+    text = render_iteration_implementation_section(
+        objective=_objective(),
+        attempt=1,
+        project_root=tmp_path,
+        tag="demo",
+    )
+    assert "Current hypothesis: Test counterexample at n=0." in text
+    assert "Strategy: falsify" in text
+
+
+def test_iteration_section_appends_research_domain_guidance() -> None:
+    text = render_iteration_implementation_section(
+        objective=_objective(domain="research"),  # type: ignore[arg-type]
+        attempt=1,
+    )
+    assert "## Research domain guidance" in text
+    assert "Falsify before you optimize" in text
+    assert text.index("Do not run `cyclopsctl tasks set-status`") < text.index(
+        "## Research domain guidance"
+    )
+
+
+def test_iteration_section_appends_lean_domain_guidance() -> None:
+    text = render_iteration_implementation_section(
+        objective=_objective(domain="lean"),  # type: ignore[arg-type]
+        attempt=1,
+    )
+    assert "## Lean domain guidance" in text
+    assert "No proof shortcuts" in text
