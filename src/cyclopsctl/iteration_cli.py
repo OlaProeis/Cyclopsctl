@@ -14,6 +14,7 @@ from cyclopsctl.config import resolve_project_root
 from cyclopsctl.subprocess_util import run_text
 from cyclopsctl.iteration_objectives import (
     IterationObjective,
+    Measurement,
     ObjectivesCorruptError,
     ObjectivesError,
     failure_streak,
@@ -111,6 +112,19 @@ def _winning_ref_sha(project_root: Path, tag: str) -> str | None:
     return text or None
 
 
+def _latest_ok_measurement(measurements: list[Measurement]) -> Measurement | None:
+    for measurement in reversed(measurements):
+        if measurement.ok:
+            return measurement
+    return None
+
+
+def _failed_constraint_names(constraints: dict[str, bool] | None) -> list[str]:
+    if not constraints:
+        return []
+    return sorted(name for name, passed in constraints.items() if not passed)
+
+
 def format_iterate_status_plain(
     *,
     tag: str,
@@ -141,6 +155,20 @@ def format_iterate_status_plain(
         lines.append(f"Total cost: {total_cost(objective.measurements)}")
     if objective.max_cost is not None:
         lines.append(f"Max cost: {objective.max_cost}")
+    if objective.domain != "default":
+        lines.append(f"Domain: {objective.domain}")
+    if objective.protected_paths:
+        count = len(objective.protected_paths)
+        lines.append(f"Protected paths: {count} pattern(s)")
+    if objective.preserve_paths:
+        count = len(objective.preserve_paths)
+        lines.append(f"Preserve paths: {count} pattern(s)")
+    if objective.pivot_after is not None:
+        lines.append(f"Pivot after: {objective.pivot_after}")
+    latest_ok = _latest_ok_measurement(objective.measurements)
+    if latest_ok is not None and not latest_ok.valid:
+        failed = _failed_constraint_names(latest_ok.constraints)
+        lines.append(f"Latest validity: invalid ({', '.join(failed)})")
     if objective.best is not None:
         lines.append(f"Winning score: {objective.best.score}")
     else:

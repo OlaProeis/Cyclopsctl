@@ -100,6 +100,11 @@ def test_iterate_status_plain_with_fixture_objective(tmp_path: Path, capsys) -> 
     assert "Min delta:" not in captured.out
     assert "Total cost:" not in captured.out
     assert "Max cost:" not in captured.out
+    assert "Domain:" not in captured.out
+    assert "Protected paths:" not in captured.out
+    assert "Preserve paths:" not in captured.out
+    assert "Pivot after:" not in captured.out
+    assert "Latest validity:" not in captured.out
 
 
 def test_iterate_status_plain_shows_optional_fields_when_configured(
@@ -148,6 +153,96 @@ def test_iterate_status_plain_shows_optional_fields_when_configured(
     assert "Min delta: 0.01" in captured.out
     assert "Total cost: 3.5" in captured.out
     assert "Max cost: 100.0" in captured.out
+
+
+def test_iterate_status_plain_shows_research_fields_when_configured(
+    tmp_path: Path, capsys
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    objective = IterationObjective(
+        measure="python score.py",
+        direction="max",
+        max_attempts=5,
+        plateau=3,
+        max_failures=2,
+        deadline=None,
+        status="running",
+        reason=None,
+        barren_plans=0,
+        domain="research",
+        protected_paths=["src/**/*.py"],
+        preserve_paths=["docs/report.md", "data/**"],
+        pivot_after=4,
+        measurements=[
+            Measurement(
+                n=0,
+                ok=True,
+                score=0.5,
+                at="2026-01-01T00:00:00+00:00",
+            )
+        ],
+    )
+    save_objective(resolve_objectives_path(root), "master", objective)
+
+    code = main(["iterate", "status", "--project-root", str(root)])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Domain: research" in captured.out
+    assert "Protected paths: 1 pattern(s)" in captured.out
+    assert "Preserve paths: 2 pattern(s)" in captured.out
+    assert "Pivot after: 4" in captured.out
+    assert "Latest validity:" not in captured.out
+
+
+def test_iterate_status_plain_shows_latest_validity_when_invalid(
+    tmp_path: Path, capsys
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    objective = IterationObjective(
+        measure="python score.py",
+        direction="max",
+        max_attempts=5,
+        plateau=3,
+        max_failures=2,
+        deadline=None,
+        status="running",
+        reason=None,
+        barren_plans=0,
+        measurements=[
+            Measurement(
+                n=0,
+                ok=True,
+                score=0.5,
+                at="2026-01-01T00:00:00+00:00",
+                valid=True,
+                constraints={"energy_conserved": True},
+            ),
+            Measurement(
+                n=1,
+                ok=False,
+                at="2026-01-02T00:00:00+00:00",
+                error="cmd failed",
+            ),
+            Measurement(
+                n=2,
+                ok=True,
+                score=0.6,
+                at="2026-01-03T00:00:00+00:00",
+                valid=False,
+                constraints={"energy_conserved": False, "mass_positive": False, "bounded": True},
+            ),
+        ],
+    )
+    save_objective(resolve_objectives_path(root), "master", objective)
+
+    code = main(["iterate", "status", "--project-root", str(root)])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert (
+        "Latest validity: invalid (energy_conserved, mass_positive)" in captured.out
+    )
 
 
 def test_iterate_status_json_with_fixture_objective(tmp_path: Path, capsys) -> None:
@@ -234,6 +329,56 @@ def test_iterate_status_json_includes_configured_optional_fields(
     assert payload["minDelta"] == 0.05
     assert payload["maxCost"] == 50.0
     assert payload["measurements"][0]["cost"] == 10.0
+
+
+def test_iterate_status_json_includes_research_fields(tmp_path: Path, capsys) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    objective = IterationObjective(
+        measure="python score.py",
+        direction="max",
+        max_attempts=5,
+        plateau=3,
+        max_failures=2,
+        deadline=None,
+        status="running",
+        reason=None,
+        barren_plans=0,
+        domain="lean",
+        protected_paths=["proof/**"],
+        pivot_after=2,
+        measurements=[
+            Measurement(
+                n=0,
+                ok=True,
+                score=1.0,
+                at="2026-01-01T00:00:00+00:00",
+                valid=False,
+                constraints={"no_sorry": False},
+            )
+        ],
+    )
+    save_objective(resolve_objectives_path(root), "master", objective)
+
+    code = main(
+        [
+            "iterate",
+            "status",
+            "--project-root",
+            str(root),
+            "--format",
+            "json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert payload == objective.to_dict()
+    assert payload["domain"] == "lean"
+    assert payload["protectedPaths"] == ["proof/**"]
+    assert payload["pivotAfter"] == 2
+    assert payload["measurements"][0]["valid"] is False
+    assert payload["measurements"][0]["constraints"] == {"no_sorry": False}
 
 
 def _running_objective(tree: str = "abc123") -> IterationObjective:
