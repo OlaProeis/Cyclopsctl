@@ -5,7 +5,7 @@ Cross-attempt context for the iteration planner: append-only JSONL on disk plus 
 ## On-disk log
 
 - Path: `.cyclopsctl/logs/iteration-ledger.jsonl` (`resolve_iteration_ledger_path`).
-- `append_iteration_ledger` appends one line per measure or plan event (`kind`, `tag`, `time`, optional `n`, `attempt`, trimmed `diffstat`, plan `summary`).
+- `append_iteration_ledger` appends one line per measure or plan event (`kind`, `tag`, `time`, optional `n`, `attempt`, trimmed `diffstat`, plan `summary`, and optional `valid`, `constraints`, `hypothesis`, `strategy`).
 - `load_iteration_ledger` returns parsed lines for a tag; corrupt or foreign-tag lines are skipped.
 
 ## Planner-facing rows
@@ -20,6 +20,7 @@ Cross-attempt context for the iteration planner: append-only JSONL on disk plus 
 | `diffstat` | Ledger measure meta for that `n` |
 | `samples` | Measurement `samples` when not `None` (confirm-on-win variance) |
 | `cost` | Measurement `cost` when not `None` (per-attempt spend) |
+| `valid`, `constraints`, `hypothesis`, `strategy` | Measurement when set, otherwise the measure or plan ledger line |
 
 `samples` and `cost` are omitted when unset so older objectives without those fields produce unchanged ledger rows.
 

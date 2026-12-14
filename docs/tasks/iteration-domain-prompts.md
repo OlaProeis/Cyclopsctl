@@ -27,7 +27,7 @@ Optional planner guidance for research and Lean scored-loop objectives. Text liv
 
 ## Planner assembly
 
-`iterate-prompt.md` includes a `{{DOMAIN_GUIDANCE}}` slot (after the task-queue summary). Later wiring in `iteration_plan.py` substitutes the full text of the matching domain template, or an empty string for `default`.
+`iterate-prompt.md` includes a `{{DOMAIN_GUIDANCE}}` slot (after the task-queue summary). `iteration_plan.py` substitutes the full text of the matching domain template, or an empty string for `default`. See `docs/tasks/iteration-plan-hypothesis.md`.
 
 The same domain files are intended for attempt implementation prompts in `prompt.py` (see `iteration-implementation-prompt.md`).
 
