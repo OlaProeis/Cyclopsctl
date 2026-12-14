@@ -1,7 +1,7 @@
 ---
 id: desk-start-all
-description: Sequential desk start-all, skip toggle, and idle code reload
-paths: src/cyclopsctl/desk_session.py, src/cyclopsctl/desk_tui.py, tests/test_desk_session.py, tests/test_desk_tui.py
+description: Desk start-all idle reload
+paths: src/cyclopsctl/desk_session.py
 tags: desk
 ---
 

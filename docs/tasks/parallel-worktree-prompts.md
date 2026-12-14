@@ -7,7 +7,7 @@ Each member of a multi-task batch (anchor and partners) must receive its **own**
 | Function | Role |
 |----------|------|
 | `render_parallel_worktree_handover` | In-memory handover for one task id: same sections as `write_next_handover` via `render_synced_handover` (details, test strategy, test budget, cloud deps, complexity from main), with `## Environment` showing the **worktree** root. Inserts `## Parallel worktree` before `## Current Task:`. |
-| `compose_parallel_worktree_implementation_prompt` | Wraps that body with `compose_agent_prompt` (ai-context + task-scoped facts loaded from the **main** checkout). |
+| `compose_parallel_worktree_implementation_prompt` | Wraps that body with `compose_agent_prompt` (ai-context + task-scoped facts loaded from the **main** checkout). Resolves and stores that member's topic ids first; see `parallel-member-topics.md`. |
 
 Task metadata and facts always come from `main_project_root`. The agent’s cwd is `worktree_root`.
 

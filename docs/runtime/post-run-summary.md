@@ -40,7 +40,7 @@ When `cyclopsctl run --resume` skips completed parent tasks, a second table (or 
 | Title | `CycleOutcome.task_title` (truncated in Rich mode) |
 | Model | `CycleOutcome.model_id` |
 | Duration | `CycleOutcome.duration_seconds` via `format_duration` |
-| Verification | `CycleOutcome.verification_result` (styled in Rich: passed/failed/interrupted) |
+| Verification | `CycleOutcome.verification_result` (styled in Rich: passed/failed/interrupted/reopened/recovered — see [operator-task-language.md](../cli/operator-task-language.md)) |
 
 ## Data flow
 

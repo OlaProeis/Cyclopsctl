@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+import inspect
 import json
 import logging
 import os
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Queue
-from typing import Any, Callable, TypedDict
+from typing import Any, Callable, Literal, TypedDict
 
 from cyclopsctl.desk_queue import (
     DeskQueueCorruptError,
@@ -31,6 +34,7 @@ def task_status_is_runnable(status: str | None) -> bool:
     """Whether a task status may still drive desk cycle / continuation logic."""
     return (status or "").strip() in _TASK_RUNNABLE_STATUSES
 from cyclopsctl.desk_run import result_path, run_lock_anchor, stop_request_path
+from cyclopsctl.failure_recovery import RecoveryDecision, recover_failed_run
 from cyclopsctl.host import (
     MEMORY_HEADROOM_MIN_FRACTION,
     MEMORY_HEADROOM_POLL_SECONDS,
@@ -77,8 +81,18 @@ _IMMEDIATE_DEATHS_BEFORE_CRASH = 2
 _HOST_PRESSURE_MAX_WAIT_SECONDS = 600.0
 _CHECKOUT_BUSY_ERROR = "checkout is busy"
 _SUPERVISION_LOGGER_NAME = "cyclopsctl.desk.supervision"
+_WINDOWS_NATIVE_CRASH_CODES = frozenset({0xC0000005, 0xC0000409})
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 DESK_JSON_NAME = "desk.json"
+
+
+@dataclass(frozen=True)
+class SetupOutcome:
+    """Typed outcome returned by ``spawn_setup_child``."""
+
+    status: Literal["ok", "deferred", "failed"] = "ok"
+    error: str = ""
 
 
 class DeskRunResult(TypedDict, total=False):
@@ -93,6 +107,110 @@ class DeskRunResult(TypedDict, total=False):
     task_id: int | None
     error_type: str
     reason: str
+    failure_class: str
+    failure_fingerprint: str
+    internal_error_bundle: str
+
+
+def _timestamp_to_iso(ts: float) -> str:
+    return (_EPOCH + timedelta(seconds=ts)).isoformat().replace("+00:00", "Z")
+
+
+def _iso_to_timestamp(value: str | None) -> float | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (dt - _EPOCH).total_seconds()
+
+
+def _is_native_crash_exit_code(exit_code: int | None) -> bool:
+    if exit_code is None or isinstance(exit_code, bool):
+        return False
+    return (exit_code & 0xFFFFFFFF) in _WINDOWS_NATIVE_CRASH_CODES
+
+
+def _crash_log_modified_after(desk_dir: Path, last_spawn_at: str | None) -> bool:
+    spawn_ts = _iso_to_timestamp(last_spawn_at)
+    if spawn_ts is None:
+        return False
+    crash_log = _desk_log_path(desk_dir).parent / "crash.log"
+    if not crash_log.is_file():
+        return False
+    try:
+        return crash_log.stat().st_mtime > spawn_ts
+    except OSError:
+        return False
+
+
+def _detect_native_crash(
+    desk_dir: Path,
+    target: Row | ManualRun,
+    exit_code: int | None = None,
+) -> bool:
+    code = exit_code if exit_code is not None else target.last_exit_code
+    if _is_native_crash_exit_code(code):
+        return True
+    return _crash_log_modified_after(desk_dir, target.last_spawn_at)
+
+
+def _load_desk_config(desk_dir: Path) -> Any:
+    from cyclopsctl.config import (
+        DeskConfig,
+        discover_config_path,
+        load_config_file,
+        parse_desk_config,
+    )
+    from cyclopsctl.errors import ConfigError
+
+    project_root = _desk_project_root(desk_dir)
+    config_path = discover_config_path(None, project_root)
+    if config_path is None:
+        return DeskConfig()
+    try:
+        file_cfg = load_config_file(config_path)
+        return parse_desk_config({}, file_cfg)
+    except (OSError, ConfigError) as exc:
+        logger.warning("using default [desk] config (%s): %s", config_path, exc)
+        return DeskConfig()
+
+
+def write_restart_context(
+    desk_dir: Path,
+    new_run_id: str,
+    *,
+    previous_run_id: str,
+    attempt: int,
+    reason: str = "",
+    error_type: str = "",
+    failure_class: str = "",
+    task_id: int | None = None,
+    native_crash: bool = False,
+) -> Path:
+    """Write ``.cyclopsctl/desk/restart-context/<new-run-id>.json`` atomically."""
+    path = desk_dir / "restart-context" / f"{new_run_id}.json"
+    payload = (
+        json.dumps(
+            {
+                "previous_run_id": previous_run_id,
+                "attempt": attempt,
+                "reason": reason,
+                "error_type": error_type,
+                "failure_class": failure_class,
+                "task_id": task_id,
+                "native_crash": native_crash,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    write_atomic(path, payload)
+    return path
 
 
 def desk_dir_for(project_root: Path) -> Path:
@@ -695,6 +813,13 @@ def _run_ended_by_lock(desk_dir: Path, run_id: str) -> bool:
     return True
 
 
+def _format_exit_code(code: int | None) -> str:
+    """Format a subprocess exit code with unsigned 32-bit hex (helpful for Windows NTSTATUS)."""
+    if code is None:
+        return "unknown"
+    return f"{code} (0x{code & 0xFFFFFFFF:08X})"
+
+
 def _supervision_worker(
     desk_dir: Path,
     live_runs: dict[str, dict[str, Any]],
@@ -719,9 +844,18 @@ def _supervision_worker(
         for run_id in list(tracked.keys()):
             try:
                 ended = False
+                exit_code: int | None = None
                 if run_id in handle_by_run:
-                    if _run_ended_by_handle(handle_by_run[run_id]):
+                    handle = handle_by_run[run_id]
+                    if _run_ended_by_handle(handle):
                         ended = True
+                        raw_code = getattr(handle, "returncode", None)
+                        if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                            exit_code = raw_code
+                        elif callable(getattr(handle, "poll", None)):
+                            polled = handle.poll()
+                            if isinstance(polled, int) and not isinstance(polled, bool):
+                                exit_code = polled
                 else:
                     due = now - last_lock_poll.get(run_id, 0.0) >= _SUPERVISION_LOCK_POLL_SECONDS
                     if not due:
@@ -732,6 +866,12 @@ def _supervision_worker(
                 if not ended:
                     continue
                 result = _read_desk_run_result(desk_dir, run_id, log)
+                if result is None and exit_code is not None:
+                    log.warning(
+                        "run %s exited without result (exit_code=%s)",
+                        run_id,
+                        _format_exit_code(exit_code),
+                    )
                 event_queue.put((run_id, result))
                 tracked.pop(run_id, None)
                 handle_by_run.pop(run_id, None)
@@ -840,13 +980,43 @@ def _parked_event(statuses: list[str]) -> str:
     return ", ".join(parts) if parts else "no runnable tasks remain"
 
 
+def _desk_project_root(desk_dir: Path) -> Path:
+    """Project root for a desk directory at ``<root>/.cyclopsctl/desk``."""
+    return desk_dir.parent.parent
+
+
+def _objective_open_for_tag(project_root: Path, tag: str) -> bool:
+    """True when the tag's scored loop is still ``pending`` or ``running``."""
+    try:
+        from cyclopsctl.iteration import objective_is_open
+
+        return objective_is_open(project_root, tag)
+    except Exception:
+        return False
+
+
 def _classify_completed(
     cycles: int | str,
     statuses: list[str],
     done_at_start: int | None,
+    *,
+    project_root: Path | None = None,
+    tag: str = "",
 ) -> _OutcomeDecision:
     """Map a ``completed`` result onto the PRD outcome table."""
     if all(status in _FINISHED_TASK_STATUSES for status in statuses):
+        if (
+            statuses
+            and project_root is not None
+            and tag
+            and _objective_open_for_tag(project_root, tag)
+        ):
+            return _OutcomeDecision(
+                "waiting",
+                "scored loop still running",
+                "restart",
+                1,
+            )
         return _OutcomeDecision(
             "completed",
             "every task is done or cancelled",
@@ -871,6 +1041,52 @@ def _classify_completed(
     )
 
 
+def _result_failure_class(result: DeskRunResult | None) -> str:
+    if result is None:
+        return ""
+    value = result.get("failure_class")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _result_failure_fingerprint(result: DeskRunResult | None) -> str:
+    if result is None:
+        return ""
+    value = result.get("failure_fingerprint")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _result_internal_error_bundle(result: DeskRunResult | None) -> str:
+    if result is None:
+        return ""
+    value = result.get("internal_error_bundle")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _result_error_type(result: DeskRunResult | None) -> str:
+    if result is None:
+        return ""
+    value = result.get("error_type")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _result_task_id(result: DeskRunResult | None) -> int | None:
+    if result is None:
+        return None
+    value = result.get("task_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _result_exit_code(result: DeskRunResult | None) -> int | None:
+    if result is None:
+        return None
+    value = result.get("exit_code")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
 def _decision_for_target(
     cycles: int | str,
     done_at_start: int | None,
@@ -878,6 +1094,8 @@ def _decision_for_target(
     outcome: str | None,
     result: DeskRunResult | None,
     task_store_reader: Callable[[str], Any],
+    recovery: RecoveryDecision | None = None,
+    project_root: Path | None = None,
 ) -> _OutcomeDecision:
     if outcome is None or outcome in ("host_pressure", "sharing_lock"):
         if outcome == "host_pressure":
@@ -897,12 +1115,36 @@ def _decision_for_target(
     if outcome == "stopped":
         return _OutcomeDecision("stopped", _result_reason(result) or "stopped", "stop")
     if outcome == "failed":
-        return _OutcomeDecision("failed", _result_reason(result) or "failed", "stop")
+        failure_class = _result_failure_class(result)
+        reason = _result_reason(result)
+        if failure_class == "orchestrator_internal":
+            bundle = _result_internal_error_bundle(result)
+            if bundle and bundle not in reason:
+                event = f"{reason} ({bundle})" if reason else bundle
+            else:
+                event = reason or "orchestrator_internal"
+            return _OutcomeDecision("failed", event, "stop")
+        if failure_class == "operator_required":
+            return _OutcomeDecision(
+                "needs_operator",
+                reason or "operator_required",
+                "stop",
+            )
+        if failure_class == "infra_transient":
+            return _OutcomeDecision("waiting", reason or "infra_transient", "restart")
+        if recovery is not None and recovery.restart:
+            return _OutcomeDecision("waiting", recovery.event, "restart")
+        final_reason = reason or "failed"
+        if recovery is not None and recovery.event:
+            final_reason = recovery.event
+        return _OutcomeDecision("failed", final_reason, "stop")
     if outcome == "completed":
         return _classify_completed(
             cycles,
             _task_statuses(task_store_reader, tag),
             done_at_start,
+            project_root=project_root,
+            tag=tag,
         )
     return _OutcomeDecision(outcome, _result_reason(result) or outcome, "stop")
 
@@ -956,7 +1198,7 @@ def _advance_pipeline(
     queue: QueueFile,
     finished_row_id: str,
     task_store_reader: Callable[[str], Any],
-    spawn_setup_child: Callable[[Row], Any],
+    spawn_setup_child: Callable[[Row], SetupOutcome | None],
     spawn_run_child: Callable[[Row | ManualRun, int], Any],
 ) -> None:
     queue.pipeline = [row_id for row_id in queue.pipeline if row_id != finished_row_id]
@@ -966,17 +1208,18 @@ def _advance_pipeline(
     if next_row is None:
         queue.pipeline.clear()
         return
-    spawn_setup_child(next_row)
-    if getattr(next_row, "_defer_advance", False):
-        next_row.status = "waiting"
-        if not next_row.last_event:
-            next_row.last_event = "waiting for checkout"
-        return
-    if getattr(next_row, "_setup_failed", False):
-        next_row.status = "failed"
-        next_row.last_event = str(getattr(next_row, "_setup_error", "") or "setup failed")
-        queue.pipeline.clear()
-        return
+    setup_outcome = spawn_setup_child(next_row)
+    if isinstance(setup_outcome, SetupOutcome):
+        if setup_outcome.status == "deferred":
+            next_row.status = "waiting"
+            if not next_row.last_event:
+                next_row.last_event = setup_outcome.error or "waiting for checkout"
+            return
+        if setup_outcome.status == "failed":
+            next_row.status = "failed"
+            next_row.last_event = setup_outcome.error or "setup failed"
+            queue.pipeline.clear()
+            return
     cycles = _cycles_to_spawn(next_row, task_store_reader)
     spawned = spawn_run_child(next_row, cycles)
     next_row.status = "running"
@@ -993,6 +1236,8 @@ def apply_outcome(
     task_store_reader: Callable[[str], Any],
     spawn_setup_child: Callable[[Row], Any],
     spawn_run_child: Callable[[Row | ManualRun, int], Any],
+    *,
+    exit_code: int | None = None,
 ) -> QueueFile:
     """Apply one supervision outcome to the matching row or manual run.
 
@@ -1000,12 +1245,19 @@ def apply_outcome(
     ``status`` field. ``spawn_setup_child(row)`` and
     ``spawn_run_child(target, cycles)`` run only when the outcome table says
     to advance or continue. A ``host_pressure`` result, a ``sharing_lock``
-    result, or a missing result sets ``waiting`` and appends
-    ``{"run_id": ...}`` to ``queue.restart_requests``.
-    Restart limits are applied later.
+    result, a missing result, a ``failed`` + ``infra_transient`` result, or a
+    recoverable ``failed`` result sets ``waiting`` and appends a restart
+    request to ``queue.restart_requests``. Restart limits are applied later.
     """
     log = _supervision_logger(desk_dir)
     outcome = _result_outcome(result)
+    failure_class = _result_failure_class(result)
+    recovery = (
+        recover_failed_run(desk_dir, result)
+        if outcome == "failed"
+        and failure_class not in ("orchestrator_internal", "operator_required", "infra_transient")
+        else None
+    )
     rows = _rows_for_run(queue, run_id)
     manuals = _manual_runs_for_run(queue, run_id)
     stop_pipeline = False
@@ -1026,7 +1278,15 @@ def apply_outcome(
         save_queue(desk_dir, queue)
         return queue
 
+    resolved_exit_code = exit_code if exit_code is not None else _result_exit_code(result)
+    error_type = _result_error_type(result)
+
     for target in targets:
+        if error_type:
+            target.last_error_type = error_type
+        if resolved_exit_code is not None:
+            target.last_exit_code = resolved_exit_code
+
         cycles = target.cycles if isinstance(target, Row) else target.cycles_requested
         decision = _decision_for_target(
             cycles,
@@ -1035,6 +1295,8 @@ def apply_outcome(
             outcome,
             result,
             task_store_reader,
+            recovery,
+            project_root=_desk_project_root(desk_dir),
         )
         target.status = decision.status  # type: ignore[assignment]
         target.last_event = decision.last_event
@@ -1043,10 +1305,7 @@ def apply_outcome(
             target.done_at_start = done_now
             spawned = spawn_run_child(target, decision.next_cycles or 0)
             if isinstance(spawned, str) and spawned:
-                if isinstance(target, Row):
-                    target.run_id = spawned
-                else:
-                    target.run_id = spawned
+                target.run_id = spawned
         elif decision.action == "restart":
             _enqueue_restart(queue, run_id)
         elif decision.action == "advance" and isinstance(target, Row) and not advanced:
@@ -1106,10 +1365,19 @@ def compute_remaining_cycles(
     return requested - (done_now - baseline)
 
 
-def replace_argv_for_restart(argv: list[str], remaining: int) -> list[str]:
-    """Drop ``--fresh`` and ``--task-id``, set ``--cycles``, and add ``--resume``."""
+def replace_argv_for_restart(
+    argv: list[str],
+    remaining: int,
+    *,
+    plain: bool = False,
+) -> list[str]:
+    """Drop ``--fresh`` and ``--task-id``, set ``--cycles``, and add ``--resume``.
+
+    When ``plain`` is True, also append ``--plain`` if not already present.
+    """
     replaced: list[str] = []
     has_resume = False
+    has_plain = False
     cycles_set = False
     index = 0
     while index < len(argv):
@@ -1131,31 +1399,71 @@ def replace_argv_for_restart(argv: list[str], remaining: int) -> list[str]:
             continue
         if token == "--resume":
             has_resume = True
+        if token == "--plain":
+            has_plain = True
         replaced.append(token)
         index += 1
     if not cycles_set:
         replaced.extend(["--cycles", str(remaining)])
     if not has_resume:
         replaced.append("--resume")
+    if plain and not has_plain:
+        replaced.append("--plain")
     return replaced
 
 
-def _row_restart_argv(desk_dir: Path, row: Row, remaining: int) -> list[str]:
-    project_root = desk_dir.parent.parent
+def _project_advanced_model(project_root: Path) -> str | None:
+    """Return the saved 9-10 family when ``[routing].advanced_model`` is set."""
+    config_path = project_root / "cyclopsctl.toml"
+    if not config_path.is_file():
+        return None
+    try:
+        from cyclopsctl.config import _parse_routing_section, load_config_file
+
+        routing = _parse_routing_section(load_config_file(config_path), project_root)
+    except (OSError, ValueError):
+        return None
+    if routing is None:
+        return None
+    return routing.advanced_model
+
+
+def build_row_run_argv(project_root: Path, row: Row, cycles: int) -> list[str]:
+    """Build the canonical ``cyclopsctl run`` argv for a desk row (initial spawn and restart)."""
     argv = [
         sys.executable,
         "-m",
         "cyclopsctl",
         "run",
         "--cycles",
-        str(remaining),
+        str(cycles),
         "--tag",
         row.tag,
         "--resume",
         "--project-root",
         str(project_root),
+        "--composer-tier",
+        row.composer_tier,
+        "--grok-tier",
+        row.grok_tier,
     ]
-    return replace_argv_for_restart(argv, remaining)
+    # A saved advanced_model is the project choice. --no-fable would force Grok
+    # only when that choice was never written (older queues).
+    if not row.fable_enabled and not _project_advanced_model(project_root):
+        argv.append("--no-fable")
+    return argv
+
+
+def _row_restart_argv(
+    desk_dir: Path,
+    row: Row,
+    remaining: int,
+    *,
+    plain: bool = False,
+) -> list[str]:
+    project_root = desk_dir.parent.parent
+    argv = build_row_run_argv(project_root, row, remaining)
+    return replace_argv_for_restart(argv, remaining, plain=plain)
 
 
 def _restart_subject_id(target: Row | ManualRun) -> str:
@@ -1195,11 +1503,17 @@ class PendingAction:
         *,
         host_pressure: bool = False,
         finished_row_id: str = "",
+        result: DeskRunResult | None = None,
+        native_crash: bool = False,
+        exit_code: int | None = None,
     ) -> None:
         self.kind = kind
         self.run_id = run_id
         self.host_pressure = host_pressure
         self.finished_row_id = finished_row_id
+        self.result = result
+        self.native_crash = native_crash
+        self.exit_code = exit_code
 
 
 def checkout_busy(desk_dir: Path) -> bool:
@@ -1285,12 +1599,14 @@ def pump_waiting_actions(
     task_store_reader: Callable[[str], Any],
     spawn_run_child: Callable[[Row | ManualRun, list[str]], Any],
     *,
-    clock: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] = time.time,
     memory_status: Callable[[], MemoryStatus | None] = host_memory_status,
     sleep_fn: Callable[[float], None] = time.sleep,
     checkout_busy_fn: Callable[[Path], bool] | None = None,
     spawn_setup_child: Callable[[Row], Any] | None = None,
     spawn_pipeline_run: Callable[[Row | ManualRun, int], Any] | None = None,
+    restart_timing: dict[str, tuple[float, int]] | None = None,
+    desk_config: Any | None = None,
 ) -> QueueFile:
     """Run deferred restarts and pipeline advances once the checkout is free.
 
@@ -1333,6 +1649,12 @@ def pump_waiting_actions(
             task_store_reader,
             spawn_run_child,
             clock=clock,
+            restart_timing=restart_timing,
+            result=action.result,
+            native_crash=action.native_crash,
+            exit_code=action.exit_code,
+            sleep_fn=sleep_fn,
+            desk_config=desk_config,
         )
     waiting_actions[:] = still_waiting
     return queue
@@ -1374,6 +1696,22 @@ def start_selection(
     return dispatch_start_key("g", desk_dir, is_busy=is_busy)
 
 
+def _invoke_spawn_run_child(
+    spawn_run_child: Callable[..., Any],
+    target: Row | ManualRun,
+    argv: list[str],
+    run_id: str,
+) -> Any:
+    """Pass ``run_id`` to ``spawn_run_child`` when it explicitly declares ``run_id``."""
+    try:
+        sig = inspect.signature(spawn_run_child)
+    except (TypeError, ValueError):
+        return spawn_run_child(target, argv)
+    if "run_id" in sig.parameters:
+        return spawn_run_child(target, argv, run_id=run_id)
+    return spawn_run_child(target, argv)
+
+
 def handle_restart_request(
     desk_dir: Path,
     queue: QueueFile,
@@ -1381,24 +1719,41 @@ def handle_restart_request(
     row_or_manual_run: Row | ManualRun,
     task_store_reader: Callable[[str], Any],
     spawn_run_child: Callable[[Row | ManualRun, list[str]], Any],
-    clock: Callable[[], float] = time.monotonic,
+    clock: Callable[[], float] = time.time,
+    *,
+    restart_timing: dict[str, tuple[float, int]] | None = None,
+    result: DeskRunResult | None = None,
+    native_crash: bool = False,
+    exit_code: int | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    desk_config: Any | None = None,
+    new_run_id: str | None = None,
 ) -> QueueFile:
-    """Apply remaining-cycle, argv, and restart-limit policy, then spawn or stop.
+    """Apply remaining-cycle, argv, and persisted circuit-breaker policy, then spawn or stop.
 
-    ``clock`` is monotonic time of the restart decision. Two replacement deaths
-    within ``_IMMEDIATE_DEATH_SECONDS`` of their spawn mark the subject
-    ``crashed``. Three restarts without a growth in the tag ``done`` count do
-    the same on the next request. Checkout gating and the host-pressure memory
-    wait run in ``pump_waiting_actions`` before this function is called.
+    ``clock`` returns epoch seconds of the restart decision (persisted on
+    ``last_spawn_at``). Circuit breakers persisted on ``Row`` / ``ManualRun``:
+    - Reset counters when ``done_now > restart_done_seen``.
+    - Halt (``crashed``) on 2 consecutive deaths within 15s of ``last_spawn_at``.
+    - Halt (``failed``) on 2 consecutive identical non-empty ``failure_fingerprint``
+      without ``done`` growth.
+    - Halt (``crashed``) at ``restarts_used >= max_restarts_without_progress``.
+    Writes ``.cyclopsctl/desk/restart-context/<new-run-id>.json`` before spawning.
     """
+    _ = restart_timing
     target = row_or_manual_run
     log = _supervision_logger(desk_dir)
+    cfg = desk_config if desk_config is not None else _load_desk_config(desk_dir)
     remaining = compute_remaining_cycles(target, task_store_reader)
     statuses = _task_statuses(task_store_reader, target.tag)
     done_now = _count_status(statuses, "done")
     subject = _restart_subject_id(target)
 
-    if remaining <= 0:
+    if remaining <= 0 and _objective_open_for_tag(
+        _desk_project_root(desk_dir), target.tag
+    ):
+        remaining = 1
+    elif remaining <= 0:
         outcome = _resolve_no_remaining(target, task_store_reader)
         if outcome == "partial":
             _stop_pipeline_for(queue, target)
@@ -1414,54 +1769,97 @@ def handle_restart_request(
         save_queue(desk_dir, queue)
         return queue
 
-    seen = getattr(target, "_restart_done_seen", None)
+    seen = target.restart_done_seen
+    if seen is None and target.restarts_used > 0 and isinstance(target.done_at_start, int):
+        seen = target.done_at_start
     if isinstance(seen, int) and done_now > seen:
         target.restarts_used = 0
-    target._restart_done_seen = done_now  # type: ignore[attr-defined]
+        target.immediate_deaths = 0
+        target.last_failure_fingerprint = ""
+    target.restart_done_seen = done_now
 
     now = clock()
-    last_spawn = getattr(target, "_last_spawn_monotonic", None)
-    immediate = int(getattr(target, "_immediate_deaths", 0) or 0)
-    if isinstance(last_spawn, (int, float)) and (now - float(last_spawn)) < _IMMEDIATE_DEATH_SECONDS:
-        immediate += 1
+    last_spawn_ts = _iso_to_timestamp(target.last_spawn_at)
+    if last_spawn_ts is not None and (now - last_spawn_ts) < _IMMEDIATE_DEATH_SECONDS:
+        target.immediate_deaths += 1
     else:
-        immediate = 0
-    target._immediate_deaths = immediate  # type: ignore[attr-defined]
+        target.immediate_deaths = 0
 
-    crashed_event = ""
-    if immediate >= _IMMEDIATE_DEATHS_BEFORE_CRASH:
-        crashed_event = "replacement died within 15s of spawn"
-    elif target.restarts_used >= _MAX_RESTARTS_WITHOUT_PROGRESS:
-        crashed_event = "restart limit without progress"
+    fingerprint = _result_failure_fingerprint(result)
+    failure_class = _result_failure_class(result)
+    resolved_exit_code = exit_code if exit_code is not None else _result_exit_code(result)
+    is_native_crash = native_crash or (
+        result is None and _detect_native_crash(desk_dir, target, resolved_exit_code)
+    )
 
-    if crashed_event:
-        target.status = "crashed"  # type: ignore[assignment]
-        target.last_event = crashed_event
+    halt_status = ""
+    halt_event = ""
+    if target.immediate_deaths >= _IMMEDIATE_DEATHS_BEFORE_CRASH:
+        halt_status = "crashed"
+        halt_event = "replacement died within 15s of spawn"
+    elif fingerprint and fingerprint == target.last_failure_fingerprint:
+        halt_status = "failed"
+        halt_event = f"repeated failure fingerprint ({fingerprint})"
+    elif target.restarts_used >= cfg.max_restarts_without_progress:
+        halt_status = "crashed"
+        halt_event = "restart limit without progress"
+
+    if halt_status:
+        target.status = halt_status  # type: ignore[assignment]
+        target.last_event = halt_event
         _stop_pipeline_for(queue, target)
         _log_outcome(
             log,
             subject_id=subject,
             run_id=run_id,
-            outcome="crashed",
+            outcome=halt_status,
             restarts_used=target.restarts_used,
             next_cycles=remaining,
-            last_event=crashed_event,
+            last_event=halt_event,
         )
         save_queue(desk_dir, queue)
         return queue
 
+    target.last_failure_fingerprint = fingerprint
+
+    if failure_class == "infra_transient" and cfg.restart_backoff_seconds:
+        backoff_idx = min(target.restarts_used, len(cfg.restart_backoff_seconds) - 1)
+        delay = cfg.restart_backoff_seconds[backoff_idx]
+        if delay > 0:
+            sleep_fn(delay)
+
     target.restarts_used += 1
+    use_plain = bool(is_native_crash and cfg.plain_on_native_crash)
     if isinstance(target, ManualRun):
-        argv = replace_argv_for_restart(list(target.argv), remaining)
+        argv = replace_argv_for_restart(list(target.argv), remaining, plain=use_plain)
         target.argv = argv
     else:
-        argv = _row_restart_argv(desk_dir, target, remaining)
-    spawned = spawn_run_child(target, argv)
+        argv = _row_restart_argv(desk_dir, target, remaining, plain=use_plain)
+
+    candidate_run_id = new_run_id or uuid.uuid4().hex
+    context_path = write_restart_context(
+        desk_dir,
+        candidate_run_id,
+        previous_run_id=run_id,
+        attempt=target.restarts_used,
+        reason=_result_reason(result) or target.last_event,
+        error_type=_result_error_type(result) or target.last_error_type,
+        failure_class=failure_class,
+        task_id=_result_task_id(result),
+        native_crash=is_native_crash,
+    )
+
+    spawned = _invoke_spawn_run_child(spawn_run_child, target, argv, candidate_run_id)
     target.status = "running"  # type: ignore[assignment]
     target.last_event = f"restarted; {remaining} cycles"
     if isinstance(spawned, str) and spawned:
         target.run_id = spawned
-    target._last_spawn_monotonic = now  # type: ignore[attr-defined]
+        if spawned != candidate_run_id and context_path.is_file():
+            renamed = desk_dir / "restart-context" / f"{spawned}.json"
+            context_path.replace(renamed)
+    elif new_run_id:
+        target.run_id = candidate_run_id
+    target.last_spawn_at = _timestamp_to_iso(now)
     _log_outcome(
         log,
         subject_id=subject,

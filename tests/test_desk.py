@@ -48,7 +48,13 @@ from cyclopsctl.desk_queue import (
     resolve_queue_path,
     save_queue,
 )
-from cyclopsctl.desk_run import run_lock_anchor, write_result_once
+from cyclopsctl.desk_run import (
+    failure_fingerprint,
+    result_path,
+    run_lock_anchor,
+    run_with_result,
+    write_result_once,
+)
 from cyclopsctl.tasks.lock import release_lock, try_lock
 
 
@@ -1243,6 +1249,62 @@ def test_remaining_zero_does_not_spawn_completed(tmp_path: Path) -> None:
     spawn.assert_not_called()
 
 
+def _open_objective(project_root: Path, tag: str = "desk") -> None:
+    from cyclopsctl.iteration_objectives import IterationObjective, resolve_objectives_path, save_objective
+
+    save_objective(
+        resolve_objectives_path(project_root),
+        tag,
+        IterationObjective(
+            measure="python score.py",
+            direction="max",
+            max_attempts=3,
+            plateau=2,
+            max_failures=2,
+            deadline=None,
+            status="pending",
+            reason=None,
+            barren_plans=0,
+        ),
+    )
+
+
+def test_remaining_zero_restarts_while_objective_is_open(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    _open_objective(tmp_path)
+    row = _queue_row("row-a", "waiting", "u" * 32, cycles=2)
+    row.done_at_start = 0
+    spawn = MagicMock(return_value="next")
+    _restart(desk_dir, row, _tasks("done", "done"), spawn, [0.0])
+    assert row.status == "running"
+    spawn.assert_called_once()
+    argv = spawn.call_args.args[1]
+    assert "--cycles" in argv
+    assert argv[argv.index("--cycles") + 1] == "1"
+
+
+def test_completed_outcome_does_not_finish_open_objective(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    _open_objective(tmp_path)
+    run_id = "w" * 32
+    row = _queue_row("row-a", "running", run_id, cycles=10)
+    queue = QueueFile(pipeline=["row-a"], rows=[row])
+    setup, run_child = MagicMock(), MagicMock()
+    updated = _apply(
+        desk_dir,
+        queue,
+        run_id,
+        {"outcome": "completed"},
+        _tasks("done", "done"),
+        setup,
+        run_child,
+    )
+    assert updated.rows[0].status == "waiting"
+    assert updated.rows[0].last_event == "scored loop still running"
+    assert updated.pipeline == ["row-a"]
+    run_child.assert_not_called()
+
+
 def test_remaining_zero_does_not_spawn_partial(tmp_path: Path) -> None:
     desk_dir = _desk_layout(tmp_path)
     row = _queue_row("row-a", "waiting", "v" * 32, cycles=2)
@@ -1473,3 +1535,793 @@ def test_describe_checkout_names_the_live_launch(tmp_path: Path) -> None:
 
     assert describe_checkout(desk_dir, queue) == f"checkout is busy: phase-9 ({run_id[:8]})"
     assert describe_checkout(desk_dir, QueueFile()) is None
+
+
+def test_update_phase_injects_topic_ids_without_bodies(
+    tmp_path: Path,
+    fake_verification_runs,
+) -> None:
+    """Update prompt names topic ids only; verify-fix and fact nudge omit the block."""
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.loop import run_cycles
+    from cyclopsctl.tasks.store import assign_task_topics
+    from tests.conftest import scripted_next_task
+    from tests.test_loop import _make_session_factory, _router
+    from tests.test_retry import _FakeAgent
+
+    fake_verification_runs.exit_codes = [1, 1, 0]
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / "ai-context.md").write_text(
+        "# AI Context\n\n"
+        "## Rules (DO NOT UPDATE)\n\nRules.\n\n"
+        "## Implementation Phase Rules\n\nImpl rules.\n\n"
+        "## Update Phase Rules\n\nUpdate rules.\n",
+        encoding="utf-8",
+    )
+    topics = root / "ai-context" / "topics"
+    topics.mkdir(parents=True)
+    desk_body = "ONLY_IN_DESK_TOPIC_BODY_FOR_UPDATE_TEST\n"
+    phases_body = "ONLY_IN_PHASES_TOPIC_BODY_FOR_UPDATE_TEST\n"
+    topics.joinpath("desk.md").write_text(
+        "---\nid: desk\ndescription: Desk\npaths: src/cyclopsctl/desk.py\n---\n"
+        + desk_body,
+        encoding="utf-8",
+    )
+    topics.joinpath("phases.md").write_text(
+        "---\nid: phases\ndescription: Phases\npaths: src/phases.py\n---\n"
+        + phases_body,
+        encoding="utf-8",
+    )
+    (root / "current-handover-prompt.md").write_text(
+        "# Task ID: 8\n\nImplement task 8.\n\n## Verification\n\n```bash\ncargo test\n```\n",
+        encoding="utf-8",
+    )
+    (root / "update-handover-prompt.md").write_text(
+        "# Update\n\nMark done and advance.\n",
+        encoding="utf-8",
+    )
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": [{"taskId": 8, "complexityScore": 8}]}',
+        encoding="utf-8",
+    )
+    from tests.conftest import seed_native_tasks
+    from cyclopsctl.tasks.store import TaskStore
+
+    seed_native_tasks(root, task_ids=(8, 9))
+    store = TaskStore(root)
+    tasks = store.load_tag_tasks("master")
+    for task in tasks:
+        if task.get("id") == 8:
+            task["paths"] = ["src/cyclopsctl/desk.py", "src/phases.py"]
+    store.save_tag_tasks(tasks, tag="master")
+    assign_task_topics(root, 8, ["desk", "phases"], tag="master")
+
+    cfg = build_run_config(
+        {
+            "cycles": 1,
+            "project_root": root,
+            "first_prompt": root / "first.md",
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "ai_context": root / "ai-context.md",
+            "task_source": "handover",
+            "tag": "master",
+        }
+    )
+
+    sent: list[str] = []
+
+    class _RecordingAgent(_FakeAgent):
+        def send(self, prompt: str):
+            run = super().send(prompt)
+            sent.append(prompt)
+            return run
+
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(root, agent_factory=_RecordingAgent),
+        sleep_fn=lambda _s: None,
+    )
+
+    update_prompts = [p for p in sent if "## Topics for this task" in p]
+    assert len(update_prompts) == 1
+    update_prompt = update_prompts[0]
+    assert "desk, phases" in update_prompt
+    assert desk_body.strip() not in update_prompt
+    assert phases_body.strip() not in update_prompt
+
+    fix_prompts = [p for p in sent if p.startswith("# Verification failed")]
+    assert fix_prompts
+    for prompt in fix_prompts:
+        assert "## Topics for this task" not in prompt
+
+    nudge_prompts = [p for p in sent if "cyclopsctl memory add" in p and "NONE" in p]
+    assert nudge_prompts
+    for prompt in nudge_prompts:
+        assert "## Topics for this task" not in prompt
+
+
+def test_end_of_run_context_review_after_desk_scenario_run(
+    tmp_path: Path,
+    fake_verification_runs,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.loop import run_cycles
+    from tests.conftest import scripted_next_task
+    from tests.test_loop import _make_session_factory, _router
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".cyclopsctl" / "reports").mkdir(parents=True)
+    (root / "current-handover-prompt.md").write_text(
+        "# Task ID: 8\n\nImplement task 8.\n",
+        encoding="utf-8",
+    )
+    (root / "update-handover-prompt.md").write_text("# Update\n\n", encoding="utf-8")
+    (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
+        '{"complexityAnalysis": [{"taskId": 8, "complexityScore": 5}]}',
+        encoding="utf-8",
+    )
+    from tests.conftest import seed_native_tasks
+
+    seed_native_tasks(root, task_ids=(8, 9))
+
+    cfg = build_run_config(
+        {
+            "cycles": 1,
+            "project_root": root,
+            "first_prompt": root / "first.md",
+            "current_handover": root / "current-handover-prompt.md",
+            "update_handover": root / "update-handover-prompt.md",
+            "ai_context": root / "ai-context.md",
+            "task_source": "handover",
+            "tag": "master",
+        }
+    )
+
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 9),
+        router=_router(),
+        session_factory=_make_session_factory(
+            root,
+            on_update=lambda _p: (root / "current-handover-prompt.md").write_text(
+                "# Task ID: 9\n\nDone.\n",
+                encoding="utf-8",
+            ),
+        ),
+        sleep_fn=lambda _s: None,
+    )
+
+    assert "context review: clean" in capsys.readouterr().out
+
+
+def test_restart_progress_resets_counter_across_queue_reload(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run = ManualRun(
+        run_id="r" * 32,
+        argv=["run", "--cycles", "40"],
+        cwd=str(tmp_path),
+        tag="phase-1",
+        cycles_requested=40,
+        done_at_start=10,
+        restarts_used=0,
+        status="waiting",
+    )
+    save_queue(desk_dir, QueueFile(manual_runs=[run]))
+    spawned_ids = iter(["a" * 32, "b" * 32, "c" * 32, "d" * 32])
+    spawn = MagicMock(side_effect=lambda *_a: next(spawned_ids))
+
+    # Three crashes at done=10 fill restarts_used to 3, reloading queue.json each time.
+    for stamp in (0.0, 100.0, 200.0):
+        queue = load_queue(desk_dir)
+        target = queue.manual_runs[0]
+        handle_restart_request(
+            desk_dir,
+            queue,
+            target.run_id,
+            target,
+            lambda _tag: _tasks(*(["done"] * 10), "pending"),
+            spawn,
+            clock=lambda s=stamp: s,
+        )
+    reloaded = load_queue(desk_dir)
+    assert reloaded.manual_runs[0].restarts_used == 3
+    assert reloaded.manual_runs[0].restart_done_seen == 10
+
+    # After progress (done=15), another crash after a queue reload resets restarts_used.
+    target = reloaded.manual_runs[0]
+    handle_restart_request(
+        desk_dir,
+        reloaded,
+        target.run_id,
+        target,
+        lambda _tag: _tasks(*(["done"] * 15), "pending"),
+        spawn,
+        clock=lambda: 300.0,
+    )
+    after = load_queue(desk_dir)
+    assert after.manual_runs[0].status == "running"
+    assert after.manual_runs[0].restarts_used == 1
+    assert after.manual_runs[0].restart_done_seen == 15
+    assert spawn.call_count == 4
+
+
+def test_restart_timing_dict_preserves_immediate_death_guard_across_reload(
+    tmp_path: Path,
+) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run = ManualRun(
+        run_id="1" * 32,
+        argv=["run", "--cycles", "10"],
+        cwd=str(tmp_path),
+        tag="phase-1",
+        cycles_requested=10,
+        done_at_start=0,
+        restarts_used=0,
+        status="waiting",
+    )
+    save_queue(desk_dir, QueueFile(manual_runs=[run]))
+    spawned_ids = iter(["2" * 32, "3" * 32, "4" * 32])
+    spawn = MagicMock(side_effect=lambda *_a: next(spawned_ids))
+    timing: dict[str, tuple[float, int]] = {}
+
+    for stamp in (0.0, 5.0, 10.0):
+        queue = load_queue(desk_dir)
+        target = queue.manual_runs[0]
+        handle_restart_request(
+            desk_dir,
+            queue,
+            target.run_id,
+            target,
+            lambda _tag: _tasks("pending"),
+            spawn,
+            clock=lambda s=stamp: s,
+            restart_timing=timing,
+        )
+    after = load_queue(desk_dir)
+    assert after.manual_runs[0].status == "crashed"
+    assert after.manual_runs[0].last_event == "replacement died within 15s of spawn"
+    assert spawn.call_count == 2
+
+
+def _desk_result_root(tmp_path: Path) -> Path:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    return desk_dir
+
+
+def test_run_result_oserror_is_infra_transient_with_stable_fingerprint(tmp_path: Path) -> None:
+    desk_dir = _desk_result_root(tmp_path)
+    run_a = "a" * 32
+    run_b = "b" * 32
+
+    def boom() -> int:
+        raise OSError("disk full")
+
+    assert run_with_result(desk_dir, run_a, boom, task_id=16, tag="phase") == 2
+    assert run_with_result(desk_dir, run_b, boom, task_id=16, tag="phase") == 2
+    first = json.loads(result_path(desk_dir, run_a).read_text(encoding="utf-8"))
+    second = json.loads(result_path(desk_dir, run_b).read_text(encoding="utf-8"))
+    assert first["outcome"] == "failed"
+    assert first["failure_class"] == "infra_transient"
+    assert first["failure_fingerprint"] == failure_fingerprint("OSError", 16, "disk full")
+    assert first["failure_fingerprint"] == second["failure_fingerprint"]
+    assert len(first["failure_fingerprint"]) == 16
+    assert "internal_error_bundle" not in first
+
+
+def test_run_result_sharing_lock_skips_failure_class(tmp_path: Path) -> None:
+    desk_dir = _desk_result_root(tmp_path)
+    run_id = "c" * 32
+
+    def boom() -> int:
+        raise PermissionError(13, "Access is denied", None, 5)
+
+    run_with_result(desk_dir, run_id, boom, task_id=4)
+    data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
+    assert data["outcome"] == "sharing_lock"
+    assert data["failure_class"] == ""
+    assert data["failure_fingerprint"] == failure_fingerprint(
+        "PermissionError",
+        4,
+        data["reason"],
+    )
+
+
+def test_run_result_orchestrator_internal_writes_bundle(tmp_path: Path) -> None:
+    desk_dir = _desk_result_root(tmp_path)
+    run_id = "d" * 32
+
+    def boom() -> int:
+        raise RuntimeError("planner blew up")
+
+    code = run_with_result(desk_dir, run_id, boom, task_id=9, tag="master")
+    assert code == 2
+    data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
+    assert data["failure_class"] == "orchestrator_internal"
+    bundle_name = data["internal_error_bundle"]
+    assert bundle_name.startswith("internal-error-")
+    assert bundle_name.endswith(".txt")
+    bundle_path = tmp_path / ".cyclopsctl" / "logs" / bundle_name
+    assert bundle_path.is_file()
+    assert data["reason"] == (
+        f"internal error (RuntimeError); see .cyclopsctl/logs/{bundle_name}"
+    )
+    assert data["failure_fingerprint"] == failure_fingerprint(
+        "RuntimeError",
+        9,
+        "planner blew up",
+    )
+    again = _desk_result_root(tmp_path / "other")
+    run_with_result(again, run_id, boom, task_id=9, tag="master")
+    other = json.loads(result_path(again, run_id).read_text(encoding="utf-8"))
+    assert other["failure_fingerprint"] == data["failure_fingerprint"]
+
+
+def test_run_result_stopped_has_no_failure_class(tmp_path: Path) -> None:
+    from cyclopsctl.interrupt import RunInterruptedError
+
+    desk_dir = _desk_result_root(tmp_path)
+    run_id = "e" * 32
+
+    def boom() -> int:
+        raise RunInterruptedError()
+
+    assert run_with_result(desk_dir, run_id, boom, task_id=1) == 130
+    data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
+    assert data["outcome"] == "stopped"
+    assert "failure_class" not in data
+    assert "failure_fingerprint" not in data
+
+
+def test_format_exit_code_formats_windows_ntstatus_hex() -> None:
+    from cyclopsctl.desk import _format_exit_code
+
+    assert _format_exit_code(-1073741819) == "-1073741819 (0xC0000005)"
+    assert _format_exit_code(0) == "0 (0x00000000)"
+    assert _format_exit_code(None) == "unknown"
+
+
+def test_setup_outcome_deferred_and_failed_in_pipeline_advance(tmp_path: Path) -> None:
+    from cyclopsctl.desk import SetupOutcome
+
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "f" * 32
+    row_a = _queue_row("row-a", "running", run_id, cycles=1)
+    row_b = _queue_row("row-b", "queued", None, cycles=1)
+    queue = QueueFile(pipeline=["row-a", "row-b"], rows=[row_a, row_b])
+    run_child = MagicMock(return_value="next-run")
+
+    updated = _apply(
+        desk_dir,
+        queue,
+        run_id,
+        {"outcome": "completed"},
+        _tasks("done"),
+        lambda _row: SetupOutcome(status="deferred", error="waiting for checkout"),
+        run_child,
+    )
+    assert updated.rows[1].status == "waiting"
+    assert updated.rows[1].last_event == "waiting for checkout"
+    assert updated.pipeline == ["row-b"]
+    run_child.assert_not_called()
+
+    # Now test SetupOutcome(status="failed")
+    row_a2 = _queue_row("row-a", "running", run_id, cycles=1)
+    row_b2 = _queue_row("row-b", "queued", None, cycles=1)
+    queue2 = QueueFile(pipeline=["row-a", "row-b"], rows=[row_a2, row_b2])
+    updated2 = _apply(
+        desk_dir,
+        queue2,
+        run_id,
+        {"outcome": "completed"},
+        _tasks("done"),
+        lambda _row: SetupOutcome(status="failed", error="setup failed (2)"),
+        run_child,
+    )
+    assert updated2.rows[1].status == "failed"
+    assert updated2.rows[1].last_event == "setup failed (2)"
+    assert updated2.pipeline == []
+    run_child.assert_not_called()
+
+
+def test_apply_outcome_orchestrator_internal_stops_and_surfaces_bundle(
+    tmp_path: Path,
+) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "1" * 32
+    queue = QueueFile(
+        pipeline=["row-a"],
+        rows=[_queue_row("row-a", "running", run_id)],
+    )
+    updated = _apply(
+        desk_dir,
+        queue,
+        run_id,
+        {
+            "outcome": "failed",
+            "failure_class": "orchestrator_internal",
+            "reason": "KeyError: 'foo'",
+            "internal_error_bundle": "crash-20261213-140000.txt",
+        },
+        _tasks("pending"),
+        MagicMock(),
+        MagicMock(),
+    )
+    assert updated.rows[0].status == "failed"
+    assert "crash-20261213-140000.txt" in updated.rows[0].last_event
+    assert updated.pipeline == []
+    assert not getattr(updated, "restart_requests", [])
+
+
+def test_apply_outcome_operator_required_stops_as_needs_operator(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    run_id = "2" * 32
+    queue = QueueFile(
+        pipeline=["row-a"],
+        rows=[_queue_row("row-a", "running", run_id)],
+    )
+    updated = _apply(
+        desk_dir,
+        queue,
+        run_id,
+        {
+            "outcome": "failed",
+            "failure_class": "operator_required",
+            "reason": "invalid API key",
+        },
+        _tasks("pending"),
+        MagicMock(),
+        MagicMock(),
+    )
+    assert updated.rows[0].status == "needs_operator"
+    assert updated.rows[0].last_event == "invalid API key"
+    assert updated.pipeline == []
+    assert not getattr(updated, "restart_requests", [])
+
+
+def test_apply_outcome_infra_transient_restarts_with_configured_backoff(
+    tmp_path: Path,
+) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    (tmp_path / "cyclopsctl.toml").write_text(
+        "[desk]\nrestart_backoff_seconds = [5, 15, 45]\n",
+        encoding="utf-8",
+    )
+    run_id = "3" * 32
+    row = _queue_row("row-a", "running", run_id, cycles=5)
+    row.done_at_start = 0
+    queue = QueueFile(pipeline=["row-a"], rows=[row])
+    result = {
+        "outcome": "failed",
+        "failure_class": "infra_transient",
+        "failure_fingerprint": "a1b2c3d4e5f60001",
+        "reason": "connection reset",
+        "error_type": "ConnectionError",
+        "task_id": 7,
+    }
+    updated = _apply(
+        desk_dir,
+        queue,
+        run_id,
+        result,
+        _tasks("pending"),
+        MagicMock(),
+        MagicMock(),
+    )
+    assert updated.rows[0].status == "waiting"
+    assert updated.restart_requests == [{"run_id": run_id}]
+
+    sleeps: list[float] = []
+    spawn = MagicMock(return_value="next-run-1")
+    handle_restart_request(
+        desk_dir,
+        updated,
+        run_id,
+        updated.rows[0],
+        lambda _tag: _tasks("pending"),
+        spawn,
+        clock=lambda: 100.0,
+        result=result,  # type: ignore[arg-type]
+        sleep_fn=sleeps.append,
+    )
+    assert sleeps == [5]
+    assert updated.rows[0].status == "running"
+    assert updated.rows[0].restarts_used == 1
+
+
+def test_persisted_immediate_deaths_halt_across_queue_reload_without_timing_dict(
+    tmp_path: Path,
+) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    row = _queue_row("row-a", "waiting", "4" * 32, cycles=5)
+    row.done_at_start = 0
+    save_queue(desk_dir, QueueFile(pipeline=["row-a"], rows=[row]))
+    spawned_ids = iter(["5" * 32, "6" * 32, "7" * 32])
+    spawn = MagicMock(side_effect=lambda *_a: next(spawned_ids))
+
+    for stamp in (1000.0, 1005.0, 1010.0):
+        queue = load_queue(desk_dir)
+        target = queue.rows[0]
+        handle_restart_request(
+            desk_dir,
+            queue,
+            target.run_id or "",
+            target,
+            lambda _tag: _tasks("pending"),
+            spawn,
+            clock=lambda s=stamp: s,
+        )
+
+    reloaded = load_queue(desk_dir)
+    assert reloaded.rows[0].status == "crashed"
+    assert reloaded.rows[0].last_event == "replacement died within 15s of spawn"
+    assert reloaded.rows[0].immediate_deaths == 2
+    assert reloaded.pipeline == []
+    assert spawn.call_count == 2
+
+
+def test_persisted_fingerprint_circuit_breaker_halts_and_resets_on_done_growth(
+    tmp_path: Path,
+) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    row = _queue_row("row-a", "waiting", "8" * 32, cycles=5)
+    row.done_at_start = 0
+    save_queue(desk_dir, QueueFile(pipeline=["row-a"], rows=[row]))
+    spawn = MagicMock(side_effect=["9" * 32, "a" * 32, "b" * 32])
+    fp_result = {
+        "outcome": "failed",
+        "failure_class": "infra_transient",
+        "failure_fingerprint": "deadbeef01234567",
+        "reason": "timeout",
+    }
+
+    # First restart records fingerprint
+    q1 = load_queue(desk_dir)
+    handle_restart_request(
+        desk_dir,
+        q1,
+        q1.rows[0].run_id or "",
+        q1.rows[0],
+        lambda _tag: _tasks("pending"),
+        spawn,
+        clock=lambda: 100.0,
+        result=fp_result,  # type: ignore[arg-type]
+        sleep_fn=lambda _s: None,
+    )
+    assert load_queue(desk_dir).rows[0].last_failure_fingerprint == "deadbeef01234567"
+
+    # Second consecutive identical fingerprint without done growth halts as failed
+    q2 = load_queue(desk_dir)
+    handle_restart_request(
+        desk_dir,
+        q2,
+        q2.rows[0].run_id or "",
+        q2.rows[0],
+        lambda _tag: _tasks("pending"),
+        spawn,
+        clock=lambda: 200.0,
+        result=fp_result,  # type: ignore[arg-type]
+        sleep_fn=lambda _s: None,
+    )
+    halted = load_queue(desk_dir)
+    assert halted.rows[0].status == "failed"
+    assert "deadbeef01234567" in halted.rows[0].last_event
+    assert halted.pipeline == []
+    assert spawn.call_count == 1
+
+    # Done growth resets fingerprint so the same fingerprint is allowed again
+    halted.rows[0].status = "waiting"
+    save_queue(desk_dir, halted)
+    q3 = load_queue(desk_dir)
+    handle_restart_request(
+        desk_dir,
+        q3,
+        q3.rows[0].run_id or "",
+        q3.rows[0],
+        lambda _tag: _tasks("done", "pending"),
+        spawn,
+        clock=lambda: 300.0,
+        result=fp_result,  # type: ignore[arg-type]
+        sleep_fn=lambda _s: None,
+    )
+    resumed = load_queue(desk_dir)
+    assert resumed.rows[0].status == "running"
+    assert resumed.rows[0].restarts_used == 1
+    assert spawn.call_count == 2
+
+
+def test_max_restarts_without_progress_respects_toml_config(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    (tmp_path / "cyclopsctl.toml").write_text(
+        "[desk]\nmax_restarts_without_progress = 2\n",
+        encoding="utf-8",
+    )
+    row = _queue_row("row-a", "waiting", "c" * 32, cycles=5)
+    row.done_at_start = 0
+    save_queue(desk_dir, QueueFile(pipeline=["row-a"], rows=[row]))
+    spawn = MagicMock(side_effect=["d" * 32, "e" * 32, "f" * 32])
+
+    for stamp in (100.0, 200.0, 300.0):
+        q = load_queue(desk_dir)
+        handle_restart_request(
+            desk_dir,
+            q,
+            q.rows[0].run_id or "",
+            q.rows[0],
+            lambda _tag: _tasks("pending"),
+            spawn,
+            clock=lambda s=stamp: s,
+        )
+
+    reloaded = load_queue(desk_dir)
+    assert reloaded.rows[0].status == "crashed"
+    assert reloaded.rows[0].last_event == "restart limit without progress"
+    assert spawn.call_count == 2
+
+
+@pytest.mark.parametrize("exit_code", [0xC0000005, -1073741819, 0xC0000409, -1073740791])
+def test_native_crash_exit_code_appends_plain_when_enabled(
+    tmp_path: Path, exit_code: int
+) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    row = _queue_row("row-a", "waiting", "1" * 32, cycles=5)
+    row.done_at_start = 0
+    queue = QueueFile(rows=[row])
+    captured_argv: list[list[str]] = []
+
+    def _spawn(_target, argv: list[str]) -> str:
+        captured_argv.append(list(argv))
+        return "2" * 32
+
+    handle_restart_request(
+        desk_dir,
+        queue,
+        row.run_id or "",
+        row,
+        lambda _tag: _tasks("pending"),
+        _spawn,
+        clock=lambda: 100.0,
+        result=None,
+        exit_code=exit_code,
+    )
+    assert "--plain" in captured_argv[0]
+
+
+def test_native_crash_omits_plain_when_disabled_in_config(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    (tmp_path / "cyclopsctl.toml").write_text(
+        "[desk]\nplain_on_native_crash = false\n",
+        encoding="utf-8",
+    )
+    row = _queue_row("row-a", "waiting", "1" * 32, cycles=5)
+    row.done_at_start = 0
+    queue = QueueFile(rows=[row])
+    captured_argv: list[list[str]] = []
+
+    def _spawn(_target, argv: list[str]) -> str:
+        captured_argv.append(list(argv))
+        return "2" * 32
+
+    handle_restart_request(
+        desk_dir,
+        queue,
+        row.run_id or "",
+        row,
+        lambda _tag: _tasks("pending"),
+        _spawn,
+        clock=lambda: 100.0,
+        result=None,
+        exit_code=0xC0000005,
+    )
+    assert "--plain" not in captured_argv[0]
+
+
+def test_crash_log_modified_after_last_spawn_at_triggers_plain(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    logs_dir = tmp_path / ".cyclopsctl" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    crash_log = logs_dir / "crash.log"
+    crash_log.write_text("segfault\n", encoding="utf-8")
+    os.utime(crash_log, (200.0, 200.0))
+
+    row = _queue_row("row-a", "waiting", "1" * 32, cycles=5)
+    row.done_at_start = 0
+    row.last_spawn_at = "1970-01-01T00:01:40Z"  # epoch 100.0
+    queue = QueueFile(rows=[row])
+    captured_argv: list[list[str]] = []
+
+    def _spawn(_target, argv: list[str]) -> str:
+        captured_argv.append(list(argv))
+        return "2" * 32
+
+    handle_restart_request(
+        desk_dir,
+        queue,
+        row.run_id or "",
+        row,
+        lambda _tag: _tasks("pending"),
+        _spawn,
+        clock=lambda: 250.0,
+        result=None,
+    )
+    assert "--plain" in captured_argv[0]
+
+
+def test_restart_context_json_written_before_spawn(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    row = _queue_row("row-a", "waiting", "prev1234", cycles=5)
+    row.done_at_start = 0
+    queue = QueueFile(rows=[row])
+    seen_before_spawn: dict[str, object] = {}
+
+    def _spawn(_target, _argv: list[str]) -> str:
+        ctx_file = desk_dir / "restart-context" / "new5678.json"
+        assert ctx_file.is_file()
+        seen_before_spawn.update(json.loads(ctx_file.read_text(encoding="utf-8")))
+        return "new5678"
+
+    handle_restart_request(
+        desk_dir,
+        queue,
+        "prev1234",
+        row,
+        lambda _tag: _tasks("pending"),
+        _spawn,
+        clock=lambda: 100.0,
+        result={
+            "outcome": "failed",
+            "failure_class": "infra_transient",
+            "reason": "socket closed",
+            "error_type": "OSError",
+            "task_id": 12,
+        },
+        sleep_fn=lambda _s: None,
+        new_run_id="new5678",
+    )
+    assert seen_before_spawn == {
+        "previous_run_id": "prev1234",
+        "attempt": 1,
+        "reason": "socket closed",
+        "error_type": "OSError",
+        "failure_class": "infra_transient",
+        "task_id": 12,
+        "native_crash": False,
+    }
+
+
+def test_row_restart_argv_preserves_row_routing_tiers_and_no_fable(tmp_path: Path) -> None:
+    desk_dir = _desk_layout(tmp_path)
+    row = _queue_row("row-a", "waiting", "prev1234", cycles=5)
+    row.composer_tier = "fast"
+    row.grok_tier = "fast"
+    row.fable_enabled = False
+    queue = QueueFile(rows=[row])
+    captured: list[list[str]] = []
+
+    def _spawn(_target, argv: list[str]) -> str:
+        captured.append(list(argv))
+        return "next5678"
+
+    handle_restart_request(
+        desk_dir,
+        queue,
+        "prev1234",
+        row,
+        lambda _tag: _tasks("pending"),
+        _spawn,
+        clock=lambda: 100.0,
+        result={"outcome": "host_pressure", "reason": "oom"},
+    )
+    assert len(captured) == 1
+    argv = captured[0]
+    assert "--composer-tier" in argv and argv[argv.index("--composer-tier") + 1] == "fast"
+    assert "--grok-tier" in argv and argv[argv.index("--grok-tier") + 1] == "fast"
+    assert "--no-fable" in argv

@@ -1,6 +1,6 @@
 # Run-health maintenance TOML configuration
 
-Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between-cycle maintenance from `docs/prd-verification-health.md`. `MaintenanceConfig` is parsed at config time; `RunHealthMonitor` reads these thresholds (`docs/runtime/run-health-monitor.md`). Loop hooks, agent runner, and `--no-maintenance` land in later tasks.
+Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between-cycle maintenance from `docs/archive/prd-verification-health.md`. `MaintenanceConfig` is parsed at config time; `RunHealthMonitor` reads these thresholds (`docs/runtime/run-health-monitor.md`). Disable at runtime with `[maintenance] enabled = false` or CLI `--no-maintenance` on `run` / `launch` (`docs/cli/run-task-budget-flags.md`); that opt-out does not turn off verification waste cuts or in-cycle regression prevention.
 
 ## Configuration
 
@@ -30,8 +30,8 @@ Optional `[maintenance]` settings in `cyclopsctl.toml` configure bounded between
 | `parse_maintenance_config` / `MaintenanceConfig` on `CyclopsctlConfig` | Implemented in `config.py` |
 | `RunHealthMonitor` (`maintenance.py`) | Implemented — `docs/runtime/run-health-monitor.md` |
 | `run_maintenance`, loop between-cycle hook | Implemented — `docs/runtime/maintenance-loop-wiring.md` |
-| CLI `--no-maintenance` on `run` / `launch` | Planned |
+| CLI `--no-maintenance` on `run` / `launch` | Implemented — `docs/cli/run-task-budget-flags.md` |
 
 ## Tests
 
-`tests/test_config.py` — default `MaintenanceConfig`, valid overrides, unknown keys, strict `enabled`, bounds on numeric fields, non-finite `slowdown_ratio`, and `build_run_config` defaults when the section is omitted.
+`tests/test_config.py` — default `MaintenanceConfig`, valid overrides, unknown keys, strict `enabled`, bounds on numeric fields, non-finite `slowdown_ratio`, `build_run_config` defaults when the section is omitted, and `--no-maintenance` on `run` / `launch`. `tests/test_maintenance_loop.py` — post-run banner `maintenance_runs` suffix.

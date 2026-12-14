@@ -58,6 +58,25 @@ def clear_desk_run_result_context() -> None:
     _desk_result_context = DeskRunResultContext()
 
 
+def update_desk_run_result_context(
+    *,
+    cycles_finished: int | None = None,
+    task_id: int | None = None,
+) -> None:
+    """Update live progress on the active desk result context, if set."""
+    if _desk_result_context.desk_dir is None or _desk_result_context.run_id is None:
+        return
+    if cycles_finished is not None:
+        _desk_result_context.cycles_finished = int(cycles_finished)
+    if task_id is not None:
+        _desk_result_context.task_id = int(task_id)
+
+
+def get_desk_run_result_context() -> DeskRunResultContext:
+    """Return the active desk result context snapshot."""
+    return _desk_result_context
+
+
 def _write_desk_stopped_before_cleanup() -> None:
     ctx = _desk_result_context
     if ctx.desk_dir is None or ctx.run_id is None:
@@ -218,5 +237,7 @@ __all__ = [
     "RunInterruptController",
     "RunInterruptedError",
     "clear_desk_run_result_context",
+    "get_desk_run_result_context",
     "set_desk_run_result_context",
+    "update_desk_run_result_context",
 ]

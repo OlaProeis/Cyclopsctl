@@ -50,4 +50,4 @@ python -m pytest tests/test_routing.py -k "tier_routing_overrides or routing_con
 
 - Canonical `ModelTier` helpers: `docs/runtime/model-tier.md`
 - Config keys and validation: `docs/setup/tier-routing-config.md`
-- Product direction: `docs/prd-model-tier-routing.md`
+- Product direction: `docs/archive/prd-model-tier-routing.md`

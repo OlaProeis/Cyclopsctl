@@ -24,7 +24,7 @@ Pure rewrite rules (no `sys.argv` access):
 
 `_KNOWN_COMMANDS` must list every real subcommand so flags and commands are not prefixed with `launch`. It includes `memory` so `cyclopsctl memory add` is not rewritten to `launch memory add` (update-phase agents rely on the `memory` CLI).
 
-Current set: `run`, `launch`, `doctor`, `check`, `status`, `models`, `bootstrap`, `analyze-complexity`, `init`, `tasks`, `memory`, `phases`.
+Current set: `run`, `launch`, `doctor`, `check`, `status`, `models`, `bootstrap`, `analyze-complexity`, `init`, `tasks`, `memory`, `phases`, `iterate`, `audit`, `factory`.
 
 ## Tests
 

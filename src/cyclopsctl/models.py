@@ -74,6 +74,7 @@ class ModelCapabilities:
     grok: ModelSelection | None = None
     grok_standard: ModelSelection | None = None
     grok_fast: ModelSelection | None = None
+    grok_advanced: ModelSelection | None = None
     fable_available: bool = False
     fable: ModelSelection | None = None
     neon_available: bool = False
@@ -331,9 +332,14 @@ def _is_extended_context_param(param: ModelParameterValue) -> bool:
         return False
     if value in _EXTENDED_CONTEXT_VALUES:
         return True
+    if value.endswith("k") and value[:-1].isdigit():
+        try:
+            return int(value[:-1]) >= 500
+        except ValueError:
+            return False
     if value.endswith("m") and value[:-1].isdigit():
         try:
-            return int(value[:-1]) >= 1000
+            return int(value[:-1]) >= 1
         except ValueError:
             return False
     return False
@@ -749,6 +755,8 @@ def _pick_grok_variant(
                     best = (base, selection)
             continue
         for variant in model.variants:
+            if _context_is_max_mode(variant.params):
+                continue
             is_fast = _params_indicate_fast(variant.params)
             is_non_fast = _params_indicate_non_fast(variant.params)
             if want_fast and not is_fast:
@@ -763,6 +771,66 @@ def _pick_grok_variant(
             if best is None or rank > best[0]:
                 best = (rank, selection)
     return best[1] if best else None
+
+
+_GROK_ADVANCED_EFFORT_BONUS = {5: 50, 4: 40, 3: 30, 2: 15, 1: 5}
+
+
+def _grok_advanced_variant_score(model_id: str, variant: ModelVariant) -> int:
+    score = generation_rank(model_id, variant.display_name or "") * 1000
+    if _context_is_max_mode(variant.params):
+        score += 100
+    effort = _effort_rank(variant.params)
+    score += _GROK_ADVANCED_EFFORT_BONUS.get(effort, 0)
+    if not _params_indicate_fast(variant.params):
+        score += 20
+    return score
+
+
+def detect_grok_advanced(models: Sequence[SDKModel]) -> ModelSelection | None:
+    """Pick Grok with extended context (500k+) and highest effort, non-fast preferred."""
+    models = _prefer_stable_models(models, _is_grok_model)
+    scored: list[tuple[int, ModelSelection, bool]] = []
+    for model in models:
+        if not _is_grok_model(model):
+            continue
+        if _is_disqualified_tier(model.id, model.display_name or "", model.description or ""):
+            if "max" in model.id.lower():
+                continue
+        if not model.variants:
+            if _is_fast_model_id(model.id, model.display_name or ""):
+                continue
+            score = generation_rank(model.id, model.display_name or "") * 1000 + 20
+            scored.append(
+                (
+                    score,
+                    ModelSelection(id=model.id),
+                    False,
+                )
+            )
+            continue
+        for variant in model.variants:
+            if _is_disqualified_tier(
+                model.id,
+                variant.display_name or "",
+                variant.description or "",
+            ):
+                continue
+            extended = _context_is_max_mode(variant.params)
+            score = _grok_advanced_variant_score(model.id, variant)
+            scored.append(
+                (
+                    score,
+                    ModelSelection(id=model.id, params=tuple(variant.params)),
+                    extended,
+                )
+            )
+    if not scored:
+        return None
+    extended_scored = [item for item in scored if item[2]]
+    pool = extended_scored if extended_scored else scored
+    best = max(pool, key=lambda item: item[0])
+    return best[1]
 
 
 def detect_grok_standard(models: Sequence[SDKModel]) -> ModelSelection | None:
@@ -820,7 +888,7 @@ def _list_cursor_models(
     list_fn = list_models or Cursor.models.list
     try:
         return list_fn(api_key=api_key) if api_key is not None else list_fn()
-    except CursorAgentError as exc:
+    except (CursorAgentError, AttributeError, OSError) as exc:
         raise ModelListingError(f"Cursor.models.list() failed: {exc}") from exc
 
 
@@ -890,6 +958,7 @@ def discover_model_capabilities(
     composer_fast = _detect_composer_fast(models)
     grok_standard = detect_grok_standard(models)
     grok_fast = detect_grok_fast(models)
+    grok_advanced = detect_grok_advanced(models)
     grok = detect_grok(models, grok_tier=grok_tier)
     if grok is None:
         logger.warning(_GROK_UNAVAILABLE_WARNING)
@@ -901,6 +970,7 @@ def discover_model_capabilities(
         grok=grok,
         grok_standard=grok_standard,
         grok_fast=grok_fast,
+        grok_advanced=grok_advanced,
         opus_available=opus is not None,
         opus=opus,
         fable_available=fable is not None,
@@ -944,6 +1014,51 @@ def _format_selection(selection: ModelSelection) -> str:
     return f"{selection.id} [{params}]"
 
 
+def format_model_display_name(selection: ModelSelection) -> str:
+    """Human-readable model id with -fast suffix and param qualifiers."""
+    qualifiers: list[str] = []
+    for param in selection.params:
+        if _is_extended_context_param(param):
+            qualifiers.append(param.value.strip())
+        elif _is_max_mode_toggle_param(param):
+            qualifiers.append("max")
+        elif param.id.lower() == "effort":
+            effort = _canonical_effort(param.value.lower().strip())
+            if effort in {"xhigh", "max"}:
+                qualifiers.append(effort)
+
+    model_id = selection.id
+    display_base = model_id
+    if _params_indicate_fast(selection.params):
+        lowered = model_id.lower()
+        if not (lowered.endswith("-fast") or lowered.endswith("_fast")):
+            display_base = f"{model_id}-fast"
+
+    if qualifiers:
+        return f"{display_base} ({', '.join(qualifiers)})"
+    if display_base != model_id:
+        return display_base
+    return model_id
+
+
+def _diagnostic_high_tier_mapping(
+    caps: ModelCapabilities,
+) -> tuple[str, str]:
+    """Default high tier is Fable when ``advanced_model`` is unset (diagnostics only)."""
+    advanced = "fable"
+    if caps.fable_available and caps.fable is not None:
+        return advanced, format_model_display_name(caps.fable)
+    if caps.neon_available and caps.neon is not None:
+        return "neon", format_model_display_name(caps.neon)
+    if caps.opus_available and caps.opus is not None:
+        return "opus", format_model_display_name(caps.opus)
+    if caps.grok_advanced is not None:
+        return "grok", format_model_display_name(caps.grok_advanced)
+    if caps.grok is not None:
+        return "grok", format_model_display_name(caps.grok)
+    return advanced, "unavailable"
+
+
 def format_models_diagnostic(inventory: ModelInventory) -> str:
     """Render a human-readable routing diagnostic report."""
     caps = inventory.capabilities
@@ -976,10 +1091,21 @@ def format_models_diagnostic(inventory: ModelInventory) -> str:
             f"Grok (complexity {GROK_COMPLEXITY_MIN}-{GROK_COMPLEXITY_MAX}): "
             f"{_format_selection(caps.grok)}"
         )
+        if caps.grok_advanced is not None:
+            grok_adv_label = _format_selection(caps.grok_advanced)
+        else:
+            grok_adv_label = "not available"
+        lines.append(
+            "Grok advanced (tier high / 500k + max effort): "
+            f"{grok_adv_label}"
+        )
         lines.append("Grok route available: yes")
     else:
         lines.append(
             f"Grok (complexity {GROK_COMPLEXITY_MIN}-{GROK_COMPLEXITY_MAX}): unavailable"
+        )
+        lines.append(
+            "Grok advanced (tier high / 500k + max effort): not available"
         )
         lines.append("Grok route available: no")
         lines.append(
@@ -1025,6 +1151,23 @@ def format_models_diagnostic(inventory: ModelInventory) -> str:
             f"Fallback for complexity {FABLE_COMPLEXITY_MIN}-10: "
             f"{_format_selection(caps.composer)}"
         )
+
+    high_advanced, high_model = _diagnostic_high_tier_mapping(caps)
+    medium_grok = (
+        format_model_display_name(caps.grok)
+        if caps.grok_available and caps.grok is not None
+        else "unavailable"
+    )
+    lines.extend(
+        [
+            "",
+            "Tier mappings",
+            "-" * 40,
+            f"low    -> Composer: {format_model_display_name(caps.composer)}",
+            f"medium -> Grok: {medium_grok}",
+            f"high   -> {high_advanced}: {high_model}",
+        ]
+    )
 
     lines.extend(
         [

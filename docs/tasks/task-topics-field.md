@@ -42,7 +42,7 @@ Plain show reads `topics` from the stored task dict passed into `format_show_pla
 
 - Topic files and `resolve_topics` — `docs/workflow/topic-files.md`, `docs/workflow/topic-selection.md`
 - Handover section and loop wiring — `docs/workflow/handover-attached-topics.md`
-- Product rules for when ids are written — `docs/prd-context.md` (Attached topics)
+- Product rules for when ids are written — `docs/archive/prd-context.md` (Attached topics)
 
 ## Tests
 

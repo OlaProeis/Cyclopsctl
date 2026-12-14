@@ -1,6 +1,6 @@
 # Two-agent bridge spike
 
-`src/cyclopsctl/parallel_spike.py` is a **gate** for the parallel local-tasks track (`docs/prd-parallel.md`). It proves one cyclopsctl process can run two local Cursor agents through a **single** `managed_sdk_bridge` context, without starting a second bridge. Worktree batch scheduling stays out of scope; after the spike passes manual verification, config may accept `max_agents` `2` or `3` (`docs/setup/git-parallel-config.md`).
+`src/cyclopsctl/parallel_spike.py` is a **gate** for the parallel local-tasks track (`docs/archive/prd-parallel.md`). It proves one cyclopsctl process can run two local Cursor agents through a **single** `managed_sdk_bridge` context, without starting a second bridge. Worktree batch scheduling stays out of scope; after the spike passes manual verification, config may accept `max_agents` `2` or `3` (`docs/setup/git-parallel-config.md`).
 
 ## API
 

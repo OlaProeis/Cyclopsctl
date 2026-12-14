@@ -3,9 +3,9 @@ name: cyclopsctl
 description: >-
   Manage Cyclopsctl native task queues and project setup outside orchestrated
   runs. Use when the user asks to view, update, or work on tasks, mark task
-  status, sync handover, switch tags or phases, inspect the queue, or run
-  cyclopsctl CLI commands (cyclopsctl tasks, phases, bootstrap, doctor, status,
-  init, launch).
+  status, sync handover, switch tags or phases, inspect the queue, check
+  project memory/topics, or run cyclopsctl CLI commands (cyclopsctl tasks,
+  phases, memory, bootstrap, doctor, upgrade, audit, status, init, launch).
 ---
 
 # Cyclopsctl (ad-hoc operator)
@@ -102,12 +102,16 @@ A plain PRD does not start a scored loop. Parse asks only when the PRD describes
 
 After each score, a result that is not a new best may **restore** the project worktree from the winning tree (`best.tree`) without moving **HEAD** or the index — secrets and `.cyclopsctl` stay untouched. Ctrl+C does not restore. `cyclopsctl iterate stop` can halt the loop and restore the winning tree when set.
 
+Optional `[iteration]` keys in `cyclopsctl.toml` include `protected_paths` (verification assets the loop must not modify), `preserve_paths` (globs kept across winning-tree restore/commit), `pivot_after` (plateau streak before a stagnation-pivot planner hint), and `domain` (`default`, `research`, or `lean`). Research and Lean measure JSON may set `valid: false` with named `constraints` when a check or screen fails.
+
 | User intent | Command |
 |-------------|---------|
 | Score, caps, winning ref | `cyclopsctl iterate status [--format json] --project-root .` |
 | Halt loop and restore winner | `cyclopsctl iterate stop [--yes] --project-root .` |
+| Lean build / cheat scan (check) | `cyclopsctl lean check [--lean-dir REL] [--format plain\|json] --project-root .` |
+| Lean score JSON (measure) | `cyclopsctl lean measure [--lean-dir REL] --project-root .` |
 
-No `CURSOR_API_KEY` required for `iterate status` or `iterate stop`. Operator hub: `docs/tasks/iteration.md` in the cyclopsctl repo.
+No `CURSOR_API_KEY` required for `iterate status`, `iterate stop`, `lean check`, or `lean measure`. Operator hub: `docs/tasks/iteration.md` in the cyclopsctl repo.
 
 ## Pipeline desk (Windows)
 
@@ -115,14 +119,14 @@ The **pipeline desk** supervises multiple phase rows (PRD + tag + routing + cycl
 
 | Entry | Behavior |
 |-------|----------|
-| `cyclopsctl` with **no arguments** (Windows, TTY, project initialized) | Open or attach to the desk TUI |
+| `cyclopsctl` with **no arguments** (Windows, TTY) | Open or attach to the desk TUI, including an empty queue. A folder without `cyclopsctl.toml` asks to initialize first; that init writes the usual project files and leaves parsing until a desk row starts |
 | `cyclopsctl` elsewhere, or `cyclopsctl --anything` | Normal CLI (`launch` or normalized subcommand) |
 
-**Desk keys (when the TUI has focus):** `a` add row, `d` delete row, `s` start all queued, `g` start selection, `x` stop current phase run, `q` quit; Up/Down or `j`/`k` move cursor; **Space** toggles selection on restartable statuses. Adding a row for an empty tag asks the same phase-gate and cloud-marking questions as `init`, before routing.
+**Desk keys (when the TUI has focus):** `a` add row, `d` delete row, `s` strict sequential start-all, `g` start selection, `k` skip/restore row, `x` stop current phase run, `R` reload desk when idle, `q` quit; Up/Down or `j` move cursor; **Space** toggles selection on restartable statuses. Adding a row for an empty tag asks the same phase-gate, cloud-marking, and iteration questions as `init`, before routing.
 
 **Opt-out (no desk files / no desk spawn on run):** `CYCLOPSCTL_NO_DESK=1`, `[desk] auto_start = false` in `cyclopsctl.toml`, `--dry-run`, non-Windows, or non-interactive (no TTY). Do not disable desk integration during pytest — `conftest.py` already sets `CYCLOPSCTL_NO_DESK=1`.
 
-Reference: `docs/runtime/pipeline-desk.md` in the cyclopsctl repo. Operators stop a phase with `x`, Ctrl+C in the phase window, or closing that window — all map to cooperative stop (exit 130) when desk integration is on.
+Reference: `docs/runtime/pipeline-desk.md` in the cyclopsctl repo. Operators stop a phase with `x`, Ctrl+C in the phase window, or closing that window — all map to cooperative stop (exit 130) when desk integration is on. A failed run is restored and restarted when it is an introduced path breach, a worktree path breach, or a parallel batch that stopped early. The three-restart cap still applies. Other failures stay stopped.
 
 This skill does not replace the desk for queueing phases; use **`cyclopsctl tasks`** for task CRUD outside the desk.
 
@@ -144,6 +148,56 @@ cyclopsctl status --project-root .
 ```
 
 `status` reports the last run's outcome (running / completed / interrupted / failed) from `.cyclopsctl/state.json` — use it to check whether a previous run crashed before touching the queue.
+
+## Memory & topics (`cyclopsctl memory`)
+
+Outside an orchestrated run, read relevant subsystem topic files in `ai-context/topics/` (indexed in `ai-context.md`) and inspect durable project facts before making changes:
+
+```bash
+cyclopsctl memory topics --project-root .
+cyclopsctl memory topics --task <id> --project-root .
+cyclopsctl memory list --project-root .
+cyclopsctl memory list --task <id> --project-root .
+cyclopsctl memory add --task-id <id> --text "Durable gotcha or convention" --project-root .
+cyclopsctl memory add --task-id <id> --supersedes <old-id> --text "Updated fact" --project-root .
+```
+
+Facts live in `.cyclopsctl/memory/facts.jsonl` (append-only; retire stale entries with `--supersedes`). Do not paste facts into `ai-context.md`.
+
+## Project upgrade (`cyclopsctl upgrade`)
+
+Preview or apply idempotent layout migrations (reference copies, workflow refresh, `ai-context.md` policy form, topic index) and stamp `.cyclopsctl/project.json`. Use `--check` for a read-only plan (exit **2** when work is pending).
+
+```bash
+cyclopsctl upgrade --check --project-root .
+cyclopsctl upgrade --yes --project-root .
+```
+
+Refused during an active `cyclopsctl run` or agent session. Detail: `docs/cli/upgrade-cli.md` in the cyclopsctl repo.
+
+## Security audit (`cyclopsctl audit`)
+
+Read-only review of the repo: optional **scanners** (install `trivy`, `osv-scanner`, or `gitleaks` yourself — cyclopsctl does not ship them) plus Cursor worker and merge agents over a ranked file slice. Does not modify source, the task queue, or handover files.
+
+```bash
+cyclopsctl audit --project-root .
+cyclopsctl audit --dry-run --project-root .
+cyclopsctl audit --yes --project-root .
+cyclopsctl audit --no-scanners --project-root .
+```
+
+| Flag | Use |
+|------|-----|
+| `--dry-run` | Print slice/file counts, models, and which scanners are on `PATH`; writes nothing |
+| `--yes` | Required on non-TTY for a real run |
+| `--no-scanners` | Agent-only pass (no scanner subprocesses) |
+| `--max-slices N` | Override `[audit].max_slices` for one run |
+
+Output: `.cyclopsctl/audit/report.md` (human), `findings.json`, `plan.json`. Treat the report as **input to a later review** — **agent findings are unconfirmed hypotheses**; scanner rows still need triage. Requires `CURSOR_API_KEY` in the environment (audit does not read `.env`) and **cursor-sdk ≥ 1.5.5**. Detail: `docs/cli/audit-cli.md` in the cyclopsctl repo.
+
+## Factory listener (`cyclopsctl factory listen`)
+
+`cyclopsctl factory listen` polls the checkout's GitHub `origin` with **`gh`** (no port, no webhooks) and writes **`.cyclopsctl/factory/registry.json`**. The **first successful snapshot is a baseline**: open items are stored but are not treated as new factory work. Later polls emit `opened` only for new numbers. **Self items** matched by author (`ignoreSelf` default), label `cyclopsctl-factory`, head branch prefix `factory/`, or a `Cyclopsctl-Factory-Job:` body line stay **`ignored`** on every poll. Use `cyclopsctl factory listen --once` for a single poll; `cyclopsctl factory status` reads the registry without calling `gh`. Detail: `docs/cli/factory-listen.md` in the cyclopsctl repo.
 
 ## Setup and queue bootstrap
 
@@ -167,7 +221,7 @@ cyclopsctl launch --project-root .
 cyclopsctl run --cycles <n> --project-root .
 ```
 
-On **Windows**, bare `cyclopsctl` (no args) opens the **pipeline desk**, not launch — use `launch` or `run` explicitly to start cycles without the desk TUI.
+On **Windows**, bare `cyclopsctl` (no args) opens the **pipeline desk**, not launch — use `launch` or `run` explicitly to start cycles without the desk TUI. An empty queue still opens the desk. A new folder asks before writing init files.
 
 ## During orchestrated runs
 
@@ -175,7 +229,7 @@ Implementation agents must **not** mutate the queue or handover files — the cy
 
 ### Per-task git commits
 
-During `cyclopsctl run`, **cyclopsctl** is the committer for finished local tasks when `[git] commit_per_task` is true (default): one commit on the main checkout after verification and the update phase, staging only that task's allowed paths. Implement and update agent prompts still say **not** to run `git commit` or `tasks set-status`. Set `commit_per_task = false` to disable per-task commits. The cloud **publish** commit before a `needsRepo` cloud agent is separate and unchanged. If git `user.name` / `user.email` are missing, cyclopsctl **skips** the per-task commit and still finishes the task — it does not fail the run for missing identity. A lockfile is allowed when the task already lists the manifest that owns it (any `Cargo.toml` allows the repo-root `Cargo.lock`). Any other path outside the allowlist gets one repair before verification (`docs/tasks/path-breach-repair.md`): move the work back into `paths`, or reopen the done dependency that owns the file. A breach that remains exits 1. Each attempt is one line in `.cyclopsctl/logs/path-repair.jsonl`. Worktree batches park on breach and do not repair.
+During `cyclopsctl run`, **cyclopsctl** is the committer for finished local tasks when `[git] commit_per_task` is true (default): one commit on the main checkout after verification and the update phase, staging only that task's allowed paths. Implement and update agent prompts still say **not** to run `git commit` or `tasks set-status`. Set `commit_per_task = false` to disable per-task commits. The cloud **publish** commit before a `needsRepo` cloud agent is separate and unchanged. If git `user.name` / `user.email` are missing, cyclopsctl **skips** the per-task commit and still finishes the task — it does not fail the run for missing identity. A lockfile is allowed when the task already lists the manifest that owns it (any `Cargo.toml` allows the repo-root `Cargo.lock`). Any other path outside the allowlist gets one repair before verification (`docs/tasks/path-breach-repair.md`): move the work back into `paths`, or reopen the done dependency that owns the file. A path this task introduced is restored and the cycle continues. A path that was already dirty still exits 1. Each attempt is one line in `.cyclopsctl/logs/path-repair.jsonl` or `.cyclopsctl/logs/failure-recovery.jsonl`. Worktree batches park on breach and do not repair; the pipeline desk restarts that run.
 
 ## Reference
 

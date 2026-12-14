@@ -1,6 +1,6 @@
 # Park a worktree on path breach
 
-Before orchestrator verification, each parallel worktree is checked against the commit it was created from. Only that task's `paths` may differ from that baseline, plus a companion lockfile when its manifest is in `paths` (same map as `local-task-stage-plan.md`, including repo-root `Cargo.lock` when any `Cargo.toml` is listed). Bookkeeping paths (`docs/`, `CHANGELOG.md`, `README.md`, `ai-context.md`) are **not** auto-allowed in the worktree unless they appear in `paths`. Denylist paths are not ignored: changes outside `paths` (including `.cyclopsctl/` and handover files) count as breaches. A new file beside a listed path is a breach. The main-checkout repair in `path-breach-repair.md` does not run inside a worktree.
+Before orchestrator verification, each parallel worktree is checked against the commit it was created from. Only that task's `paths` may differ from that baseline, plus a companion lockfile when its manifest is in `paths` (same map as `local-task-stage-plan.md`, including repo-root `Cargo.lock` when any `Cargo.toml` is listed). Bookkeeping paths (`docs/`, `CHANGELOG.md`, `README.md`, `ai-context.md`) are **not** auto-allowed in the worktree unless they appear in `paths`. Handover files, a `.bak` beside those files, secrets, and `.cyclopsctl/` are reverted in the worktree and are not breaches. Any other change outside `paths` still parks the task. A new file beside a listed path is a breach. The main-checkout repair in `path-breach-repair.md` does not run inside a worktree.
 
 ## When it runs
 

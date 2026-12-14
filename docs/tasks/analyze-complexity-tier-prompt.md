@@ -1,6 +1,6 @@
 # Analyze-complexity prompt: model tier and oversized
 
-Model-facing rules in `src/cyclopsctl/templates/analyze-complexity-prompt.md` for tier-based complexity analysis (`docs/prd-model-tier-routing.md`). Runtime validation, enriched task JSON in `{{TASKS_JSON}}`, and report persistence are updated in follow-on analyze pipeline tasks; store and routing consumers are in `docs/tasks/task-tier-fields.md` and `docs/runtime/complexity-report-data.md`.
+Model-facing rules in `src/cyclopsctl/templates/analyze-complexity-prompt.md` for tier-based complexity analysis (`docs/archive/prd-model-tier-routing.md`). Runtime validation, enriched task JSON in `{{TASKS_JSON}}`, and report persistence are updated in follow-on analyze pipeline tasks; store and routing consumers are in `docs/tasks/task-tier-fields.md` and `docs/runtime/complexity-report-data.md`.
 
 ## What changed
 

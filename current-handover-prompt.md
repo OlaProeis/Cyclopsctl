@@ -4,11 +4,11 @@
 
 ## Environment
 - **Project:** Cyclopsctl
-- **Project root:** `G:\DEV\CursorOrchestrator`
+- **Project root:** `G:\DEV\Cyclopsctl`
 - **Tech stack:** Python 3.10+, cursor-sdk, cyclopsctl tasks CLI, CURSOR_API_KEY, Rich, python-dotenv
 - **Context file:** Cyclopsctl prepends `ai-context.md` automatically — follow its implementation rules.
 - **Branch:** `master`
-- **Tasks CLI:** `cyclopsctl tasks ... --project-root G:\DEV\CursorOrchestrator`
+- **Tasks CLI:** `cyclopsctl tasks ... --project-root G:\DEV\Cyclopsctl`
 
 ## Status: Task queue complete
 
@@ -21,8 +21,8 @@ All tasks are complete. The cyclopsctl will stop on the next run when no pending
 
 ## Implementation Phase — Do Only This
 - Implement and test only the current parent task below.
-- Run `python -m pytest` before finishing; meet the task test strategy.
-- Use Context7 MCP for library docs per `ai-context.md` (resolve library ID first; not for task queue operations).
+- Meet the task Test Strategy within the **Test & Resource Budget** below (targeted tests only). **Do not run the full `python -m pytest`** — cyclopsctl runs it once after your implementation and will send you the failures to fix.
+- Use Context7 MCP for library docs per `ai-context.md` (resolve library ID first; not for task queue ops).
 - **Do not** mark tasks done, run `cyclopsctl tasks next`, rewrite this file, or edit `update-handover-prompt.md`.
 - **Do not** create or update docs in `docs/` or edit `docs/index.md`.
 

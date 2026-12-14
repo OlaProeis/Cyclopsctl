@@ -30,17 +30,19 @@ This file is **whole-project** agent memory across all phases and task tags. It 
 - **Documentation:** Feature-based names in `docs/`, not `task-1.md`. Update `docs/index.md` in the update phase only. Append `CHANGELOG.md` after every task. Update `README.md` only for user-facing or README-worthy changes.
 - **Tasks:** `cyclopsctl tasks` CLI only from agents.
 
+<!-- cyclopsctl:topic-index -->
+<!-- /cyclopsctl:topic-index -->
+
+## Start here
+- Current implementation handover: `current-handover-prompt.md`
+- Documentation map: `docs/index.md`
+- Topic files: `ai-context/topics/`
+- Project facts: `.cyclopsctl/memory/facts.jsonl`
+- **Memory system:** Orchestrated runs attach matching topic files and project facts automatically. In ad-hoc chats, read relevant `ai-context/topics/<id>.md` files from the topic index above and check `cyclopsctl memory list` (or `cyclopsctl memory topics`) before editing; record new durable facts with `cyclopsctl memory add` rather than editing `ai-context.md`.
+
 ## Handover Files
 | File | Who may edit | When |
 |------|----------------|------|
 | `current-handover-prompt.md` | Cyclopsctl | After the update phase, from `tasks next` |
 | `update-handover-prompt.md` | Human / template only | Never edited by agents |
 | `ai-context.md` | Update-phase agent only | Only when architecture/conventions change (additive); durable facts go to `cyclopsctl memory add`, not here |
-
-## Where Things Live
-| Want to... | Look in... |
-|------------|------------|
-| Product requirements | `prd.md` |
-| Current implementation handover | `current-handover-prompt.md` |
-| Post-task update rules | `update-handover-prompt.md` |
-| Tasks and complexity | `.cyclopsctl/tasks/tasks.json`, `.cyclopsctl/reports/complexity-report.json` |

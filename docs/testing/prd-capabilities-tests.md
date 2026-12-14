@@ -1,6 +1,6 @@
 # PRD capability tests
 
-`tests/test_prd_capabilities.py` locks the pre-parse capability contract: `scan_prd_text`, `resolve_prd_capabilities`, `capability-choices.json`, argparse flags, and a few cloud-run side paths. No Cursor SDK, network, or subprocess. Iteration-phase acceptance in `docs/prd-iteration.md` maps to this file for scan, prompt, storage, stderr, and flags.
+`tests/test_prd_capabilities.py` locks the pre-parse capability contract: `scan_prd_text`, `resolve_prd_capabilities`, `capability-choices.json`, argparse flags, and a few cloud-run side paths. No Cursor SDK, network, or subprocess. Iteration-phase acceptance in `docs/archive/prd-iteration.md` maps to this file for scan, prompt, storage, stderr, and flags.
 
 ## Iteration scan (`scan_prd_text`)
 

@@ -18,9 +18,7 @@ A single task is the smallest cohesive unit of work that:
 - touches a bounded set of files/modules (roughly one component or slice),
 - can be completed WITHOUT starting the next task.
 
-Think in terms of implementation complexity on a 1–10 scale (1 = trivial change,
-10 = a whole subsystem). **Size every task so it would score about 3–6.** If a task
-would plausibly score 7 or higher, or would touch many unrelated areas, SPLIT IT.
+If a task would touch many unrelated areas, SPLIT IT.
 
 ## How to split (decomposition strategy)
 
@@ -61,6 +59,10 @@ Each task must include ALL fields below. Vague tasks fail; specific tasks succee
   - explicitly what is OUT of scope for this task (to stop scope bleed).
   Write enough that an implementer does not have to re-design the architecture,
   but do not paste the PRD verbatim.
+  Do not paste project background into `details` when a topic or a doc already
+  holds it, and do not emit `topics` in task fields.
+  `details` is a JSON string: copy PRD backticks as backticks, escape each
+  backslash as `\\`, and do not emit a markdown escape.
 - `testStrategy` (string) — concrete, verifiable checks the implementation agent
   runs itself: specific test files/commands and what to assert. Never "make sure
   it works." It MUST be **automated, local, and bounded**:
@@ -71,6 +73,20 @@ Each task must include ALL fields below. Vague tasks fail; specific tasks succee
     running — unless the PRD makes that infrastructure *the deliverable* of this
     task, in which case say so explicitly and keep it minimal;
   - no manual steps.
+- `modelTier` (one of `"low"`, `"medium"`, `"high"`) — classified by reasoning
+  difficulty, subtlety, and architectural blast radius — NOT by file count alone:
+  - `"low"` — mechanical, pattern-following, well-specified work (config,
+    scaffolding, simple CRUD/endpoints matching existing patterns, straightforward
+    unit tests, copy/docs), even across several files when repetitive.
+  - `"medium"` — default engineering work: business logic, multi-module contract
+    wiring, non-trivial edge cases, refactoring existing behavior, or tricky test
+    harnesses.
+  - `"high"` — high reasoning difficulty or high blast radius regardless of file
+    count: concurrency/locking/async races, subtle state machines and recovery
+    loops, security/auth/crypto, data migrations, novel algorithms, parser/compiler
+    edge cases, or foundational interfaces many downstream tasks depend on.
+- `tierReason` (string, one concise sentence) — explains why the task belongs in
+  that `modelTier`.
 - `manualVerification` (string, optional) — anything heavier or human-driven
   (VM/hardware runs, full e2e, performance, UX review). A human runs this later;
   the agent never does. Omit when not needed.
@@ -108,12 +124,15 @@ implemented in one cycle. Do not nest or split tasks into subtasks.
 
 {{cloud_task_rules}}
 
+{{iteration_rules}}
+
 ## Vagueness warnings
 
 Return a top-level `warnings` array beside `tasks`. Each warning is one object with:
 - `prdExcerpt` (string) — a short quote copied verbatim from the PRD (or the
   smallest contiguous span that shows the issue). One sentence when the issue
-  is one sentence.
+  is one sentence. `prdExcerpt` is a JSON string: copy PRD backticks as
+  backticks, escape each backslash as `\\`, and do not emit a markdown escape.
 - `reason` (string) — exactly one sentence explaining what decision, file, module,
   command, endpoint, or field is missing or unclear.
 - `choices` (array of 2 or 3 strings) — each string is one sentence that could
@@ -153,7 +172,7 @@ Every warned requirement must still appear in at least one task.
 
 Re-read your task list and revise until ALL are true:
 - No task bundles multiple endpoints/models/screens/integrations.
-- No task would plausibly score 7+ in implementation complexity.
+- Every task has a valid `modelTier` (`low`, `medium`, or `high`) and a `tierReason`.
 - Every `details` names concrete files/modules and an approach.
 - Every task includes a `paths` array listing create/change/delete targets (tests
   included); no globs.
@@ -170,6 +189,9 @@ Re-read your task list and revise until ALL are true:
 
 Return **only** valid JSON — no markdown fences, commentary, or prose before or
 after the JSON. Return a JSON object with a `warnings` array and a `tasks` array.
+`warnings` may appear before or after `tasks`.
+`prdExcerpt` and `details` are JSON strings: copy PRD backticks as backticks,
+escape each backslash as `\\`, and do not emit a markdown escape.
 {{phase_output_clause}}
 
 ```json
@@ -192,6 +214,8 @@ after the JSON. Return a JSON object with a `warnings` array and a `tasks` array
       "description": "What this task delivers and why.",
       "details": "Files/modules to touch, approach, patterns, out-of-scope.",
       "testStrategy": "Specific fast, local commands/assertions to verify.",
+      "modelTier": "medium",
+      "tierReason": "One concise sentence explaining the tier choice.",
       "manualVerification": "Optional: heavier checks a human runs later.",
       "priority": "high",
       "dependencies": [],
@@ -208,8 +232,8 @@ after the JSON. Return a JSON object with a `warnings` array and a `tasks` array
 ## Example of good decomposition (split a monolith)
 
 BAD (one monolithic task): "Implement user authentication" — covers schema,
-password hashing, login, logout, session middleware, and tests. Too large; would
-score ~9.
+password hashing, login, logout, session middleware, and tests. Too large: bundles
+many unrelated surfaces and would warrant a `high` modelTier split across tasks.
 
 GOOD (split into cohesive ~3–5 tasks):
 1. "Add users table and User model with migration"

@@ -1,6 +1,6 @@
 # Iteration planner tests
 
-`tests/test_iteration_plan.py` locks pre-planner diffstat, prompt assembly, add-patch apply, fake planner runs (snapshot guard, repair, barren stop), and plan audit lines without the live Cursor API. Maps to `docs/prd-iteration.md` planner acceptance and complements `docs/tasks/iteration-pre-planner-diffstat.md`, `docs/tasks/iteration-planner-prompt.md`, `docs/tasks/iteration-plan-patch.md`, and `docs/tasks/iteration-planner-run.md`.
+`tests/test_iteration_plan.py` locks pre-planner diffstat, prompt assembly, add-patch apply, fake planner runs (snapshot guard, repair, barren stop), and plan audit lines without the live Cursor API. Maps to `docs/archive/prd-iteration.md` planner acceptance and complements `docs/tasks/iteration-pre-planner-diffstat.md`, `docs/tasks/iteration-planner-prompt.md`, `docs/tasks/iteration-plan-patch.md`, and `docs/tasks/iteration-planner-run.md`.
 
 Run: `python -m pytest tests/test_iteration_plan.py -q`.
 

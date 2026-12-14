@@ -11,6 +11,7 @@ The same policy appears in every shipped update handover template:
 | `update-handover-prompt.md` | Live file on the cyclopsctl repo and brownfield projects |
 | `src/cyclopsctl/templates/update-handover-prompt.md` | Short template copied at init |
 | `src/cyclopsctl/templates/workflow-update-handover-prompt.md` | PRD-aware generation (`{{PROJECT_ROOT}}`, `{{TEST_CMD}}`) |
+| `src/cyclopsctl/templates/cursor-rules/cyclopsctl/agent-workflow.mdc` | IDE rule (`alwaysApply`); update phase matches the templates above (docs, topics, facts; no `set-status`) |
 
 Each template includes **Cyclopsctl owns status and commits**: do not run `cyclopsctl tasks set-status` or `git commit`. Step 1 also documents topic editing beside `memory add` (`ai-context/topics/<id>.md`, at most one new topic, no topic index edits in `ai-context.md`) so hand-run updates match cyclopsctl’s `## Topics for this task` block (`update-phase-topics.md`). Final checks confirm the agent did not run those commands.
 
@@ -22,7 +23,9 @@ Each template includes **Cyclopsctl owns status and commits**: do not run `cyclo
 
 `workflow_gen.update_prompt_tells_agent_set_status()` treats an update prompt as **stale** when it still **instructs** the agent to run `cyclopsctl tasks set-status` (for example a ````bash` example without a prohibition on the same line). Lines that only forbid set-status (including checklist lines with markdown emphasis) are not stale.
 
-A fresh update prompt must include the **Cyclopsctl owns status and commits** heading. Older prompts that told agents to run `set-status` are refreshed via `init --refresh-workflow`. See `workflow-refresh.md`.
+A fresh update prompt must include the **Cyclopsctl owns status and commits** heading. Older prompts that told agents to run `set-status` are refreshed via `init --refresh-workflow`.
+
+Post–topic-index templates also flag prompts that still say **edit `ai-context.md` additively** or that omit any mention of **`ai-context/topics/`** (facts belong in `cyclopsctl memory add`; topic bodies live under `ai-context/topics/`). Those checks apply only to `update-handover-prompt.md`, not to hand-maintained `ai-context.md`. See `workflow-refresh.md`.
 
 ## Tests
 

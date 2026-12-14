@@ -16,11 +16,20 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from cyclopsctl.budget import BudgetConfig
+from cyclopsctl.runner import (
+    INSTANT_FAILURE_BACKOFF_SECONDS,
+    ActivityCallback,
+    PlanUpdateCallback,
+    StopRequestedFn,
+)
+from cyclopsctl.session import CycleSession
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +120,56 @@ _BRIDGE_TIMEOUT_FLOOR_SECONDS: float | None = None
 BRIDGE_TIMEOUT_BUDGET_MARGIN_SECONDS = 15 * 60.0
 
 
+def create_local_agent(
+    *,
+    model: Any,
+    project_root: Path,
+    api_key: str | None = None,
+    create_agent: Any | None = None,
+    setting_sources: list[str] | None = None,
+    tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
+) -> Any:
+    """Create a fresh local Cursor agent scoped to ``project_root``."""
+    from cursor_sdk import Agent, CursorAgentError, LocalAgentOptions
+
+    from cyclopsctl.runner import (
+        STARTUP_EXIT_CODE,
+        AgentRunError,
+        CreateAgentFn,
+        RunFailureKind,
+        apply_agent_tool_create_kwargs,
+    )
+
+    create_fn: CreateAgentFn = create_agent or Agent.create
+    local_kwargs: dict[str, Any] = {"cwd": str(project_root)}
+    if setting_sources is not None:
+        local_kwargs["setting_sources"] = setting_sources
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "local": LocalAgentOptions(**local_kwargs),
+    }
+    if api_key is not None:
+        kwargs["api_key"] = api_key
+    apply_agent_tool_create_kwargs(
+        kwargs, tools=tools, disallowed_tools=disallowed_tools
+    )
+
+    try:
+        agent = create_fn(**kwargs)
+    except CursorAgentError as exc:
+        raise AgentRunError(
+            f"Agent startup failed: {exc}",
+            kind=RunFailureKind.STARTUP,
+            exit_code=STARTUP_EXIT_CODE,
+            phase="startup",
+            cause=exc,
+        ) from exc
+
+    logger.info("Created agent %s for %s", agent.agent_id, project_root)
+    return agent
+
+
 def configure_bridge_timeout_floor(seconds: float | None) -> None:
     """Set (or clear) the minimum bridge RPC timeout for clients installed later."""
     global _BRIDGE_TIMEOUT_FLOOR_SECONDS
@@ -121,6 +180,24 @@ def configure_bridge_timeout_floor(seconds: float | None) -> None:
 
 def bridge_timeout_floor_seconds() -> float | None:
     return _BRIDGE_TIMEOUT_FLOOR_SECONDS
+
+
+def ensure_bridge_timeout_covers(
+    seconds: float,
+    *,
+    margin_seconds: float = BRIDGE_TIMEOUT_BUDGET_MARGIN_SECONDS,
+) -> None:
+    """Raise the RPC floor so one ``wait`` can outlast ``seconds`` plus margin.
+
+    No-op when the default client timeout or an already installed floor is
+    already long enough. Clients created after this call pick up the new floor.
+    """
+    if seconds <= 0:
+        return
+    needed = float(seconds) + margin_seconds
+    current = _BRIDGE_TIMEOUT_FLOOR_SECONDS or 0.0
+    if needed > max(current, DEFAULT_BRIDGE_TIMEOUT_SECONDS):
+        configure_bridge_timeout_floor(needed)
 
 
 def bridge_timeout_floor_from_budget(
@@ -370,6 +447,8 @@ def launch_bridge_for_windows(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
         **bridge_spawn_kwargs(),
     )
@@ -485,6 +564,35 @@ def _start_stderr_drain(process: subprocess.Popen[str]) -> None:
         name="cursor-sdk-bridge-stderr",
         daemon=True,
     ).start()
+
+
+def make_session_factory(
+    *,
+    project_root: Path,
+    api_key: str | None,
+    on_activity: ActivityCallback | None,
+    on_plan_update: PlanUpdateCallback | None,
+    budget: BudgetConfig | None,
+    stop_requested: StopRequestedFn | None,
+    instant_failure_backoff_seconds: Sequence[int] = INSTANT_FAILURE_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> Callable[..., CycleSession]:
+    """Return a per-run ``make_session`` callable for ``CycleSession`` construction."""
+
+    def make_session(**kwargs: Any) -> CycleSession:
+        return CycleSession(
+            project_root=kwargs.pop("project_root", project_root),
+            api_key=api_key,
+            on_activity=kwargs.pop("on_activity", on_activity),
+            on_plan_update=kwargs.pop("on_plan_update", on_plan_update),
+            budget=kwargs.pop("budget", budget),
+            stop_requested=stop_requested,
+            instant_failure_backoff_seconds=instant_failure_backoff_seconds,
+            sleep_fn=sleep_fn,
+            **kwargs,
+        )
+
+    return make_session
 
 
 def ensure_sdk_bridge(

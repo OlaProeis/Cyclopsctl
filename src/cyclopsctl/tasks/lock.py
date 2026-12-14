@@ -192,9 +192,27 @@ def release_lock(path: Path) -> None:
     os.close(fd)
 
 
+@contextmanager
+def planner_apply_lock(
+    tasks_path: Path,
+    objectives_path: Path,
+    *,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+) -> Iterator[None]:
+    """Hold ``tasks.json`` and ``objectives.json`` for one planner apply.
+
+    ``tasks.json`` is acquired first, then the objectives file, so the patch
+    write cannot interleave with ``set-status`` or ``save_objective``.
+    """
+    with task_store_lock(tasks_path, timeout=timeout):
+        with task_store_lock(objectives_path, timeout=timeout):
+            yield
+
+
 __all__ = [
     "TaskStoreLockTimeout",
     "lock_path_for",
+    "planner_apply_lock",
     "release_lock",
     "task_store_lock",
     "try_lock",

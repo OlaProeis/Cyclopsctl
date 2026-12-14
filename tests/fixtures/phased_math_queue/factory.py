@@ -123,6 +123,7 @@ def build_math_shaped_tasks(
                     "status": status,
                     "dependencies": deps,
                     "phase": phase,
+                    "modelTier": "low",
                 }
             )
             previous_id = next_id

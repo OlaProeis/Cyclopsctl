@@ -26,6 +26,7 @@ from cyclopsctl.prompt import (
     render_synced_handover,
 )
 from cyclopsctl.routing import ComplexityReport, load_complexity_report
+from cyclopsctl.subprocess_util import run_text
 from cyclopsctl.tasks.backend import (
     TaskBackend,
     TaskBackendConfig,
@@ -303,16 +304,33 @@ def _verification_command_from_existing_handover(handover_path: Path) -> str | N
     return verification_command_from_handover(handover_path)
 
 
+def _detect_verification_command(
+    project_root: Path,
+    prd_path: Path | None = None,
+) -> str:
+    """Resolve the project's test command from PRD, README, or repo metadata."""
+    from cyclopsctl.workflow_gen import WorkflowGenError, resolve_workflow_inputs
+
+    resolved_prd = prd_path
+    if resolved_prd is None:
+        default_prd = project_root / DEFAULT_PRD
+        if default_prd.is_file():
+            resolved_prd = default_prd
+    try:
+        inputs = resolve_workflow_inputs(
+            project_root=project_root,
+            prd_path=resolved_prd,
+        )
+    except (WorkflowGenError, OSError):
+        return DEFAULT_VERIFICATION_COMMAND
+    return inputs.test_cmd or DEFAULT_VERIFICATION_COMMAND
+
+
 def _detect_git_branch(project_root: Path) -> str:
     try:
-        completed = subprocess.run(
+        completed = run_text(
             ["git", "branch", "--show-current"],
             cwd=str(project_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
         )
     except OSError:
         return "master"
@@ -443,7 +461,7 @@ def write_next_handover(
     if verification_command is None:
         verification_command = (
             _verification_command_from_existing_handover(current_handover)
-            or DEFAULT_VERIFICATION_COMMAND
+            or _detect_verification_command(project_root)
         )
     lookup = call_get_next_task(
         get_next_task_fn,
@@ -465,6 +483,7 @@ def write_next_handover(
                 shown = None
         task_detail = shown or task_show_from_next_result(task)
         report = load_complexity_report(complexity_report)
+        task_detail = _hydrate_model_tier_from_report(task_detail, report)
         complexity = _complexity_for_task(report, task_detail)
         if complexity is not None and task_detail.complexity != complexity:
             task_detail = _replace_complexity(task_detail, complexity)
@@ -478,6 +497,7 @@ def write_next_handover(
             if task_detail is not None:
                 task_id = int(task_detail.numeric_id)
                 report = load_complexity_report(complexity_report)
+                task_detail = _hydrate_model_tier_from_report(task_detail, report)
                 complexity = _complexity_for_task(report, task_detail)
                 if complexity is not None and task_detail.complexity != complexity:
                     task_detail = _replace_complexity(task_detail, complexity)
@@ -543,8 +563,28 @@ def sync_current_handover(
         project_name=project_name,
         tech_stack=_default_tech_stack(config, prd_path),
         branch=_detect_git_branch(config.project_root),
-        verification_command=config.test_cmd,
+        verification_command=(
+            config.test_cmd
+            or _verification_command_from_existing_handover(config.current_handover)
+            or _detect_verification_command(config.project_root, prd_path)
+        ),
     )
+
+
+def _hydrate_model_tier_from_report(
+    task_detail: TaskShowDetail,
+    report: ComplexityReport,
+) -> TaskShowDetail:
+    """Fill ``model_tier`` and ``oversized`` from the tag report when absent on the task."""
+    if task_detail.model_tier is not None:
+        return task_detail
+    tier = report.tier_for(task_detail.numeric_id)
+    if tier is None and not report.is_oversized(task_detail.numeric_id):
+        return task_detail
+    oversized = task_detail.oversized
+    if report.is_oversized(task_detail.numeric_id):
+        oversized = True
+    return replace(task_detail, model_tier=tier, oversized=oversized)
 
 
 def _complexity_for_task(report: ComplexityReport, task_detail) -> int | None:
@@ -604,6 +644,7 @@ def run_bootstrap(
                 tag=config.tag,
                 allow_phases=capability.allow_phases,
                 mark_tasks=capability.mark_cloud,
+                allow_iteration=bool(getattr(capability, "allow_iteration", False)),
                 assume_yes=config.assume_yes,
             )
             cloud_assessment = (

@@ -34,6 +34,7 @@ from cyclopsctl.runner import (
     send_and_wait,
     should_retry_transient_failure,
     should_retry_with_composer_after_opus_failure,
+    should_retry_with_fallback_model,
 )
 from cyclopsctl.session import CycleSession
 from cyclopsctl.tasks.store import save_tag_tasks
@@ -490,6 +491,21 @@ def test_should_continue_same_agent_only_for_empty_detail_run_errors():
     assert should_continue_same_agent(detailed) is False
     assert should_continue_same_agent(already) is False
     assert should_continue_same_agent(startup) is False
+
+
+def test_should_continue_same_agent_false_on_provider_content_refusal():
+    refusal_msg = (
+        "Unauthorized request. The provider refused to serve this request "
+        "based on the content"
+    )
+    exc = AgentRunError(
+        refusal_msg,
+        kind=RunFailureKind.RUN,
+        exit_code=RUN_FAILURE_EXIT_CODE,
+        bridge_error_code=refusal_msg,
+    )
+    assert should_retry_with_fallback_model(exc) is True
+    assert should_continue_same_agent(exc) is False
 
 
 def test_productive_run_drop_skips_fresh_retry_after_same_agent_continue():
@@ -991,6 +1007,7 @@ def test_cli_stuck_cap_returns_five(
                 "status": "done",
                 "dependencies": [],
                 "phase": "orient",
+                "modelTier": "low",
             },
             {
                 "id": 2,
@@ -998,6 +1015,7 @@ def test_cli_stuck_cap_returns_five(
                 "status": "pending",
                 "dependencies": [99],
                 "phase": "calibrate",
+                "modelTier": "low",
             },
         ],
         tag="master",

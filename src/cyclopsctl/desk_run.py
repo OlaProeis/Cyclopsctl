@@ -15,6 +15,7 @@ import uuid
 import _thread
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -158,10 +159,12 @@ def write_registration(
     cycles_requested: int,
     done_at_start: int,
     state_file: str | None,
+    *,
+    run_start_porcelain: str = "",
 ) -> Path:
     """Write the one-shot registration JSON for ``run_id``."""
     path = registration_path(desk_dir, run_id)
-    payload = {
+    payload: dict[str, Any] = {
         "run_id": run_id,
         "pid": os.getpid(),
         "argv": list(argv),
@@ -173,6 +176,8 @@ def write_registration(
         "state_file": state_file,
         "started_at": _utc_started_at(),
     }
+    if run_start_porcelain:
+        payload["run_start_porcelain"] = run_start_porcelain
     write_atomic(path, json.dumps(payload, indent=2) + "\n")
     return path
 
@@ -339,6 +344,22 @@ def _internal_error_reason(exc: BaseException, bundle_name: str) -> str:
     )
 
 
+@dataclass
+class RunOutcomeReport:
+    """Mutable carrier populated by ``_execute_loaded_run`` for ``run_with_result``.
+
+    Lets CLI handlers return integer exit codes while still passing the caught
+    exception, completed cycle count, active task id, reason, or already-written
+    internal-error bundle filename to desk result emission.
+    """
+
+    exception: BaseException | None = None
+    cycles_finished: int | None = None
+    task_id: int | None = None
+    internal_error_bundle: str = ""
+    reason: str = ""
+
+
 def _failure_fields(
     desk_dir: Path,
     outcome: ResultOutcome,
@@ -347,6 +368,8 @@ def _failure_fields(
     task_id: int | None,
     tag: str,
     caught: BaseException | None,
+    *,
+    existing_bundle: str = "",
 ) -> tuple[str, str, str, str]:
     """Return ``(reason, failure_class, failure_fingerprint, bundle_filename)``.
 
@@ -366,7 +389,7 @@ def _failure_fields(
         if not fingerprint_reason:
             fingerprint_reason = classified_reason
         if failure_class == "orchestrator_internal":
-            bundle_name = _write_orchestrator_bundle(
+            bundle_name = existing_bundle or _write_orchestrator_bundle(
                 desk_dir,
                 caught,
                 tag=tag,
@@ -395,6 +418,8 @@ def run_with_result(
     tag = str(kwargs.pop("tag", ""))
     task_id_raw = kwargs.pop("task_id", None)
     task_id = int(task_id_raw) if task_id_raw is not None else None
+    raw_report = kwargs.get("outcome_report")
+    report = raw_report if isinstance(raw_report, RunOutcomeReport) else None
 
     exit_code = 0
     caught: BaseException | None = None
@@ -405,7 +430,17 @@ def run_with_result(
         caught = exc
         exit_code = _exit_code_for_exception(exc)
 
+    if report is not None:
+        if caught is None and report.exception is not None:
+            caught = report.exception
+        if report.cycles_finished is not None:
+            cycles_finished = int(report.cycles_finished)
+        if report.task_id is not None:
+            task_id = int(report.task_id)
+
     outcome, error_type, reason = map_run_command_result(exit_code, caught)
+    if not reason and report is not None and report.reason:
+        reason = report.reason
     reason, failure_class, fingerprint, bundle_name = _failure_fields(
         desk_dir,
         outcome,
@@ -414,6 +449,7 @@ def run_with_result(
         task_id,
         tag,
         caught,
+        existing_bundle=report.internal_error_bundle if report is not None else "",
     )
     write_result_once(
         desk_dir,
@@ -500,6 +536,7 @@ __all__ = [
     "ENV_DESK_RUN_ID",
     "ENV_NO_DESK",
     "ResultOutcome",
+    "RunOutcomeReport",
     "ensure_desk_running",
     "failure_fingerprint",
     "generate_run_id",

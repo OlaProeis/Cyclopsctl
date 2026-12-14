@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import logging
 import os
 import subprocess
 import sys
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -170,9 +172,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable Opus routing when custom rules select Opus",
     )
     run_parser.add_argument(
+        "--tasks",
+        type=int,
+        metavar="N",
+        help="Number of distinct tasks to complete in this run (primary budget flag)",
+    )
+    run_parser.add_argument(
         "--cycles",
         type=int,
-        help="Number of verified task cycles to run",
+        metavar="N",
+        help="Alias for --tasks (number of distinct tasks to complete in this run)",
+    )
+    run_parser.add_argument(
+        "--no-recovery",
+        action="store_true",
+        help="Disable the recovery agent (reopen baseline and task budget still apply)",
+    )
+    run_parser.add_argument(
+        "--no-maintenance",
+        action="store_true",
+        help=(
+            "Disable between-cycle maintenance (in-cycle regression prevention and "
+            "verification waste cuts still apply)"
+        ),
     )
     run_parser.add_argument(
         "--project-root",
@@ -452,7 +474,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--action",
         choices=["run", "bootstrap", "doctor", "models"],
         metavar="ACTION",
-        help="Launcher entry action (required in non-interactive mode without --cycles)",
+        help="Launcher entry action (required in non-interactive mode without --tasks)",
     )
     launch_parser.add_argument(
         "--profile",
@@ -541,10 +563,31 @@ def _build_parser() -> argparse.ArgumentParser:
         help="AI context file to inject into every agent prompt (default: ai-context.md)",
     )
     launch_parser.add_argument(
+        "--tasks",
+        type=int,
+        metavar="N",
+        help="Number of distinct tasks to complete (required in non-interactive mode)",
+    )
+    launch_parser.add_argument(
         "--cycles",
         type=int,
         metavar="N",
-        help="Number of cycles (required in non-interactive mode)",
+        help="Alias for --tasks (required in non-interactive mode when --tasks is omitted)",
+    )
+    launch_parser.add_argument(
+        "--no-recovery",
+        action="store_true",
+        help="Forward --no-recovery to cyclopsctl run (disables the recovery agent)",
+    )
+    launch_parser.add_argument(
+        "--no-maintenance",
+        action="store_true",
+        help="Forward --no-maintenance to cyclopsctl run (disables between-cycle maintenance)",
+    )
+    launch_parser.add_argument(
+        "--no-upgrade-prompt",
+        action="store_true",
+        help="Skip the project-upgrade prompt when launching a run",
     )
     launch_parser.add_argument(
         "--bootstrap-model",
@@ -615,7 +658,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "models",
         parents=[shared],
-        help="List Cursor models available for routing (execution in task 6)",
+        help="List Cursor models available for routing",
     )
 
     bootstrap_parser = subparsers.add_parser(
@@ -819,9 +862,51 @@ def _build_parser() -> argparse.ArgumentParser:
     from cyclopsctl.phases_cli import add_phases_subparser
 
     add_phases_subparser(subparsers)
+    audit_parser = subparsers.add_parser(
+        "audit",
+        help="Run a read-only security and quality audit of the project",
+    )
+    audit_parser.add_argument(
+        "--project-root",
+        type=Path,
+        default=Path("."),
+        metavar="PATH",
+        help="Project repository root (default: .)",
+    )
+    audit_parser.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Run without an interactive confirmation prompt",
+    )
+    audit_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the audit plan without running agents or writing output",
+    )
+    audit_parser.add_argument(
+        "--no-scanners",
+        action="store_true",
+        help="Skip external scanner subprocesses",
+    )
+    audit_parser.add_argument(
+        "--max-slices",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Override [audit].max_slices from cyclopsctl.toml",
+    )
+
     from cyclopsctl.iteration_cli import add_iterate_subparser
 
     add_iterate_subparser(subparsers)
+    from cyclopsctl.upgrade_cli import add_upgrade_subparser
+
+    add_upgrade_subparser(subparsers)
+    from cyclopsctl.lean_cli import add_lean_subparser
+
+    add_lean_subparser(subparsers)
+    _register_factory_cli(subparsers)
 
     return parser
 
@@ -840,6 +925,88 @@ def _parse_args(
         return None, 2
 
 
+def _resolve_cli_task_budget(
+    args: argparse.Namespace,
+) -> tuple[int | None, int | None]:
+    """Merge ``--tasks`` and ``--cycles`` for run/launch. Returns ``(budget, exit_code)``."""
+    tasks = getattr(args, "tasks", None)
+    cycles = getattr(args, "cycles", None)
+    if tasks is not None and cycles is not None and tasks != cycles:
+        print(
+            "cyclopsctl: error: --tasks and --cycles must match when both are set "
+            f"(got --tasks={tasks}, --cycles={cycles})",
+            file=sys.stderr,
+        )
+        return None, 2
+    if tasks is not None:
+        return tasks, None
+    return cycles, None
+
+
+def _apply_no_recovery(config: object) -> object:
+    """Return a copy of run config with ``recovery.enabled = False``."""
+    recovery = config.recovery
+    if recovery.enabled:
+        return dataclasses.replace(
+            config,
+            recovery=dataclasses.replace(recovery, enabled=False),
+        )
+    return config
+
+
+def _apply_no_maintenance(config: object) -> object:
+    """Return a copy of run config with ``maintenance.enabled = False``."""
+    maintenance = config.maintenance
+    if maintenance.enabled:
+        return dataclasses.replace(
+            config,
+            maintenance=dataclasses.replace(maintenance, enabled=False),
+        )
+    return config
+
+
+def _format_run_stats_parenthetical(result: RunLoopResult) -> str:
+    if (
+        not result.reopen_attempts
+        and not result.recovery_attempts
+        and not result.maintenance_runs
+    ):
+        return ""
+    text = (
+        f" ({result.reopen_attempts} reopen(s), "
+        f"{result.recovery_attempts} recovery attempt(s))"
+    )
+    if result.maintenance_runs:
+        text = f"{text[:-1]}, {result.maintenance_runs} maintenance run(s))"
+    return text
+
+
+def _completed_task_count_for_banner(result: RunLoopResult) -> int:
+    return result.completed_tasks or result.completed_cycles
+
+
+def format_post_run_completion_message(
+    result: RunLoopResult,
+    project_root: Path,
+    *,
+    skipped_tasks_count: int = 0,
+) -> str:
+    """Human-readable stderr line after a successful non-dry run."""
+    stats = _format_run_stats_parenthetical(result)
+    skipped_part = ""
+    if skipped_tasks_count:
+        skipped_part = f" Skipped {skipped_tasks_count} completed task(s)."
+    count = _completed_task_count_for_banner(result)
+    if result.empty_queue:
+        tag_part = f" (tag={result.empty_queue_tag!r})" if result.empty_queue_tag else ""
+        return (
+            f"Task queue empty{tag_part}. "
+            f"Completed {count} task(s) in this run at {project_root}."
+            f"{skipped_part}{stats}"
+        )
+    return f"Completed {count} task(s) at {project_root}.{skipped_part}{stats}"
+
+
 def _exit_parse_cancelled() -> int:
     from cyclopsctl.tasks.parse_prd import PARSE_CANCELLED_USER_MESSAGE
 
@@ -847,10 +1014,19 @@ def _exit_parse_cancelled() -> int:
     return PARSE_CANCELLED_EXIT_CODE
 
 
+def _print_recovery_diagnosis_if_any(exc: BaseException) -> None:
+    diagnosis = getattr(exc, "recovery_diagnosis", None)
+    if not diagnosis:
+        return
+    action = getattr(exc, "recovery_action", "halt")
+    print(f"  recovery diagnosis ({action}): {diagnosis}", file=sys.stderr)
+
+
 def _log_and_exit(exc: BaseException, *, message: str, **context: object) -> int:
     code = exit_code_for(exc)
     log_error(message, error=str(exc), error_type=type(exc).__name__, exit_code=code, **context)
     print(f"cyclopsctl: error: {exc}", file=sys.stderr)
+    _print_recovery_diagnosis_if_any(exc)
     return code
 
 
@@ -884,6 +1060,7 @@ def _log_and_exit_agent_run(
         format_failure_report(exc, project_root=project_root),
         file=sys.stderr,
     )
+    _print_recovery_diagnosis_if_any(exc)
     return code
 
 
@@ -913,6 +1090,42 @@ def _install_run_file_log(path: Path) -> None:
     root.addHandler(handler)
     if root.level == logging.NOTSET or root.level > logging.INFO:
         root.setLevel(logging.INFO)
+
+
+@contextmanager
+def _managed_crash_log(path: Path) -> Iterator[None]:
+    """Capture fatal C/Python crashes (segfaults, aborts) into ``path``.
+
+    Best effort: if the path is unwritable or ``faulthandler`` refuses the
+    stream, continue without blocking the run.
+    """
+    handle = None
+    enabled = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a", encoding="utf-8")
+        faulthandler.enable(file=handle, all_threads=True)
+        enabled = True
+    except (OSError, ValueError):
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+            handle = None
+    try:
+        yield
+    finally:
+        if enabled:
+            try:
+                faulthandler.disable()
+            except Exception:
+                pass
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
 
 
 def _startup_load_env(*, project_root: Path, no_env: bool) -> None:
@@ -997,6 +1210,7 @@ class _DeskIntegration:
     desk_dir: Path
     run_id: str
     _lock: AbstractContextManager[None]
+    tag: str = ""
 
     def close(self) -> None:
         from cyclopsctl.interrupt import clear_desk_run_result_context
@@ -1047,8 +1261,14 @@ def _open_desk_integration(config: object, *, no_state: bool) -> _DeskIntegratio
         clear_desk_run_result_context()
         return None
 
-    tag = config.tag or ""
+    tag = _resolve_run_tag(config.tag, config.project_root) or ""
     state_file = None if no_state or config.state_file is None else str(config.state_file)
+    try:
+        from cyclopsctl.task_commit import capture_porcelain
+
+        run_start_porcelain = capture_porcelain(config.project_root)
+    except Exception:
+        run_start_porcelain = ""
     try:
         write_registration(
             desk_dir,
@@ -1060,6 +1280,7 @@ def _open_desk_integration(config: object, *, no_state: bool) -> _DeskIntegratio
             int(config.cycles),
             done_at_start,
             state_file,
+            run_start_porcelain=run_start_porcelain,
         )
     except Exception as exc:
         logging.getLogger("cyclopsctl.cli").warning(
@@ -1081,12 +1302,12 @@ def _open_desk_integration(config: object, *, no_state: bool) -> _DeskIntegratio
         tag=tag,
         task_id=config.pinned_task_id,
     )
-    return _DeskIntegration(desk_dir=desk_dir, run_id=run_id, _lock=lock)
+    return _DeskIntegration(desk_dir=desk_dir, run_id=run_id, _lock=lock, tag=tag)
 
 
 def _dispatch_loaded_run(args: argparse.Namespace, config: object) -> int:
     """Run the loaded command, wrapping it when desk integration is active."""
-    from cyclopsctl.desk_run import run_with_result
+    from cyclopsctl.desk_run import RunOutcomeReport, run_with_result
 
     integration = _open_desk_integration(
         config,
@@ -1094,6 +1315,7 @@ def _dispatch_loaded_run(args: argparse.Namespace, config: object) -> int:
     )
     if integration is None:
         return _execute_loaded_run(args, config)
+    outcome_report = RunOutcomeReport()
     try:
         return run_with_result(
             integration.desk_dir,
@@ -1101,9 +1323,10 @@ def _dispatch_loaded_run(args: argparse.Namespace, config: object) -> int:
             _execute_loaded_run,
             args=args,
             config=config,
+            outcome_report=outcome_report,
             cycles_finished=0,
             cycles_requested=int(config.cycles),
-            tag=config.tag or "",
+            tag=integration.tag,
             task_id=config.pinned_task_id,
         )
     finally:
@@ -1111,6 +1334,9 @@ def _dispatch_loaded_run(args: argparse.Namespace, config: object) -> int:
 
 
 def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    cycles, budget_exit = _resolve_cli_task_budget(args)
+    if budget_exit is not None:
+        return budget_exit
     state_file = "" if getattr(args, "no_state", False) else args.state_file
     history_file = "" if getattr(args, "no_history", False) else args.history_file
     opus_enabled = False if getattr(args, "no_opus", False) else None
@@ -1119,7 +1345,7 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         config = load_run_config(
             config_path=args.config,
             profile=args.profile,
-            cycles=args.cycles,
+            cycles=cycles,
             project_root=args.project_root,
             first_prompt=args.first_prompt,
             current_handover=args.current_handover,
@@ -1163,18 +1389,356 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     except ConfigError as exc:
         return _log_and_exit(exc, message="Configuration failed")
 
+    if getattr(args, "no_recovery", False):
+        config = _apply_no_recovery(config)
+    if getattr(args, "no_maintenance", False):
+        config = _apply_no_maintenance(config)
+
     return _dispatch_loaded_run(args, config)
 
 
-def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
+def _sync_reference_files_at_run(project_root: Path) -> None:
+    """Match project reference copies to this install before a run starts.
+
+    No-op unless ``.cyclopsctl/tasks/tasks.json`` exists. Prints one line when
+    a file was written. A matching tree stays quiet. A write failure is a
+    warning; the run still starts.
+    """
+    from cyclopsctl.tasks.store import native_tasks_storage_exists
+    from cyclopsctl.version import get_package_version
+    from cyclopsctl.workflow_gen import (
+        WorkflowGenError,
+        reference_sync_detail,
+        sync_installed_reference_files,
+    )
+
+    if not native_tasks_storage_exists(project_root):
+        return
+
+    try:
+        updated = sync_installed_reference_files(project_root)
+    except WorkflowGenError as exc:
+        print(
+            f"cyclopsctl: warning: could not update reference files: {exc}",
+            file=sys.stderr,
+        )
+        return
+    detail, wrote = reference_sync_detail(updated, version=get_package_version())
+    if wrote:
+        print(detail, file=sys.stderr)
+
+
+def _tracked_dirty_source_paths(project_root: Path) -> tuple[str, ...]:
+    """Tracked dirty paths that are not bookkeeping or orchestrator state.
+
+    Untracked files are omitted. A directory that is not its own git toplevel
+    (for example a temp folder inside another repo) is treated as clean.
+    """
+    from cyclopsctl.git_summary import _is_orchestrator_state_line, _porcelain_path
+    from cyclopsctl.subprocess_util import run_text
+    from cyclopsctl.task_commit import _is_bookkeeping
+
+    root = str(project_root)
+    try:
+        toplevel = run_text(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=root,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    if toplevel.returncode != 0:
+        return ()
+    try:
+        if Path(toplevel.stdout.strip()).resolve() != project_root.resolve():
+            return ()
+    except OSError:
+        return ()
+    try:
+        status = run_text(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=root,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    if status.returncode != 0:
+        return ()
+    paths: list[str] = []
+    for line in status.stdout.splitlines():
+        if len(line) < 4 or line.startswith("??") or line.startswith("!!"):
+            continue
+        if _is_orchestrator_state_line(line):
+            continue
+        path = _porcelain_path(line)
+        if not path or _is_bookkeeping(path):
+            continue
+        paths.append(path)
+    return tuple(sorted(set(paths)))
+
+
+def _enforce_require_clean_start(
+    config: object,
+    *,
+    outcome_report: object | None = None,
+) -> int | None:
+    """Refuse or warn on pre-existing dirty source files before an agent starts.
+
+    Returns ``1`` when ``[git] require_clean_start`` is set and dirty source
+    files exist. Returns ``None`` when the run may continue.
+    """
+    paths = _tracked_dirty_source_paths(config.project_root)
+    if not paths:
+        return None
+    if config.git.require_clean_start:
+        print(
+            "cyclopsctl: error: require_clean_start refused a dirty worktree:",
+            file=sys.stderr,
+        )
+        for path in paths:
+            print(path, file=sys.stderr)
+        _record_outcome_report(
+            outcome_report,
+            exc=ConfigError(
+                "require_clean_start refused a dirty worktree: " + ", ".join(paths)
+            ),
+        )
+        return 1
+    logging.getLogger("cyclopsctl.cli").warning(
+        "%d pre-existing dirty source file(s)",
+        len(paths),
+    )
+    return None
+
+
+def _restart_banner_line(context: dict[str, object]) -> str:
+    attempt = context.get("attempt")
+    number = attempt if isinstance(attempt, int) and not isinstance(attempt, bool) else 0
+    error_type = context.get("error_type") or "unknown"
+    reason = context.get("reason") or "unknown"
+    return f"Resumed by desk (restart #{number} after {error_type}: {reason})"
+
+
+def _consume_desk_restart_context(project_root: Path) -> dict[str, object] | None:
+    """Load and delete the desk restart file when ``CYCLOPSCTL_DESK_RUN_ID`` is set."""
+    run_id = os.environ.get("CYCLOPSCTL_DESK_RUN_ID")
+    if run_id is None or not str(run_id).strip():
+        return None
+    from cyclopsctl.cycle_recovery import load_and_consume_restart_context
+
+    context = load_and_consume_restart_context(project_root, run_id)
+    if context is None:
+        return None
+    line = _restart_banner_line(context)
+    logging.getLogger("cyclopsctl.cli").warning("%s", line)
+    print(line, file=sys.stderr)
+    return context
+
+
+def _call_run_cycles(config: object, restart_context: dict[str, object] | None, **kwargs: object):
+    """Run cycles, handing an already-consumed restart context to the loop.
+
+    ``loop`` applies the task tier escalation when it loads that context. The
+    file is already deleted, so the in-process lookup returns the snapshot once.
+    """
+    if restart_context is None:
+        return run_cycles(config, **kwargs)
+    from cyclopsctl import loop as loop_mod
+
+    original = loop_mod.load_and_consume_restart_context
+    delivered = False
+
+    def _inject(project_root: Path, run_id: str | None):
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return restart_context
+        return original(project_root, run_id)
+
+    loop_mod.load_and_consume_restart_context = _inject
+    try:
+        return run_cycles(config, **kwargs)
+    finally:
+        loop_mod.load_and_consume_restart_context = original
+
+
+def _record_outcome_report(
+    outcome_report: object | None,
+    *,
+    exc: BaseException | None = None,
+    cycles_finished: int | None = None,
+    task_id: int | None = None,
+    internal_error_bundle: str = "",
+    reason: str = "",
+) -> None:
+    if outcome_report is None:
+        return
+    if exc is not None:
+        outcome_report.exception = exc  # type: ignore[attr-defined]
+    if cycles_finished is not None:
+        outcome_report.cycles_finished = int(cycles_finished)  # type: ignore[attr-defined]
+    if task_id is not None:
+        outcome_report.task_id = int(task_id)  # type: ignore[attr-defined]
+    if internal_error_bundle:
+        outcome_report.internal_error_bundle = internal_error_bundle  # type: ignore[attr-defined]
+    if reason:
+        outcome_report.reason = reason  # type: ignore[attr-defined]
+
+
+def _active_task_id(
+    exc: BaseException | None,
+    state_tracker: RunStateTracker | None,
+) -> int | None:
+    if exc is not None:
+        exc_task_id = getattr(exc, "task_id", None)
+        if isinstance(exc_task_id, int) and not isinstance(exc_task_id, bool):
+            return exc_task_id
+    if state_tracker is not None and state_tracker._current is not None:
+        cur_task_id = state_tracker._current.task_id
+        if isinstance(cur_task_id, int) and not isinstance(cur_task_id, bool):
+            return cur_task_id
+    return None
+
+
+def _current_cycles_finished() -> int:
+    from cyclopsctl.interrupt import get_desk_run_result_context
+
+    return int(get_desk_run_result_context().cycles_finished)
+
+
+def _exit_orchestrator_internal(
+    config: object,
+    exc: BaseException,
+    *,
+    outcome_report: object | None = None,
+    task_id: int | None = None,
+    cycles_finished: int | None = None,
+) -> int:
+    """Write a crash bundle for an unhandled orchestrator-internal exception."""
+    from cyclopsctl.errors import FailureClass, classify_exception
+    from cyclopsctl.failure_report import write_internal_error_bundle
+
+    failure_class, _reason = classify_exception(exc)
+    if failure_class is not FailureClass.ORCHESTRATOR_INTERNAL:
+        _record_outcome_report(
+            outcome_report,
+            exc=exc,
+            task_id=task_id,
+            cycles_finished=cycles_finished,
+        )
+        return _log_and_exit(exc, message="Cyclopsctl run failed")
+    tag = _resolve_run_tag(config.tag, config.project_root) or ""
+    effective_task_id = task_id if task_id is not None else config.pinned_task_id
+    bundle = write_internal_error_bundle(
+        config.project_root,
+        exc,
+        tag=tag,
+        task_id="" if effective_task_id is None else str(effective_task_id),
+    )
+    _record_outcome_report(
+        outcome_report,
+        exc=exc,
+        task_id=effective_task_id,
+        cycles_finished=cycles_finished,
+        internal_error_bundle=bundle.name,
+    )
+    try:
+        shown = bundle.resolve().relative_to(config.project_root.resolve()).as_posix()
+    except ValueError:
+        shown = str(bundle)
+    print(
+        f"cyclopsctl: error: internal error ({type(exc).__name__}); see {shown}",
+        file=sys.stderr,
+    )
+    return exit_code_for(exc)
+
+
+def _validate_complexity_at_startup(config: object) -> object:
+    """Refuse to start a live run when pending tasks lack tier/complexity scores.
+
+    When every pending task already carries a valid ``modelTier`` in
+    ``tasks.json`` and only the per-tag report file is missing, materializes
+    the report deterministically (zero LLM calls) and points ``config`` at it.
+    """
+    if getattr(config, "dry_run", False):
+        return config
+
+    from dataclasses import replace
+
+    from cyclopsctl.launcher import unscored_pending_task_ids
+    from cyclopsctl.routing import inspect_complexity_report
+    from cyclopsctl.tasks.store import TaskStore, native_tasks_storage_exists
+
+    project_root: Path = config.project_root
+    if not native_tasks_storage_exists(project_root):
+        return config
+
+    resolved_tag = _resolve_run_tag(config.tag, project_root)
+    active_tag, unscored, can_hydrate = unscored_pending_task_ids(
+        project_root,
+        tag=resolved_tag,
+        complexity_report=config.complexity_report,
+    )
+    if not active_tag:
+        return config
+
+    if can_hydrate:
+        from cyclopsctl.tasks.parse_prd import build_report_from_parsed_tasks
+
+        store = TaskStore(project_root, backend="native")
+        tasks = store.load_tag_tasks(active_tag)
+        report = build_report_from_parsed_tasks(tasks, tag=active_tag)
+        if report is not None:
+            store.save_complexity_report(report, tag=active_tag)
+            per_tag_path = store.tag_complexity_report_path(active_tag)
+            config = replace(config, complexity_report=per_tag_path)
+
+    loaded = inspect_complexity_report(config.complexity_report)
+    if loaded.problem == "invalid":
+        raise ConfigError(
+            f"Complexity report is invalid JSON at {config.complexity_report}. "
+            f"Run `cyclopsctl analyze-complexity --tag {active_tag} "
+            f"--project-root {project_root}` to regenerate it."
+        )
+
+    pinned_task_id = getattr(config, "pinned_task_id", None)
+    if pinned_task_id is not None:
+        missing = [tid for tid in unscored if tid == pinned_task_id]
+    else:
+        missing = unscored
+
+    if missing:
+        ids_preview = ", ".join(str(tid) for tid in missing[:10])
+        if len(missing) > 10:
+            ids_preview += f", ... (+{len(missing) - 10} more)"
+        raise ConfigError(
+            f"Tag {active_tag!r} has {len(missing)} unscored task(s) (IDs: {ids_preview}) "
+            "with no modelTier or complexity score; refusing to run (unscored tasks would "
+            f"default to Composer). Run `cyclopsctl analyze-complexity --tag {active_tag} "
+            f"--project-root {project_root}` first."
+        )
+
+    return config
+
+
+def _execute_loaded_run(
+    args: argparse.Namespace,
+    config: object,
+    *,
+    outcome_report: object | None = None,
+) -> int:
     try:
         _startup_load_env(project_root=config.project_root, no_env=getattr(args, "no_env", False))
     except EnvLoadError as exc:
+        _record_outcome_report(outcome_report, exc=exc)
         return _log_and_exit(exc, message="Environment loading failed")
+
+    _sync_reference_files_at_run(config.project_root)
 
     try:
         api_key = run_preflight()
     except PreflightError as exc:
+        _record_outcome_report(outcome_report, exc=exc)
         return _log_and_exit(exc, message="Preflight check failed")
 
     try:
@@ -1183,7 +1747,14 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
             tag=_resolve_run_tag(config.tag, config.project_root),
         )
     except PhasesDefinitionError as exc:
+        _record_outcome_report(outcome_report, exc=exc)
         return _log_and_exit(exc, message="Phases definition validation failed")
+
+    try:
+        config = _validate_complexity_at_startup(config)
+    except ConfigError as exc:
+        _record_outcome_report(outcome_report, exc=exc)
+        return _log_and_exit(exc, message="Complexity validation failed")
 
     if config.pinned_task_id is not None:
         try:
@@ -1198,6 +1769,7 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
                 get_task_by_id_fn=get_task_by_id_fn,
             )
         except TaskSelectionError as exc:
+            _record_outcome_report(outcome_report, exc=exc)
             return _log_and_exit(exc, message="Task selection failed")
 
     # Resource caps must be in os.environ before the bridge (and therefore the
@@ -1210,6 +1782,7 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
         configure_bridge_timeout_floor,
     )
 
+    crash_log_context: AbstractContextManager[None] = nullcontext()
     if not config.dry_run:
         apply_resource_env(config.resources)
         # Hard ceiling for the bridge tree (Windows job object; no-op elsewhere).
@@ -1226,6 +1799,7 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
         )
         configure_bridge_log_path(logs_dir / "bridge.log")
         _install_run_file_log(logs_dir / "cyclopsctl.log")
+        crash_log_context = _managed_crash_log(logs_dir / "crash.log")
         run_logger = logging.getLogger("cyclopsctl.cli")
         if config.config_path is not None:
             run_logger.info("Using config file %s", config.config_path)
@@ -1248,6 +1822,11 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
             )
         )
 
+    clean_exit = _enforce_require_clean_start(config, outcome_report=outcome_report)
+    if clean_exit is not None:
+        return clean_exit
+    restart_context = _consume_desk_restart_context(config.project_root)
+
     interrupt = RunInterruptController()
     interrupt.register()
     cycle_logger = None
@@ -1260,7 +1839,7 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
         else managed_sdk_bridge(config.project_root)
     )
     try:
-        with run_context:
+        with crash_log_context, run_context:
             with managed_cycle_display(
                 plain=config.plain,
                 jsonl_path=config.cycle_log,
@@ -1271,8 +1850,9 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
                 get_next_fn, list_pending_fn, get_task_by_id_fn = resolve_run_task_hooks(
                     config.task_backend,
                 )
-                result = run_cycles(
+                result = _call_run_cycles(
                     config,
+                    restart_context,
                     api_key=api_key,
                     cycle_logger=cycle_logger,
                     interrupt=interrupt,
@@ -1329,20 +1909,60 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
                     file=sys.stderr,
                 )
         exit_code = INTERRUPT_EXIT_CODE
+        _record_outcome_report(
+            outcome_report,
+            exc=exc,
+            cycles_finished=(
+                result.completed_cycles
+                if isinstance(result, RunLoopResult)
+                else _current_cycles_finished()
+            ),
+            task_id=_active_task_id(exc, state_tracker),
+        )
     except SdkBridgeError as exc:
+        _record_outcome_report(
+            outcome_report,
+            exc=exc,
+            cycles_finished=_current_cycles_finished(),
+            task_id=_active_task_id(exc, state_tracker),
+        )
         return _log_and_exit(exc, message="Cursor SDK bridge startup failed")
     except AgentRunError as exc:
+        _record_outcome_report(
+            outcome_report,
+            exc=exc,
+            cycles_finished=_current_cycles_finished(),
+            task_id=_active_task_id(exc, state_tracker),
+        )
         return _log_and_exit_agent_run(
             exc,
             project_root=config.project_root,
             cycle_logger=cycle_logger,
         )
     except KNOWN_RUN_ERRORS as exc:
+        _record_outcome_report(
+            outcome_report,
+            exc=exc,
+            cycles_finished=_current_cycles_finished(),
+            task_id=_active_task_id(exc, state_tracker),
+        )
         return _log_and_exit(exc, message="Cyclopsctl run failed")
+    except Exception as exc:
+        return _exit_orchestrator_internal(
+            config,
+            exc,
+            outcome_report=outcome_report,
+            task_id=_active_task_id(exc, state_tracker),
+            cycles_finished=_current_cycles_finished(),
+        )
     finally:
         interrupt.restore()
 
     if result is not None:
+        _record_outcome_report(
+            outcome_report,
+            cycles_finished=result.completed_cycles,
+        )
         print_run_summary(
             result.outcomes,
             skipped_tasks=result.skipped_tasks,
@@ -1363,10 +1983,15 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
 
     phase_exit = resolve_run_exit_code(result)
     if phase_exit != 0:
+        stop_reason = ""
         if result.held:
             print_held_cloud_tasks(result.held)
+            stop_reason = "cloud tasks held"
         if result.phase_run_stop is not None:
             print(format_phase_run_stop_line(result.phase_run_stop), file=sys.stderr)
+            stop_reason = result.phase_run_stop.reason or stop_reason
+        if stop_reason:
+            _record_outcome_report(outcome_report, reason=stop_reason)
         return phase_exit
 
     if result.dry_run:
@@ -1380,25 +2005,14 @@ def _execute_loaded_run(args: argparse.Namespace, config: object) -> int:
         )
         return 0
 
-    if result.empty_queue:
-        tag_part = f" (tag={result.empty_queue_tag!r})" if result.empty_queue_tag else ""
-        skipped_part = ""
-        if result.skipped_tasks:
-            skipped_part = f" Skipped {len(result.skipped_tasks)} completed task(s)."
-        print(
-            f"Task queue empty{tag_part}. "
-            f"Completed {result.completed_cycles} verified cycle(s) in this run "
-            f"at {config.project_root}.{skipped_part}",
-            file=sys.stderr,
-        )
-    else:
-        skipped_part = ""
-        if result.skipped_tasks:
-            skipped_part = f" Skipped {len(result.skipped_tasks)} completed task(s)."
-        print(
-            f"Completed {result.completed_cycles} verified cycle(s) at {config.project_root}.{skipped_part}",
-            file=sys.stderr,
-        )
+    print(
+        format_post_run_completion_message(
+            result,
+            config.project_root,
+            skipped_tasks_count=len(result.skipped_tasks),
+        ),
+        file=sys.stderr,
+    )
     return 0
 
 
@@ -1518,6 +2132,9 @@ def _dispatch_launch_argv(
 
 
 def _launch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    cycles, budget_exit = _resolve_cli_task_budget(args)
+    if budget_exit is not None:
+        return budget_exit
     try:
         config = load_launch_config(
             config_path=args.config,
@@ -1550,7 +2167,7 @@ def _launch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             dispatch = run_launch(
                 config,
                 action=args.action,
-                cycles=args.cycles,
+                cycles=cycles,
                 plain=True if args.plain else None,
                 strict_handover=True if args.strict_handover else None,
                 fresh=True if args.fresh else None,
@@ -1566,6 +2183,7 @@ def _launch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
                 skip_analyze=True if args.skip_analyze else None,
                 doctor_fix=True if args.fix else None,
                 assume_yes=args.yes,
+                no_upgrade_prompt=bool(getattr(args, "no_upgrade_prompt", False)),
                 bootstrap_model=args.bootstrap_model,
                 parse_model=args.parse_model,
                 analyze_model=args.analyze_model,
@@ -1576,6 +2194,18 @@ def _launch_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
             )
             if dispatch.argv is None:
                 return dispatch.exit_code
+
+            if dispatch.argv is not None:
+                forward_flags: list[str] = []
+                if getattr(args, "no_recovery", False):
+                    forward_flags.append("--no-recovery")
+                if getattr(args, "no_maintenance", False):
+                    forward_flags.append("--no-maintenance")
+                if forward_flags:
+                    dispatch = dataclasses.replace(
+                        dispatch,
+                        argv=[*dispatch.argv, *forward_flags],
+                    )
 
             if dispatch.action is LaunchAction.RUN and should_run_in_new_console(console_mode):
                 # Free the bridge that lives in this (IDE) console; the child
@@ -1827,6 +2457,221 @@ def _init_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_print_plan(args: argparse.Namespace) -> None:
+    """Print the planned audit scope without writing output."""
+    from cyclopsctl.audit import print_plan
+
+    print_plan(args)
+
+
+def _audit_run_audit(args: argparse.Namespace, audit_config: object) -> int:
+    """Run the audit pipeline."""
+    from cyclopsctl.audit import AuditConfig, run_audit
+
+    if not isinstance(audit_config, AuditConfig):
+        raise TypeError("audit config must be AuditConfig")
+    return run_audit(args, audit_config)
+
+
+def _audit_command(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
+    from cyclopsctl.config import (
+        ConfigError,
+        discover_config_path,
+        load_effective_config,
+        parse_audit_config,
+    )
+
+    if args.max_slices is not None and args.max_slices <= 0:
+        print(
+            "cyclopsctl: error: --max-slices must be a positive integer",
+            file=sys.stderr,
+        )
+        return 1
+
+    interactive = sys.stdout.isatty()
+    if not interactive and not args.yes and not args.dry_run:
+        print("Re-run with --yes to run audit non-interactively.", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        _audit_print_plan(args)
+        return 0
+
+    if interactive and not args.yes:
+        _audit_print_plan(args)
+        try:
+            answer = input("Run audit? [y/N] ").strip()
+        except EOFError:
+            answer = ""
+        if answer.lower() not in ("y", "yes"):
+            return 0
+
+    project_root = resolve_project_root(args.project_root)
+    config_path = discover_config_path(None, project_root)
+    try:
+        file_cfg = load_effective_config(config_path, profile=None)
+        audit_config = parse_audit_config({}, file_cfg)
+    except ConfigError as exc:
+        print(f"cyclopsctl: error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.max_slices is not None:
+        audit_config = replace(audit_config, max_slices=args.max_slices)
+
+    return _audit_run_audit(args, audit_config)
+
+
+_FACTORY_PARSER: argparse.ArgumentParser | None = None
+_FACTORY_SUBPARSERS: dict[str, argparse.ArgumentParser] = {}
+
+
+def _register_factory_cli(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    """Register ``cyclopsctl factory`` listen and status subcommands."""
+    global _FACTORY_PARSER
+    factory_parser = subparsers.add_parser(
+        "factory",
+        help="GitHub factory listener (polls gh; no webhooks)",
+    )
+    factory_sub = factory_parser.add_subparsers(
+        dest="factory_command",
+        metavar="SUBCOMMAND",
+        required=False,
+    )
+    _FACTORY_SUBPARSERS.clear()
+    listen_parser = factory_sub.add_parser(
+        "listen",
+        help="Poll GitHub and update the local factory registry",
+    )
+    listen_parser.add_argument(
+        "--project-root",
+        type=Path,
+        default=Path.cwd(),
+        metavar="PATH",
+        help="Project repository root (default: current directory)",
+    )
+    listen_parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run one poll and exit",
+    )
+    listen_parser.add_argument(
+        "--interval",
+        type=int,
+        metavar="SECONDS",
+        help="Poll interval for this process; must be >= 60",
+    )
+    _FACTORY_SUBPARSERS["listen"] = listen_parser
+
+    status_parser = factory_sub.add_parser(
+        "status",
+        help="Show factory registry status (read-only)",
+    )
+    status_parser.add_argument(
+        "--project-root",
+        type=Path,
+        default=Path.cwd(),
+        metavar="PATH",
+        help="Project repository root (default: current directory)",
+    )
+    status_parser.add_argument(
+        "--format",
+        choices=("json", "plain"),
+        default="plain",
+        help="Output format (default: plain)",
+    )
+    _FACTORY_SUBPARSERS["status"] = status_parser
+    _FACTORY_PARSER = factory_parser
+    return factory_parser
+
+
+def _factory_command(args: argparse.Namespace) -> int:
+    """Dispatch ``cyclopsctl factory`` (import ``cyclopsctl.factory`` only here)."""
+    import cyclopsctl.factory  # noqa: F401
+
+    from datetime import datetime, timezone
+
+    import time
+
+    from cyclopsctl.factory.config import load_listen_config
+    from cyclopsctl.factory.listen import (
+        ListenerBusy,
+        listen_loop,
+        listen_once,
+        status_factory,
+        take_listener_lock,
+        validate_cli_interval_seconds,
+    )
+    from cyclopsctl.state import release_lock
+
+    if _FACTORY_PARSER is None:
+        raise RuntimeError("factory parser not registered")
+    commander = args.factory_command
+    if commander is None:
+        _FACTORY_PARSER.print_help()
+        return 0
+
+    if commander == "status":
+        project_root = args.project_root.resolve()
+        return status_factory(project_root, args.format)
+
+    if commander != "listen":
+        _FACTORY_PARSER.print_help()
+        return 0
+
+    project_root = args.project_root.resolve()
+    interval_message = validate_cli_interval_seconds(getattr(args, "interval", None))
+    if interval_message is not None:
+        print(f"cyclopsctl: error: {interval_message}", file=sys.stderr)
+        return 1
+
+    def now_stamp() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if args.once:
+        try:
+            take_listener_lock(
+                project_root,
+                clock=time.time,
+                sleep=time.sleep,
+            )
+            try:
+                listen_once(project_root, now=now_stamp)
+            finally:
+                release_lock("listener", project_root)
+        except ListenerBusy as exc:
+            print(str(exc))
+            return 1
+        except KeyboardInterrupt:
+            return INTERRUPT_EXIT_CODE
+        except Exception as exc:
+            print(str(exc))
+            return 1
+        return 0
+
+    config = load_listen_config(project_root)
+    interval_seconds = (
+        args.interval if args.interval is not None else config.intervalSeconds
+    )
+    try:
+        listen_loop(
+            project_root,
+            interval_seconds,
+            now=now_stamp,
+            gh=None,
+            git=None,
+            clock=time.time,
+            sleep=time.sleep,
+        )
+    except ListenerBusy as exc:
+        print(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        return INTERRUPT_EXIT_CODE
+    return 0
+
+
 _KNOWN_COMMANDS = frozenset(
     {
         "run",
@@ -1842,6 +2687,10 @@ _KNOWN_COMMANDS = frozenset(
         "memory",
         "phases",
         "iterate",
+        "audit",
+        "factory",
+        "upgrade",
+        "lean",
     }
 )
 
@@ -1879,6 +2728,17 @@ def _read_desk_json_pid(desk_dir: Path) -> int | None:
     return None
 
 
+def _confirm_start_desk_and_initialize() -> bool:
+    """Ask before writing init files in a folder that has no cyclopsctl.toml."""
+    try:
+        answer = input(
+            "Start the desk and initialize this folder without parsing a PRD? [y/N]: "
+        )
+    except EOFError:
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
 def _dispatch_bare_argv_desk(argv: list[str]) -> int | None:
     """On Windows, bare ``cyclopsctl`` opens the pipeline desk instead of ``launch``."""
     if argv:
@@ -1892,17 +2752,25 @@ def _dispatch_bare_argv_desk(argv: list[str]) -> int | None:
 
     from cyclopsctl.desk import desk_dir_for, run_desk
     from cyclopsctl.desk_run import ensure_desk_running
-    from cyclopsctl.project_setup import (
-        format_init_required_message,
-        is_project_initialized_for_launch,
-    )
     from cyclopsctl.tasks.lock import release_lock, try_lock
 
     project_root = resolve_project_root(None)
-    if not is_project_initialized_for_launch(project_root):
-        message = format_init_required_message(project_root)
-        print(f"cyclopsctl: {message}", file=sys.stderr)
-        return 1
+    if not (project_root / "cyclopsctl.toml").is_file():
+        if not _confirm_start_desk_and_initialize():
+            print("Desk not started.", file=sys.stderr)
+            return 1
+        from cyclopsctl.project_setup import (
+            ProjectSetupError,
+            scaffold_project_for_desk,
+        )
+
+        try:
+            written = scaffold_project_for_desk(project_root)
+        except ProjectSetupError as exc:
+            print(f"cyclopsctl: {exc}", file=sys.stderr)
+            return 1
+        if written:
+            print(f"Initialized: {', '.join(written)}", file=sys.stderr)
 
     desk_dir = desk_dir_for(project_root)
     anchor = desk_dir / "desk"
@@ -1992,6 +2860,22 @@ def _main(argv: list[str] | None) -> int:
         from cyclopsctl.iteration_cli import run_iterate_command
 
         return run_iterate_command(args)
+
+    if args.command == "audit":
+        return _audit_command(args)
+
+    if args.command == "factory":
+        return _factory_command(args)
+
+    if args.command == "upgrade":
+        from cyclopsctl.upgrade_cli import run_upgrade_command
+
+        return run_upgrade_command(args)
+
+    if args.command == "lean":
+        from cyclopsctl.lean_cli import run_lean_command
+
+        return run_lean_command(args)
 
     return 0
 

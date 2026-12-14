@@ -19,7 +19,7 @@ Store or backend errors are reserved for corrupt JSON, missing required files, o
 `run_cycles` checks `lookup.found` at the start of each cycle:
 
 - **Empty queue** — log a warning with completed/requested cycle counts, set `RunLoopResult.empty_queue = True`, return immediately (no agent session started).
-- **Partial run** — if `--cycles` exceeds remaining work, stop when the queue is exhausted without error.
+- **Partial run** — if `--cycles` exceeds remaining work, stop when the queue is exhausted without error. An open scored-loop objective is not an exhausted queue: the run measures and plans after the scaffold budget (`docs/tasks/iteration-cycle-hook.md`).
 
 `cyclopsctl run` exits **0** and prints how many verified cycles completed in the run, e.g. `Task queue empty (tag='master'). Completed 2 verified cycle(s) in this run at ...`
 

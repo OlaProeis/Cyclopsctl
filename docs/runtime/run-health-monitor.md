@@ -45,5 +45,5 @@ Increments `runs_used`, resets `cycles_since_last_run` to zero, and adds `trigge
 
 ## Related
 
-- Product design: `docs/prd-verification-health.md` (Part 3)
+- Product design: `docs/archive/prd-verification-health.md` (Part 3)
 - Metrics parsing: `docs/runtime/maintenance-metrics.md`

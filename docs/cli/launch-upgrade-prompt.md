@@ -16,7 +16,7 @@ Doctor and models actions return before this check. Bootstrap does too.
 | A cyclopsctl run or agent session is active | Stderr hint only. Does not ask. |
 | Interactive TTY, not `--yes` | Prints pending migration ids and affected paths, then `Run project upgrade now?` (default no). |
 
-A yes applies the upgrade, prints applied migration ids and backup paths, and `run_launch` calls `gather_launch_status` again so later steps see the new layout. A no continues the launch with the status already gathered.
+A yes applies the upgrade, prints applied migration ids and backup paths, and `run_launch` calls `gather_launch_status` again so later steps see the new layout. If `apply_project_upgrade` raises `ProjectMetadataError` or `OSError`, launch catches it, prints the error to stderr cleanly, and continues rather than aborting with a traceback. A no continues the launch with the status already gathered.
 
 `--yes` still skips other launch confirms. It does not apply the upgrade by itself.
 

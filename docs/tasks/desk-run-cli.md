@@ -18,7 +18,7 @@ Order inside `_open_desk_integration`:
 2. `desk_dir` is `<project-root>/.cyclopsctl/desk`. Create `runs/`, `results/`, and `stop/`.
 3. `done_at_start`: count of tasks with status `done` on the resolved tag. **0** when `--no-state` is set, `config.state_file` is unset, native `tasks.json` is missing, or the store cannot be read.
 4. `take_run_lock(desk_dir, run_id)` for the rest of the process. On any exception, log a warning and continue with integration off (lock released if it was entered).
-5. `write_registration` with argv from `sys.argv` starting at the `run` token, `os.getcwd()`, project root, tag (empty string when unset), `config.cycles`, `done_at_start`, and `state_file` (`null` when `--no-state` or state is disabled). A write failure logs a warning, releases the lock, and continues with integration off.
+5. `write_registration` with argv from `sys.argv` starting at the `run` token, `os.getcwd()`, project root, tag (empty string when unset), `config.cycles`, `done_at_start`, `state_file` (`null` when `--no-state` or state is disabled), and `run_start_porcelain` (captured from git at startup; omitted from JSON when empty so `failure_recovery.recover_failed_run` can protect pre-existing dirty files on Desk restarts). A write failure logs a warning, releases the lock, and continues with integration off.
 6. `ensure_desk_running(project_root, desk_dir)`.
 7. `start_stop_watcher` and `install_console_close_handler`.
 8. `set_desk_run_result_context` so `interrupt.request_stop` can write `stopped` before cleanup (`docs/runtime/graceful-interrupt.md`).
@@ -27,7 +27,7 @@ Order inside `_open_desk_integration`:
 
 ## Result wrapper
 
-When integration stays on, `run_with_result(desk_dir, run_id, _execute_loaded_run, ...)` wraps the existing command body (env, preflight, bridge, `run_cycles`, summaries). Keyword metadata passed in is `cycles_finished=0`, `cycles_requested=config.cycles`, `tag`, and `task_id=config.pinned_task_id`. The wrapper reads those values before the body runs. Exit-code mapping is `map_run_command_result` in `desk_run.py`.
+When integration stays on, `_dispatch_loaded_run` creates a `RunOutcomeReport` and passes it into both `_execute_loaded_run(..., outcome_report=report)` and `run_with_result(desk_dir, run_id, ..., outcome_report=report)`. Every CLI exit path (`EnvLoadError`, `PreflightError`, `PhasesDefinitionError`, `TaskSelectionError`, `require_clean_start`, `RunInterruptedError`, `SdkBridgeError`, `AgentRunError`, `KNOWN_RUN_ERRORS`, `_exit_orchestrator_internal`, phase/cloud exits, and normal completion) populates `exception`, `reason`, `task_id`, `cycles_finished`, and `internal_error_bundle` on that report so `run_with_result` writes accurate failure metadata and reuses any already-written crash bundle. Keyword defaults passed in are `cycles_finished=0`, `cycles_requested=config.cycles`, `tag`, and `task_id=config.pinned_task_id`. Exit-code mapping is `map_run_command_result` in `desk_run.py`.
 
 When integration is off, `_execute_loaded_run` is called directly so exceptions still propagate as they did before desk wiring.
 

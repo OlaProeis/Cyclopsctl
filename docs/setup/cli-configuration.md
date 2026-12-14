@@ -57,7 +57,7 @@ Implementation: `src/cyclopsctl/console.py`, `cli._run_in_new_console`, `cli._pa
 | Setting | TOML key | Flag | Default |
 |---------|----------|------|---------|
 | Config file | — | `--config` | `<project-root>/cyclopsctl.toml` when it exists |
-| Complexity report | `complexity_report` | `--complexity-report` | `.cyclopsctl/reports/complexity-report.json` |
+| Complexity report | `complexity_report` | `--complexity-report` | `.cyclopsctl/reports/<tag>/complexity-report.json` when it exists for the active tag, else `.cyclopsctl/reports/complexity-report.json` (explicit `--complexity-report` or custom non-default TOML paths override verbatim) |
 | Task tag | `tag` | `--tag` | — |
 | Fallback model | `default_model` | `--default-model` | `composer-2.5` |
 | Plain text logs | `plain` | `--plain` | `false` (Rich dashboard when stderr is a TTY) |
@@ -65,6 +65,7 @@ Implementation: `src/cyclopsctl/console.py`, `cli._run_in_new_console`, `cli._pa
 | Task source | `task_source` | `--task-source` | `handover` (`sequential`; see `docs/tasks/task-selection.md`) |
 | Pinned next cycle | `task_id` | `--task-id` | — (pending task validated via `cyclopsctl tasks show`) |
 | Run budget | `[budget]` table | `--implementation-timeout-minutes`, `--update-timeout-minutes`, `--idle-timeout-minutes`, `--test-timeout-minutes` | see `docs/runtime/run-budget.md` |
+| Orchestrator verification | `[verification]` table | `--verification-run-by`, `--verification-command`, `--verification-timeout-minutes` | see **Orchestrator verification (`[verification]`)** below |
 | Resource caps | `[resources]` table | `--max-build-jobs`, `--max-test-threads`, `--max-memory-gb` | see `docs/runtime/resource-caps.md` |
 | Memory automation | `[memory]` table | — | see `docs/workflow/memory-automation.md` |
 | Phase replan limits | `[phases]` table | — | see **Phased tags** below and `docs/tasks/phases-config.md` |
@@ -129,6 +130,29 @@ Optional keys in `cyclopsctl.toml.example`:
 
 **Billing:** Cloud agents are billed by Cursor as **usage**. You can open agents in **Cursor Web**; cyclopsctl does not download artifacts from the VM.
 
+## Orchestrator verification (`[verification]`)
+
+Cyclopsctl can run verification once per cycle after implementation (`run_by = "orchestrator"`, default) instead of asking the agent to run the full suite. Two-tier scheduling runs fast targeted tests most cycles and periodic or tag-final full runs in targeted mode.
+
+Optional keys in `cyclopsctl.toml.example` (full list and comments there):
+
+| Key | Default | Role |
+|-----|---------|------|
+| `run_by` | `orchestrator` | `orchestrator` \| `agent` \| `off` — who runs the suite |
+| `command` | handover `## Verification` | Full verification shell command |
+| `every_n_cycles` | `1` | Run verification only every Nth cycle (`VerificationConfig.due`) |
+| `mode` | `targeted` | `targeted` enables two-tier fields; `full` runs the full `command` every scheduled cycle |
+| `targeted_command` | `""` | Targeted-cycle command; empty uses auto-mapping from task paths + diff (`{files}` template supported) |
+| `full_every_n_cycles` | `5` | In targeted mode, full suite every N cycles (`0` disables periodic full only) |
+| `full_on_tag_complete` | `true` | In targeted mode, full suite before the tag closes when the last cycle was not already full |
+| `timeout_minutes` | `30` | Wall clock (`0` disables) |
+| `max_fix_attempts` | `1` | Same-agent verify-fix rounds after a red run |
+| `on_failure` | `continue` | `continue` records a runtime fact; `stop` raises `VerificationFailedError` |
+| `flake_retry` | `true` | One immediate repeat on an ordinary red exit before verify-fix |
+| `escalate_new_regressions` | `true` | Bounded recovery for new regressions when `[recovery]` is enabled |
+
+`parse_verification_config()` exposes `VerificationConfig` on `CyclopsctlConfig.verification`. Unknown keys or invalid tier types raise `ConfigError`. Per-cycle execution: `docs/runtime/orchestrator-verification.md`, `docs/runtime/verification-tiers.md`, `docs/runtime/cycle-verification.md`.
+
 ## Pipeline desk (`[desk]`)
 
 Windows-only **pipeline desk** supervision (`docs/runtime/pipeline-desk.md`). Bare `cyclopsctl` (empty argv) opens the desk TUI; interactive `run` / `launch` may register runs and ensure the desk process is running.
@@ -138,8 +162,11 @@ Optional keys in `cyclopsctl.toml.example`:
 | Key | Default | Role |
 |-----|---------|------|
 | `auto_start` | `true` | When `false`, runs that would otherwise integrate with the desk do not spawn or register under `.cyclopsctl/desk/` |
+| `max_restarts_without_progress` | `3` | Desk restart budget without cycle progress (`1`–`10`) |
+| `restart_backoff_seconds` | `[5, 15, 30]` | Non-empty backoff delays in seconds (`0`–`600` each) |
+| `plain_on_native_crash` | `true` | Prefer plain stderr when replacing a desk child after a native crash |
 
-`parse_desk_config()` exposes `DeskConfig` on `CyclopsctlConfig.desk`. Unknown `[desk]` keys or non-boolean `auto_start` values raise `ConfigError`. Detail: `docs/setup/desk-config.md`.
+`parse_desk_config()` exposes `DeskConfig` on `CyclopsctlConfig.desk`. Unknown `[desk]` keys or invalid types/ranges raise `ConfigError`. Restart keys are consumed by `desk.py` (`apply_outcome`, `handle_restart_request`). Detail: `docs/setup/desk-config.md`, `docs/runtime/pipeline-desk.md`.
 
 **Environment:** set `CYCLOPSCTL_NO_DESK=1` to disable desk integration for scripts and CI (pytest sets this in `conftest.py`). Desk-spawned children receive `CYCLOPSCTL_DESK_RUN_ID` and `CYCLOPSCTL_DESK_DIR`; those override the TTY requirement only, not platform, `dry_run`, or `auto_start`.
 
@@ -152,10 +179,11 @@ Per-task commits on the **main checkout** after a successful local cycle (verifi
 | Key | Default | Role |
 |-----|---------|------|
 | `commit_per_task` | `true` | When `false`, cyclopsctl will not create a commit after each finished local task |
+| `require_clean_start` | `false` | When `true`, `cyclopsctl run` exits 1 before an agent if tracked non-bookkeeping source files are dirty; default logs the dirty count. See `docs/runtime/run-startup-guards.md`. |
 
-When `true`, cyclopsctl stages only each task's allowed `paths`, commits once, then marks the task done and advances the handover when the commit succeeds. Missing git `user.name` / `user.email`, an empty stage, or a still-red suite with `on_failure = continue` skips the commit and still finishes the task. A path breach or failed `git commit` exits **1** and leaves the task `in-progress`. Agent prompts still forbid `git commit`; cyclopsctl is the committer. Cloud cycles use a separate publish commit before a `needsRepo` agent (see [Cloud executor (`[cloud]`)](#cloud-executor-cloud) below); that path is unchanged by `commit_per_task`.
+When `true`, cyclopsctl stages only each task's allowed `paths`, commits once, then marks the task done and advances the handover when the commit succeeds. Missing git `user.name` / `user.email`, an empty stage, or a still-red suite with `on_failure = continue` skips the commit and still finishes the task. A path the task introduced is restored and the cycle continues. A path that was already dirty when the task started, or a failed `git commit`, exits **1** and leaves the task `in-progress`. Agent prompts still forbid `git commit`; cyclopsctl is the committer. Cloud cycles use a separate publish commit before a `needsRepo` agent (see [Cloud executor (`[cloud]`)](#cloud-executor-cloud) below); that path is unchanged by `commit_per_task`.
 
-`parse_git_config()` exposes `GitConfig` on `CyclopsctlConfig.git`. Unknown `[git]` keys or non-boolean `commit_per_task` values raise `ConfigError`. Detail: `docs/tasks/local-task-commit.md`, `docs/setup/git-parallel-config.md`.
+`parse_git_config()` exposes `GitConfig` on `CyclopsctlConfig.git`. Unknown `[git]` keys or non-boolean boolean keys raise `ConfigError`. Detail: `docs/tasks/local-task-commit.md`, `docs/setup/git-parallel-config.md`.
 
 ## Parallel agents (`[parallel]`)
 
@@ -168,6 +196,41 @@ Multiple **non-overlapping** local implement agents in one cyclopsctl run (workt
 Config load accepts **`max_agents` `1`, `2`, or `3`** (default `1`). Other integers (`0`, `4`, …) raise `ConfigError`. Non-integer values and unknown `[parallel]` keys also fail config load. `parse_parallel_config()` exposes `ParallelConfig` on `CyclopsctlConfig.parallel`.
 
 With `2` or `3`, `loop.py` batches the anchor task with pending partners whose path lists do not overlap, up to `min(max_agents, cycles remaining)`. Implementation runs in per-task git worktrees; **verification, update, per-task commit, and handover advancement stay serial on the main checkout**. Cloud tasks and overlapping paths stop batch growth. Detail: `docs/tasks/local-task-batch.md`, `docs/setup/git-parallel-config.md`.
+
+## Security audit (`[audit]` and exit codes)
+
+`cyclopsctl audit` loads an optional `[audit]` table from the project-root `cyclopsctl.toml` (via `discover_config_path` / `load_effective_config`). There is no CLI flag to point at a different file for audit alone — use `--config` only when your workflow shares one file with other commands. CLI `--max-slices N` overrides `max_slices` after load; it is not read inside `parse_audit_config()`.
+
+`parse_audit_config()` returns `AuditConfig` defaults when the section is missing. Unknown keys or a non-table `[audit]` raise `ConfigError`. Call `AuditConfig.validate()` before starting work: `max_parallel` must be exactly `1`; every other integer field must be positive.
+
+Optional keys (see `cyclopsctl.toml.example`):
+
+| Key | Type | Default | Role |
+|-----|------|---------|------|
+| `max_slices` | integer | `6` | Maximum worker agents started in one run |
+| `files_per_slice` | integer | `15` | Maximum files named in one worker prompt |
+| `max_file_bytes` | integer | `100000` | Files larger than this are listed as not reviewed |
+| `max_parallel` | integer | `1` | Concurrent workers; only `1` is valid |
+| `worker_timeout_seconds` | integer | `900` | Wall clock for one worker agent, then cancel |
+| `merge_timeout_seconds` | integer | `600` | Wall clock for the merge pass, then cancel |
+| `scanner_timeout_seconds` | integer | `600` | Wall clock for each scanner subprocess |
+| `quote_max_lines` | integer | `8` | Longer agent quotes are discarded |
+| `worker_model` | string | `""` | Blank → Composer standard preset; ignores target `[routing]` |
+| `merge_model` | string | `""` | Blank → Grok 4.7 standard preset; ignores target `[routing]` |
+
+Scanners (`trivy`, `osv-scanner`, `gitleaks`) are **optional binaries the operator installs**; cyclopsctl only runs what is on `PATH` unless `--no-scanners` is set.
+
+### `cyclopsctl audit` exit codes
+
+These apply only to the audit subcommand (not `run` / `launch`):
+
+| Code | Meaning |
+|------|---------|
+| **1** | Did not start (API key, SDK without `tools`, bad config, non-TTY without `--yes`, invalid `--max-slices`, unknown model, and similar guards) |
+| **2** | Started but every worker failed, or required merge failed; partial output may remain under `.cyclopsctl/audit/` |
+| **130** | Interrupted with Ctrl+C; incomplete report retained |
+
+Exit **0** means a finished report (including zero findings), `--dry-run`, or the operator declined the TTY confirmation. Detail: `docs/cli/audit-cli.md`.
 
 ## Phased tags (`[phases]` and exit codes)
 
@@ -196,7 +259,7 @@ Remediation is in the stop line (`cyclopsctl phases decide`, `phases reopen`, fi
 
 ## Iteration loop (`[iteration]`)
 
-Scored **iteration** tags run measure → plan → implement cycles against a tag objective in `.cyclopsctl/tasks/objectives.json`. PRD overview: `docs/prd-iteration.md`. Module detail: `docs/setup/iteration-config.md`.
+Scored **iteration** tags run measure → plan → implement cycles against a tag objective in `.cyclopsctl/tasks/objectives.json`. PRD overview: `docs/archive/prd-iteration.md`. Module detail: `docs/setup/iteration-config.md`.
 
 `build_run_config` / `load_run_config` attach `IterationConfig` to `CyclopsctlConfig.iteration` on every `cyclopsctl run` (and when parse loads defaults from the project-root TOML). There are no CLI overrides for `[iteration]` today — only the TOML table is read (`parse_iteration_config()`).
 
@@ -211,8 +274,17 @@ Optional keys in `cyclopsctl.toml.example` (must match `IterationConfig` in `ite
 | `measure_timeout_seconds` | `600` | Wall clock per check command, measure command, and related subprocess bounds |
 | `plan_timeout_seconds` | `900` | Wall clock for the planner agent |
 | `model` | `auto` | Cursor model id for the planner (`resolve_replan_model`) |
+| `confirm_runs` | `1` | Confirmation measure runs on a candidate winner before updating `best` (iteration v2; `1` = current behavior) |
+| `min_delta` | `0.0` | Minimum score improvement over `best` for strict improvement (iteration v2) |
+| `max_cost` | omitted | Optional cumulative spend cap from measure output; omitted = no budget stop |
+| `protected_paths` | empty | Verification globs that must not change between measure steps (research / Lean) |
+| `preserve_paths` | empty | Globs kept across tree restore/commit; cannot overlap `.git` / `.cyclopsctl` |
+| `check_timeout_seconds` | omitted | Optional check-stage timeout; omit to fall through to `measure_timeout_seconds` at measure time |
+| `screen_timeout_seconds` | omitted | Optional screen-stage timeout; omit to fall through to `measure_timeout_seconds` at measure time |
+| `pivot_after` | omitted | Optional plateau streak before planner stagnation pivot; warn when `>= plateau` |
+| `domain` | `default` | `default` \| `research` \| `lean` planner prompt domain |
 
-Unknown keys, non-integer caps/timeouts, integers below 1, or an empty `model` string raise `ConfigError` via `IterationConfigError`. Boolean TOML values for integer fields are rejected.
+Unknown keys, non-integer caps/timeouts, integers below 1, invalid floats for `min_delta` / `max_cost`, invalid glob lists, overlapping `protected_paths` / `preserve_paths`, or an empty `model` string raise `ConfigError` via `IterationConfigError`. Boolean TOML values for integer or float fields are rejected.
 
 ### When settings apply
 
@@ -221,6 +293,8 @@ Unknown keys, non-integer caps/timeouts, integers below 1, or an empty `model` s
 | `max_attempts`, `plateau`, `max_failures` | **Copied at PRD parse** into the tag objective when the parse JSON omits `maxAttempts`, `plateau`, or `maxFailures`. Explicit PRD values win. After persist, **stop rules read the stored objective**, not live `[iteration]` — editing TOML does not retroactively change caps on an existing objective until you re-parse or edit the objective file. |
 | `measure_timeout_seconds` | **Read at measure time** from `CyclopsctlConfig.iteration` on each `advance_iteration` measure step (`iteration_measure.py`). |
 | `plan_timeout_seconds`, `model`, `max_new_tasks` | **Read at plan time** from `CyclopsctlConfig.iteration` on each planner run (`iteration_plan.py`). |
+| `confirm_runs`, `min_delta`, `max_cost` | Parsed on every config load with inert defaults when omitted; **iteration v2** copies them onto the tag objective at PRD parse and applies them during measure / stop rules (`docs/archive/prd-iteration-v2.md`). |
+| `protected_paths`, `preserve_paths`, `check_timeout_seconds`, `screen_timeout_seconds`, `pivot_after`, `domain` | **Copied at PRD parse** into the tag objective when the parse JSON omits the matching fields (same pattern as caps). Measure and the planner read these from the **stored objective** thereafter — editing TOML does not retroactively change them until re-parse or manual edit of `objectives.json`. Detail: `docs/setup/iteration-config.md`, `docs/tasks/iteration.md` (research track). |
 
 Implementation agents still use normal complexity routing; only the **planner** agent uses `[iteration] model`.
 

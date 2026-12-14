@@ -4,7 +4,7 @@
 
 ## Runner (`runner.py`)
 
-- **`create_local_agent`** — `Agent.create` with `local.cwd=project_root` and optional `api_key`; raises **`AgentRunError`** on `CursorAgentError` (startup, exit code 1).
+- **`create_local_agent`** — `Agent.create` with `local.cwd=project_root` and optional `api_key`; raises **`AgentRunError`** on `CursorAgentError` (startup, exit code 1). Run-loop agents use `sdk_bridge.create_local_agent` with `setting_sources=[]` via `RunLoopCycleSession` (see `docs/runtime/local-agent-setting-sources.md`).
 - **`send_and_wait`** — sends prompt unchanged; optionally consumes SDK activity streams via `on_activity` before `run.wait()`; returns **`SendRunResult`** (`agent_id`, `run_id`, `status`, `result`).
 - **`AgentRunError`** — `RunFailureKind.STARTUP` (exit 1) vs `RunFailureKind.RUN` when `status == "error"` (exit 2). Carries `agent_id`, `run_id`, `result_detail`, optional `diagnostic_detail` (conversation context), `phase` (`"startup"` / `"implementation"` / `"update"`), and `same_agent_continued` (see `docs/runtime/failure-diagnostics.md`). Empty `result_detail` on a run error is treated as transient when `retry_on = "transient"`, except after a same-agent continue that died mid-work (see `docs/runtime/transient-retry.md`).
 - Injectable `create_agent`, `send_fn`, `wait_fn` for tests.

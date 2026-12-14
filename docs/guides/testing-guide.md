@@ -251,3 +251,4 @@ Queue storage: `.cyclopsctl/tasks/tasks.json` (active tag in `.cyclopsctl/tasks/
 | Launch shows 0 pending but you expect work | `cyclopsctl tasks list pending` — handover may show `# Task ID: 0` (queue complete) |
 | Handover drift warning | `cyclopsctl bootstrap --sync-handover-only` or rewrite handover from `cyclopsctl tasks show <id>` |
 | Stale workflow files mention old CLI | `cyclopsctl init --refresh-workflow` |
+| `prd.example.md`, the cyclopsctl skill, or the agent-workflow rule is from an older install | `cyclopsctl doctor` or `launch` rewrites the copies that differ from the cyclopsctl you are running and names them in the doctor table |

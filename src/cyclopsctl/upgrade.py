@@ -483,7 +483,10 @@ def _advisory_gitignore(project_root: Path) -> list[UpgradeAdvisory]:
         return []
     gitignore = project_root / ".gitignore"
     if gitignore.is_file():
-        text = gitignore.read_text(encoding="utf-8")
+        try:
+            text = gitignore.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
         for line in text.splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
@@ -571,7 +574,37 @@ def apply_project_upgrade(
     results: list[MigrationApplyResult] = []
     for migration in MIGRATIONS:
         if migration.detect(project_root) is not None:
-            results.append(migration.apply(project_root))
+            try:
+                results.append(migration.apply(project_root))
+            except Exception as exc:
+                if results:
+                    partial = (
+                        list(existing.applied_migrations) if existing is not None else []
+                    )
+                    for done in results:
+                        if done.migration_id not in partial:
+                            partial.append(done.migration_id)
+                    try:
+                        save_project_metadata(
+                            project_root,
+                            ProjectMetadata(
+                                version=1,
+                                layout_version=(
+                                    existing.layout_version
+                                    if existing is not None
+                                    else 1
+                                ),
+                                cyclopsctl_version=get_package_version(),
+                                updated_at=utc_now_iso(),
+                                applied_migrations=tuple(partial),
+                                _extra=existing_extra,
+                            ),
+                        )
+                    except OSError:
+                        pass
+                raise ProjectMetadataError(
+                    f"Migration {migration.migration_id!r} failed: {exc}"
+                ) from exc
 
     deduped: list[str] = list(existing.applied_migrations) if existing is not None else []
     for result in results:

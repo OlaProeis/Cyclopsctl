@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -144,6 +145,10 @@ def test_main_returns_one_when_pipeline_raises(
         "cyclopsctl.desk_setup.load_desk_setup_config",
         lambda _root: _desk_config(root),
     )
+    monkeypatch.setattr(
+        "cyclopsctl.sdk_bridge.managed_sdk_bridge",
+        lambda *_args, **_kwargs: nullcontext(),
+    )
 
     log_path = desk_setup_log_path(root, "row-99")
     if log_path.is_file():
@@ -179,6 +184,10 @@ def test_main_redirects_stdout_stderr_to_log(
         print("desk setup detail", file=sys.stderr)
 
     monkeypatch.setattr("cyclopsctl.desk_setup.run_desk_setup", _noop_setup)
+    monkeypatch.setattr(
+        "cyclopsctl.sdk_bridge.managed_sdk_bridge",
+        lambda *_args, **_kwargs: nullcontext(),
+    )
 
     log_path = desk_setup_log_path(root, "log-row")
     if log_path.is_file():

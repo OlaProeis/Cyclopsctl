@@ -13,7 +13,7 @@ Older adopted repos may still have `ai-context.md` or `update-handover-prompt.md
 | File | Stale when |
 |------|------------|
 | `ai-context.md` | Missing `cyclopsctl tasks`, `Implementation Phase Rules`, or `Update Phase Rules` |
-| `update-handover-prompt.md` | Missing `cyclopsctl tasks`; **still instructs** the agent to run `cyclopsctl tasks set-status` (`update_prompt_tells_agent_set_status` — prohibition lines and markdown emphasis are stripped before matching); missing **Cyclopsctl owns status and commits**; selects the "lowest numeric" id; **tells the agent to run a test command** (`update_prompt_runs_tests`: a line with `pytest` / `cargo test` / `npm test` / … and no negation such as "was **not** re-run"); or omits `CHANGELOG.md` / `README.md` bookkeeping (`update_prompt_release_note_gaps`). Older prompts that marked tasks done via `set-status` are stale. Older generated files carried `- [ ] cargo test passes`, which re-runs a 30–60 min suite inside the 20‑min update budget. Matches glued into path tokens (`pytest-of-user`) are ignored. See `update-handover-ownership.md`. |
+| `update-handover-prompt.md` | Missing `cyclopsctl tasks`; **still instructs** the agent to run `cyclopsctl tasks set-status` (`update_prompt_tells_agent_set_status` — prohibition lines and markdown emphasis are stripped before matching); missing **Cyclopsctl owns status and commits**; selects the "lowest numeric" id; **tells the agent to run a test command** (`update_prompt_runs_tests`: a line with `pytest` / `cargo test` / `npm test` / … and no negation such as "was **not** re-run"); omits `CHANGELOG.md` / `README.md` bookkeeping (`update_prompt_release_note_gaps`); still says to **edit `ai-context.md` additively** (`update_prompt_tells_edit_ai_context_additively`); or never mentions **`ai-context/topics/`** (`update_prompt_missing_topics_guidance`). Older prompts that marked tasks done via `set-status` are stale. Older generated files carried `- [ ] cargo test passes`, which re-runs a 30–60 min suite inside the 20‑min update budget. Matches glued into path tokens (`pytest-of-user`) are ignored. No new staleness rules apply to `ai-context.md` itself. See `update-handover-ownership.md` and `update-phase-topics.md`. |
 | `docs/index.md` | Missing expected native workflow doc references |
 | `current-handover-prompt.md` | Contains obsolete external task CLI references only (never auto-refreshed) |
 
@@ -57,11 +57,12 @@ cyclopsctl init --refresh-workflow --project-root /path/to/repo
 | `run_project_setup` | `project_setup.py` | `--refresh-workflow` repair path and logging |
 | `format_launch_summary_line` | `launcher.py` | Appends upgrade hint when stale |
 
-Related: `workflow-generation.md`, `native-workflow-templates.md`, `brownfield-readiness.md`.
+Related: `workflow-generation.md`, `native-workflow-templates.md`, `brownfield-readiness.md`. `prd.example.md`, the cyclopsctl skill, and the agent-workflow rule are a separate check: `reference-file-sync.md`.
 
 ## Tests
 
 - `tests/test_workflow_gen.py` — heuristics, selective refresh, customized preserve/overwrite
+- `tests/test_workflow_staleness.py` — rules-only `ai-context.md` refresh and update-handover topics/additive staleness
 - `tests/test_phase3_structural.py` — `.bak` creation, foreign `ai-context.md` skipped unless forced, no-op when content matches
 - `tests/test_doctor.py` — upgrade detail and `--refresh-workflow` remediation
 - `tests/test_launcher.py` — `Workflow: upgrade available` in summary line

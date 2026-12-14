@@ -340,7 +340,7 @@ def test_disabled_cloud_hold_allows_local_tasks_to_finish(tmp_path: Path) -> Non
     assert _statuses(root)[3] == "done"
     assert len([item for item in result.outcomes if item.task_id == 1]) == 1
     assert result.held[1].reason == "cloud executor is not enabled"
-    assert result.completed_cycles == 3
+    assert result.completed_cycles == 2
     assert len(result.outcomes) == 3
 
 
@@ -359,7 +359,7 @@ def test_remote_failure_holds_cloud_task_for_the_rest_of_the_run(tmp_path: Path)
 
     assert _statuses(root)[1] == "pending"
     assert len([item for item in result.outcomes if item.task_id == 1]) == 1
-    assert result.completed_cycles == 1
+    assert result.completed_cycles == 0
     record_path = root / CloudPaths(root, "master").record_path(1)
     record = load_record(record_path)
     assert record is not None

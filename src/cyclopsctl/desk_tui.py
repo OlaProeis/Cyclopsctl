@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import time
 import threading
@@ -27,6 +28,13 @@ _DELETE_REFUSED_STATUSES = frozenset({"setup", "running", "waiting"})
 _SELECTABLE_STATUSES = frozenset(
     {"queued", "partial", "needs_operator", "stopped", "failed", "crashed"}
 )
+_START_ALL_DONE = frozenset({"completed", "skipped"})
+_START_ALL_HOLD = frozenset({"stopped", "needs_operator"})
+STALE_CODE_NOTICE = "Desk code changed on disk — press R when idle to reload"
+
+
+def _default_reload() -> str | None:
+    return None
 
 
 def _console_output_handle():
@@ -182,15 +190,21 @@ class DeskSupervisorCallbacks:
     start_selection: Callable[[Sequence[str]], None] = field(
         default_factory=lambda: lambda _ids: None
     )
+    set_advanced_model: Callable[[str], None] = field(
+        default_factory=lambda: lambda _model: None
+    )
     stop_current: Callable[[str], None] = field(default_factory=lambda: lambda _run_id: None)
     quit: Callable[[], None] = field(default_factory=lambda: lambda: None)
     is_busy: Callable[[], bool] = field(default_factory=lambda: (lambda: False))
     busy_message: Callable[[], str] = field(
         default_factory=lambda: (lambda: _CHECKOUT_BUSY_MSG)
     )
+    toggle_skip: Callable[[str], str | None] = field(default_factory=lambda: lambda _row_id: None)
+    reload_if_idle: Callable[[], str | None] = field(default_factory=lambda: _default_reload)
+    code_changed_on_disk: Callable[[], bool] = field(default_factory=lambda: (lambda: False))
 
 FOOTER_TEXT = (
-    "a add  d del  s start-all  g start-sel  x stop  q quit | "
+    "a add  d del  s start-all  g start-sel  k skip  x stop  R reload  q quit | "
     "stop: x, Ctrl+C in phase window, or close phase window"
 )
 CURSOR_ROW_STYLE = Style(reverse=True)
@@ -278,10 +292,78 @@ def _prompt_bool(prompt: str, *, default: bool, input_fn: Callable[[str], str]) 
         print("Answer y or n.", file=sys.stderr)
 
 
+_BATCH_ADVANCED_MODELS = ("neon", "opus", "fable", "grok")
+
+
+def _saved_advanced_model(project_root: Path) -> str | None:
+    path = project_root / "cyclopsctl.toml"
+    if not path.is_file():
+        return None
+    try:
+        from cyclopsctl.config import load_config_file
+
+        data = load_config_file(path)
+    except (OSError, ValueError):
+        return None
+    routing = data.get("routing")
+    if not isinstance(routing, dict):
+        return None
+    value = routing.get("advanced_model")
+    if not isinstance(value, str):
+        return None
+    chosen = value.strip().lower()
+    if chosen in _BATCH_ADVANCED_MODELS:
+        return chosen
+    return None
+
+
+def prompt_batch_advanced_model(
+    project_root: Path,
+    input_fn: Callable[[str], str],
+) -> str:
+    """Ask once which family handles complexity 9-10 for this start."""
+    saved = _saved_advanced_model(project_root)
+    default = saved if saved is not None else "fable"
+    number = _BATCH_ADVANCED_MODELS.index(default) + 1
+    print(
+        "\n".join(
+            [
+                "Complexity 9-10 model for every PRD in this start.",
+                "Scores 1-5 stay on Composer. Scores 6-8 stay on Grok.",
+                "  1) Gemini Neon",
+                "  2) Opus",
+                "  3) Fable",
+                "  4) Grok only (no third-party charge)",
+                "",
+            ]
+        ),
+        file=sys.stderr,
+    )
+    raw = input_fn(f"Enter 1-4 [{number}]: ").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "2", "3", "4"}:
+        return _BATCH_ADVANCED_MODELS[int(raw) - 1]
+    aliases = {
+        "n": "neon",
+        "neon": "neon",
+        "o": "opus",
+        "opus": "opus",
+        "f": "fable",
+        "fable": "fable",
+        "g": "grok",
+        "grok": "grok",
+    }
+    if raw in aliases:
+        return aliases[raw]
+    print(f"Unrecognised choice; using {default}.", file=sys.stderr)
+    return default
+
+
 def _prompt_cycles(*, input_fn: Callable[[str], str]) -> CyclesValue:
     default = "all"
     while True:
-        raw = input_fn(f"Cycles (positive integer or all) [{default}]: ").strip().lower()
+        raw = input_fn(f"Tasks (positive integer or all) [{default}]: ").strip().lower()
         if not raw:
             return "all"
         if raw == "all":
@@ -328,7 +410,7 @@ def _manual_run_text(run: ManualRun) -> Text:
     short = run.run_id[:8] if len(run.run_id) > 8 else run.run_id
     return Text.assemble(
         (f"{tag}  ", "bold"),
-        (f"{run.cycles_requested} cycles  ", "dim"),
+        (f"{run.cycles_requested} tasks  ", "dim"),
         (run.status, status_colour(run.status)),
         (f"  {short}", "dim"),
         (f"  {event}", ""),
@@ -340,7 +422,7 @@ def format_manual_run_line(run: ManualRun) -> str:
     event = _truncate(run.last_event, EVENT_MAX_LEN)
     tag = run.tag or "launch"
     short = run.run_id[:8] if len(run.run_id) > 8 else run.run_id
-    return f"{tag}  {run.cycles_requested} cycles  {run.status}  {short}  {event}"
+    return f"{tag}  {run.cycles_requested} tasks  {run.status}  {short}  {event}"
 
 
 def _table_box():
@@ -364,6 +446,57 @@ def build_header(project_root: Path) -> RenderableType:
     return Group(title, Text(str(project_root), style="dim"), Rule(style="cyan"))
 
 
+def _project_upgrade_notice(project_root: Path) -> str | None:
+    """Yellow desk line when an initialized project has a pending layout upgrade."""
+    tasks_json = project_root / ".cyclopsctl" / "tasks" / "tasks.json"
+    project_json = project_root / ".cyclopsctl" / "project.json"
+    if not tasks_json.is_file() and not project_json.is_file():
+        return None
+    try:
+        from cyclopsctl.upgrade import assess_project_upgrade
+
+        plan = assess_project_upgrade(project_root)
+    except Exception:
+        return None
+    if plan.newer_than_installed:
+        rec = plan.recorded_layout_version
+        cur = plan.current_layout_version
+        return (
+            f"Project uses layout v{rec} (newer than installed v{cur}) "
+            "— upgrade cyclopsctl"
+        )
+    if plan.needs_upgrade and plan.has_file_changes:
+        from_ = (
+            plan.recorded_layout_version
+            if plan.recorded_layout_version is not None
+            else "?"
+        )
+        to = plan.current_layout_version
+        n = len(plan.pending)
+        return (
+            f"Upgrade available: layout v{from_} -> v{to} ({n} change(s)) "
+            "— run cyclopsctl upgrade"
+        )
+    if plan.needs_upgrade and not plan.has_file_changes:
+        cur = plan.current_layout_version
+        return f"Project metadata needs stamp (layout v{cur}) — run cyclopsctl upgrade"
+    return None
+
+
+def start_all_hold_notice(queue: QueueFile) -> str | None:
+    """Inline refusal when the first open orchestrator row is held for the operator."""
+    for index, row in enumerate(queue.rows, start=1):
+        if row.kind != "orchestrator" or row.status in _START_ALL_DONE:
+            continue
+        if row.status in _START_ALL_HOLD:
+            return (
+                f"Row #{index} ({row.tag}) is {row.status}; "
+                "press g on it to resume, or k to skip it."
+            )
+        return None
+    return None
+
+
 def build_footer() -> RenderableType:
     keys = Text.assemble(
         ("a", "bold cyan"),
@@ -378,8 +511,14 @@ def build_footer() -> RenderableType:
         ("g", "bold cyan"),
         (" start-sel", ""),
         ("    ", ""),
+        ("k", "bold cyan"),
+        (" skip", ""),
+        ("    ", ""),
         ("x", "bold cyan"),
         (" stop", ""),
+        ("    ", ""),
+        ("R", "bold cyan"),
+        (" reload", ""),
         ("    ", ""),
         ("q", "bold cyan"),
         (" quit", ""),
@@ -443,16 +582,22 @@ def build_desk_renderable(
     cursor_index: int,
     selected_ids: set[str],
     inline_error: str | None = None,
+    code_changed: bool = False,
 ) -> Group:
-    parts: list[RenderableType] = [
-        build_header(project_root),
+    parts: list[RenderableType] = [build_header(project_root)]
+    notice = _project_upgrade_notice(project_root)
+    if notice is not None:
+        parts.append(Text(notice, style="yellow"))
+    if code_changed:
+        parts.append(Text(STALE_CODE_NOTICE, style="yellow"))
+    parts.append(
         build_queue_table(
             queue,
             project_root=project_root,
             cursor_index=cursor_index,
             selected_ids=selected_ids,
-        ),
-    ]
+        )
+    )
     if queue.manual_runs:
         parts.append(Text(""))
         parts.append(Text("Manual runs", style="bold"))
@@ -479,6 +624,7 @@ class DeskTUI:
         sleep_fn: Callable[[float], None] | None = None,
         read_key: Callable[[], str | None] | None = None,
         input_fn: Callable[[str], str] | None = None,
+        reload_fn: Callable[[], None] | None = None,
     ) -> None:
         self._desk_dir = desk_dir
         self._project_root = project_root.expanduser().resolve()
@@ -492,6 +638,7 @@ class DeskTUI:
         self._sleep = sleep_fn or time.sleep
         self._read_key = read_key if read_key is not None else default_read_key
         self._input = input_fn if input_fn is not None else input
+        self._reload_fn = reload_fn
         self._live: Live | None = None
         self.cursor_index = 0
         self.selected_ids: set[str] = set()
@@ -516,6 +663,7 @@ class DeskTUI:
             cursor_index=self.cursor_index,
             selected_ids=self.selected_ids,
             inline_error=self.inline_error,
+            code_changed=bool(self._callbacks.code_changed_on_disk()),
         )
 
     def _cursor_row(self, queue: QueueFile) -> Row | None:
@@ -657,10 +805,104 @@ class DeskTUI:
             self._callbacks.add_row(row)
         self.redraw()
 
+    def _prompts_use_console(self) -> bool:
+        if self._input is not input:
+            return True
+        try:
+            return sys.stdin.isatty()
+        except (AttributeError, ValueError):
+            return False
+
+    def _ask_batch_advanced_model(self) -> str | None:
+        """Return the 9-10 family, or None when the operator cancels."""
+        if not self._prompts_use_console():
+            return _saved_advanced_model(self._project_root) or "fable"
+        live = self._live
+        suspended = live is not None and live.is_started
+        if suspended:
+            live.stop()
+        try:
+            return prompt_batch_advanced_model(self._project_root, self._input)
+        except KeyboardInterrupt:
+            return None
+        except EOFError:
+            return _saved_advanced_model(self._project_root) or "fable"
+        finally:
+            if suspended:
+                live.start()
+
+    def _begin_batch_start(self, key: str, queue: QueueFile) -> None:
+        if self._callbacks.is_busy():
+            self.inline_error = self._callbacks.busy_message()
+            return
+        self.inline_error = None
+        choice = self._ask_batch_advanced_model()
+        if choice is None:
+            return
+        self._callbacks.set_advanced_model(choice)
+        if key == "s":
+            self._callbacks.start_all_queued()
+            return
+        ordered = [row.id for row in queue.rows if row.id in self.selected_ids]
+        self._callbacks.start_selection(ordered)
+
+    def _release_desk_lock(self) -> None:
+        from cyclopsctl.tasks.lock import release_lock
+
+        release_lock(self._desk_dir / "desk")
+
+    def _stop_live(self) -> None:
+        live = self._live
+        self._live = None
+        if live is not None and live.is_started:
+            live.stop()
+
+    def _reexec_desk(self) -> None:
+        argv = [
+            sys.executable,
+            "-m",
+            "cyclopsctl.desk",
+            "--project-root",
+            str(self._project_root),
+        ]
+        os.execv(sys.executable, argv)
+
+    def _reload_when_idle(self) -> None:
+        """Release the desk lock, drop Rich Live, and re-exec when nothing is running."""
+        if self._callbacks.is_busy():
+            self.inline_error = "checkout is busy"
+            return
+        self.inline_error = None
+        self._stop_live()
+        self._release_desk_lock()
+        if self._reload_fn is not None:
+            self._reload_fn()
+            self._stop_after_quit = True
+            return
+        result = self._callbacks.reload_if_idle()
+        if isinstance(result, str) and result:
+            self.inline_error = result
+            return
+        if self._callbacks.reload_if_idle is _default_reload:
+            self._reexec_desk()
+
     def _dispatch_key(self, key: str, queue: QueueFile) -> None:
+        if key == "R":
+            self._reload_when_idle()
+            return
         key_lower = key.lower() if len(key) == 1 else key
-        if key_lower in ("up", "k"):
+        if key_lower == "up":
             self._move_cursor(queue, -1)
+            return
+        if key_lower == "k":
+            row = self._cursor_row(queue)
+            if row is None:
+                return
+            notice = self._callbacks.toggle_skip(row.id)
+            if isinstance(notice, str) and notice:
+                self.inline_error = notice
+            else:
+                self.inline_error = None
             return
         if key_lower in ("down", "j"):
             self._move_cursor(queue, 1)
@@ -682,19 +924,14 @@ class DeskTUI:
             self._callbacks.delete_row(row.id)
             return
         if key_lower == "s":
-            if self._callbacks.is_busy():
-                self.inline_error = self._callbacks.busy_message()
+            notice = start_all_hold_notice(queue)
+            if notice is not None:
+                self.inline_error = notice
                 return
-            self.inline_error = None
-            self._callbacks.start_all_queued()
+            self._begin_batch_start(key_lower, queue)
             return
         if key_lower == "g":
-            if self._callbacks.is_busy():
-                self.inline_error = self._callbacks.busy_message()
-                return
-            self.inline_error = None
-            ordered = [row.id for row in queue.rows if row.id in self.selected_ids]
-            self._callbacks.start_selection(ordered)
+            self._begin_batch_start(key_lower, queue)
             return
         if key_lower == "x":
             row = self._cursor_row(queue)
@@ -831,8 +1068,10 @@ __all__ = [
     "DeskTUI",
     "FOOTER_TEXT",
     "build_desk_renderable",
+    "STALE_CODE_NOTICE",
     "build_footer",
     "build_header",
+    "start_all_hold_notice",
     "build_queue_table",
     "default_read_key",
     "format_manual_run_line",

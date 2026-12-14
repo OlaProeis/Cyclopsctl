@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
+from datetime import datetime
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,11 +61,16 @@ from cyclopsctl.tasks.store import (
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 PARSE_PRD_TEMPLATE = PACKAGE_ROOT / "templates" / "parse-prd-prompt.md"
 CLOUD_TASK_RULES_TEMPLATE = PACKAGE_ROOT / "templates" / "cloud-task-rules.md"
+ITERATION_PARSE_RULES_TEMPLATE = (
+    PACKAGE_ROOT / "templates" / "iteration-parse-rules.md"
+)
 
 _JSON_FENCE_RE = re.compile(
     r"```(?:json)?\s*\n?(.*?)\n?```",
     re.DOTALL | re.IGNORECASE,
 )
+
+_VALID_MODEL_TIERS = frozenset({"low", "medium", "high"})
 
 KNOWN_OPTIONAL_FIELDS = (
     "phase",
@@ -78,6 +85,41 @@ KNOWN_OPTIONAL_FIELDS = (
 _CLOUD_OPTIONAL_KEYS = frozenset(
     {"executor", "executorReason", "needsRepo", "resultPath"}
 )
+
+_OBJECTIVE_KEYS = frozenset(
+    {
+        "measure",
+        "check",
+        "direction",
+        "target",
+        "maxAttempts",
+        "plateau",
+        "maxFailures",
+        "deadline",
+        "screen",
+        "confirmRuns",
+        "minDelta",
+        "maxCost",
+        "protectedPaths",
+        "preservePaths",
+        "checkTimeoutSeconds",
+        "screenTimeoutSeconds",
+        "pivotAfter",
+        "domain",
+    }
+)
+_MAX_OBJECTIVE_COMMAND_LEN = 400
+_OBJECTIVE_INT_KEYS = ("maxAttempts", "plateau", "maxFailures")
+_OBJECTIVE_PATH_KEYS = ("protectedPaths", "preservePaths")
+_OBJECTIVE_OPTIONAL_INT_KEYS = (
+    "checkTimeoutSeconds",
+    "screenTimeoutSeconds",
+    "pivotAfter",
+)
+_OBJECTIVE_DOMAINS = frozenset({"default", "research", "lean"})
+_MAX_OBJECTIVE_PATH_GLOBS = 50
+_OBJECTIVE_DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
+_FORBIDDEN_PRESERVE_ROOTS = frozenset({".git", ".cyclopsctl"})
 
 
 class ParsePrdError(RuntimeError):
@@ -116,6 +158,7 @@ class ParsePrdConfig:
     mark_tasks: bool = False
     cloud_max_tasks: int = 5
     allow_phases: bool = True
+    allow_iteration: bool = False
     assume_yes: bool = False
 
 
@@ -153,6 +196,21 @@ def render_cloud_task_rules(max_tasks: int) -> str:
         template,
         {"max_tasks": str(max_tasks)},
     ).strip()
+
+
+def load_iteration_parse_rules_template() -> str:
+    """Load the bundled iteration objective rules template."""
+    if not ITERATION_PARSE_RULES_TEMPLATE.is_file():
+        raise ParsePrdError(
+            "iteration-parse-rules template not found: "
+            f"{ITERATION_PARSE_RULES_TEMPLATE}"
+        )
+    return ITERATION_PARSE_RULES_TEMPLATE.read_text(encoding="utf-8")
+
+
+def render_iteration_parse_rules() -> str:
+    """Render iteration rules for parse prompts (``{{iteration_rules}}`` slot)."""
+    return load_iteration_parse_rules_template().strip()
 
 
 def _collapse_blank_lines_after_cloud_slot(text: str) -> str:
@@ -204,6 +262,7 @@ def render_parse_prd_prompt(
     mark_tasks: bool = False,
     cloud_max_tasks: int | None = None,
     allow_phases: bool = True,
+    allow_iteration: bool = False,
 ) -> str:
     """Render the parse-prd template with PRD content and optional task cap."""
     template = load_parse_prd_template()
@@ -212,12 +271,14 @@ def render_parse_prd_prompt(
         max_suffix = f" Do not produce more than **{max_tasks}** parent tasks."
     cap = cloud_max_tasks if cloud_max_tasks is not None else CloudConfig().max_tasks
     cloud_rules = render_cloud_task_rules(cap) if mark_tasks else ""
+    iteration_rules = render_iteration_parse_rules() if allow_iteration else ""
     rendered = _substitute_placeholders(
         template,
         {
             "PRD_CONTENT": prd_content.strip(),
             "MAX_TASKS_SUFFIX": max_suffix,
             "cloud_task_rules": cloud_rules,
+            "iteration_rules": iteration_rules,
             "phase_rules": PHASE_RULES_ON if allow_phases else PHASE_RULES_OFF,
             "phase_field_rule": PHASE_FIELD_ON if allow_phases else PHASE_FIELD_OFF,
             "phase_output_clause": PHASE_OUTPUT_ON if allow_phases else PHASE_OUTPUT_OFF,
@@ -231,6 +292,7 @@ def render_repair_prompt(
     invalid_response: str,
     error_message: str,
     allow_phases: bool = True,
+    allow_iteration: bool = False,
 ) -> str:
     """Build a one-shot repair prompt after invalid JSON or schema failure."""
     if allow_phases:
@@ -241,68 +303,99 @@ def render_repair_prompt(
         )
     else:
         phase_clause = "Do not include a phases array or a phase field on any task. "
+    if allow_iteration:
+        iteration_clause = (
+            "Include a top-level `objective` object with non-empty `measure`, "
+            "`direction` of `max` or `min`, and only the optional keys `check`, "
+            "`target`, `maxAttempts`, `plateau`, `maxFailures`, `deadline`, "
+            "`screen`, `confirmRuns`, `minDelta`, `maxCost`, `protectedPaths`, "
+            "`preservePaths`, `checkTimeoutSeconds`, `screenTimeoutSeconds`, "
+            "`pivotAfter`, and `domain`. "
+            "`tasks` must be a non-empty array. Do not set `attempt` on any task. "
+        )
+    else:
+        iteration_clause = (
+            "Do not include an `objective` key. Do not set `attempt` on any task. "
+        )
     return (
         "Your previous response could not be parsed as valid task JSON.\n\n"
         f"Validation error: {error_message}\n\n"
         "Previous response:\n"
         f"{invalid_response.strip()}\n\n"
         "Return corrected JSON only — no markdown fences or commentary. "
+        "The document is one JSON object with a `tasks` array. "
+        "Nested arrays and objects are not the document. "
+        "`warnings` may appear before or after `tasks`. "
+        "Backslash and quotes inside strings must be JSON escapes. "
+        "Markdown \\` is illegal. "
+        "Paths stay forward-slash. "
         "Use the same schema: a JSON object with a `tasks` array. "
         "Each warning may include `choices` (one to four replacement sentences) "
         "and `taskIds` (positive task id numbers). "
         f"{phase_clause}"
+        f"{iteration_clause}"
         "Task ids must be sequential integers starting at 1. "
         'Every task `status` must be "pending". '
         "A task must not depend on a task in a later phase."
     )
 
 
-def _is_bare_string_array(payload: Any) -> bool:
-    return (
-        isinstance(payload, list)
-        and bool(payload)
-        and all(isinstance(item, str) for item in payload)
-    )
+_JSON_SNIPPET_RADIUS = 24
 
 
-def _is_preferred_task_or_analysis_object(payload: Any) -> bool:
+def _format_json_decode_error(text: str, exc: json.JSONDecodeError) -> str:
+    pos = exc.pos if isinstance(exc.pos, int) and exc.pos >= 0 else 0
+    start = max(0, pos - _JSON_SNIPPET_RADIUS)
+    end = min(len(text), pos + _JSON_SNIPPET_RADIUS)
+    snippet = text[start:end]
+    return f"{exc.msg}: line {exc.lineno} column {exc.colno} near {snippet!r}"
+
+
+def _decode_rooted_json(text: str) -> str:
+    """Decode a reply or fence that starts with ``{`` or ``[``.
+
+    A syntax error is final: do not scan inward for a nested array or object.
+    A value that decodes, is not a tasks or analysis document, and still has
+    text after it (a dependency array, then the real object) is not the
+    document either.
+    """
+    try:
+        payload, end = json.JSONDecoder().raw_decode(text)
+    except json.JSONDecodeError as exc:
+        raise ParsePrdError(_format_json_decode_error(text, exc)) from exc
+    if _is_parse_document(payload) or not text[end:].strip():
+        return text[:end]
+    return _extract_json_object_from_prose(text)
+
+
+def _is_parse_document(payload: Any) -> bool:
+    """True for a tasks or complexity-analysis document, not a nested fragment."""
     if not isinstance(payload, dict):
         return False
-    tasks = payload.get("tasks")
-    if isinstance(tasks, list) and not _is_bare_string_array(tasks):
+    if isinstance(payload.get("tasks"), list):
         return True
-    analysis = payload.get("complexityAnalysis")
-    return isinstance(analysis, list)
+    return isinstance(payload.get("complexityAnalysis"), list)
 
 
-def _find_preferred_json_slice(text: str) -> str | None:
+def _extract_json_object_from_prose(text: str) -> str:
+    """Find a complete tasks or analysis object beside prose.
+
+    A warnings array, one task object, ``[]``, or a dependency list is not
+    the document. A reply that itself starts with ``{`` or ``[`` never reaches
+    this scan.
+    """
     decoder = json.JSONDecoder()
+    last_error: json.JSONDecodeError | None = None
     for index, char in enumerate(text):
         if char != "{":
             continue
         try:
             payload, end = decoder.raw_decode(text[index:])
-        except json.JSONDecodeError:
-            continue
-        if _is_preferred_task_or_analysis_object(payload):
-            return text[index : index + end]
-    return None
-
-
-def _extract_json_from_brackets(stripped: str) -> str:
-    decoder = json.JSONDecoder()
-    last_error: json.JSONDecodeError | None = None
-    for index, char in enumerate(stripped):
-        if char not in "{[":
-            continue
-        try:
-            payload, end = decoder.raw_decode(stripped[index:])
         except json.JSONDecodeError as exc:
             last_error = exc
             continue
-        if _is_bare_string_array(payload):
-            continue
-        return stripped[index : index + end]
+        if _is_parse_document(payload):
+            return text[index : index + end]
     if last_error is not None:
         raise ParsePrdError(
             f"agent response contains truncated or invalid JSON: {last_error}"
@@ -311,20 +404,29 @@ def _extract_json_from_brackets(stripped: str) -> str:
 
 
 def extract_json_text(response_text: str) -> str:
-    """Extract a JSON payload from an agent response."""
+    """Extract a JSON payload from an agent response.
+
+    A reply, or the first markdown fence, that starts with ``{`` or ``[`` is
+    that JSON value. A syntax error raises ``ParsePrdError`` with the decoder
+    message, line, column, and a short snippet, and does not scan inward.
+    A decoded fragment (a dependency array, one task, ``[]``) with more text
+    after it is not the document. Prose is scanned for a complete ``tasks``
+    or ``complexityAnalysis`` object.
+    """
     stripped = response_text.strip()
     if not stripped:
         raise ParsePrdError("agent returned an empty response")
 
+    if stripped[0] in "{[":
+        return _decode_rooted_json(stripped)
+
     fence_match = _JSON_FENCE_RE.search(stripped)
     if fence_match:
-        return fence_match.group(1).strip()
+        fenced = fence_match.group(1).strip()
+        if fenced[:1] in "{[":
+            return _decode_rooted_json(fenced)
 
-    preferred = _find_preferred_json_slice(stripped)
-    if preferred is not None:
-        return preferred
-
-    return _extract_json_from_brackets(stripped)
+    return _extract_json_object_from_prose(stripped)
 
 
 def _resolve_parse_project_root(project_root: Path | None) -> Path:
@@ -415,7 +517,63 @@ def _normalize_task_record(
         except (TypeError, ValueError):
             pass
 
+    raw_tier = task.get("modelTier")
+    if raw_tier is not None and raw_tier != "":
+        if not isinstance(raw_tier, str):
+            raise TaskStoreValidationError(
+                f"task {numeric_id} modelTier must be a string"
+            )
+        tier = raw_tier.strip().lower()
+        if tier:
+            if tier not in _VALID_MODEL_TIERS:
+                raise TaskStoreValidationError(
+                    f"task {numeric_id} has invalid modelTier {raw_tier.strip()!r}; "
+                    f"allowed: {', '.join(sorted(_VALID_MODEL_TIERS))}"
+                )
+            normalized["modelTier"] = tier
+
+    if "tierReason" in task:
+        reason_raw = task.get("tierReason")
+        if reason_raw is not None:
+            if not isinstance(reason_raw, str):
+                raise TaskStoreValidationError(
+                    f"task {numeric_id} tierReason must be a string"
+                )
+            reason = reason_raw.strip()
+            if reason:
+                normalized["tierReason"] = reason
+
     return normalized
+
+
+def build_report_from_parsed_tasks(
+    tasks: Sequence[dict[str, Any]],
+    *,
+    tag: str,
+) -> dict[str, Any] | None:
+    """Build a complexity report when every non-done task has a model tier."""
+    analysis: list[dict[str, Any]] = []
+    for task in tasks:
+        if task.get("status") == "done":
+            continue
+        tier = task.get("modelTier")
+        if tier not in _VALID_MODEL_TIERS:
+            return None
+        analysis.append(
+            {
+                "taskId": task["id"],
+                "taskTitle": task["title"],
+                "modelTier": tier,
+                "reasoning": str(task.get("tierReason") or "").strip(),
+                "oversized": False,
+            }
+        )
+    if not analysis:
+        return None
+    return {
+        "meta": {"source": "parse-prd", "tag": tag},
+        "complexityAnalysis": analysis,
+    }
 
 
 def validate_parsed_tasks(
@@ -1002,12 +1160,197 @@ def _phase_names_from_payload(payload: Any) -> list[str] | None:
     return names
 
 
+def _raw_task_list(payload: Any) -> list[Any]:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict) and isinstance(payload.get("tasks"), list):
+        return payload["tasks"]
+    return []
+
+
+def _reject_parse_attempt_fields(tasks: Sequence[Any]) -> None:
+    """Reject ``attempt`` on any task. Parse never writes attempt tasks."""
+    for index, task in enumerate(tasks):
+        if isinstance(task, dict) and "attempt" in task:
+            task_id = task.get("id", index)
+            raise ParsePrdError(
+                f"task {task_id} must not include attempt at parse time"
+            )
+
+
+def _objective_command(value: Any, *, label: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > _MAX_OBJECTIVE_COMMAND_LEN
+        or "\n" in value
+        or "\r" in value
+    ):
+        raise ParsePrdError(
+            f"{label} must be a non-empty string of at most "
+            f"{_MAX_OBJECTIVE_COMMAND_LEN} characters with no newline"
+        )
+
+
+def _objective_non_negative_number(value: Any, *, key: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ParsePrdError(f"{key} must be a finite number >= 0")
+
+
+def _objective_glob_entry(value: Any, *, label: str) -> str:
+    if not isinstance(value, str):
+        raise ParsePrdError(f"{label} must be a non-empty relative POSIX glob string")
+    stripped = value.strip()
+    if not stripped:
+        raise ParsePrdError(f"{label} must be a non-empty relative POSIX glob string")
+    if "\\" in stripped:
+        raise ParsePrdError(f"{label} must use forward slashes, not backslashes")
+    if stripped.startswith("/"):
+        raise ParsePrdError(f"{label} must be a relative path (no leading /)")
+    if _OBJECTIVE_DRIVE_LETTER_RE.match(stripped):
+        raise ParsePrdError(f"{label} must not include a drive letter")
+    if any(part == ".." for part in stripped.split("/")):
+        raise ParsePrdError(f"{label} must not contain '..' segments")
+    return stripped
+
+
+def _preserve_glob_overlaps_forbidden_root(pattern: str) -> bool:
+    lowered = pattern.lower()
+    for root in _FORBIDDEN_PRESERVE_ROOTS:
+        if lowered == root or lowered.startswith(f"{root}/"):
+            return True
+        if f"/{root}/" in f"/{lowered}/":
+            return True
+    return False
+
+
+def _objective_path_list(value: Any, *, key: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ParsePrdError(f"{key} must be a list of relative POSIX glob strings")
+    if len(value) > _MAX_OBJECTIVE_PATH_GLOBS:
+        raise ParsePrdError(f"{key} has more than {_MAX_OBJECTIVE_PATH_GLOBS} entries")
+    result: list[str] = []
+    for index, entry in enumerate(value):
+        parsed = _objective_glob_entry(entry, label=f"{key}[{index}]")
+        if key == "preservePaths" and _preserve_glob_overlaps_forbidden_root(parsed):
+            raise ParsePrdError(f"{key}[{index}] must not overlap .git or .cyclopsctl")
+        result.append(parsed)
+    return result
+
+
+def _objective_positive_number(value: Any, *, key: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ParsePrdError(f"{key} must be a finite number > 0")
+
+
+def _objective_deadline(value: Any) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str) or "T" not in value:
+        raise ParsePrdError("deadline must be an ISO-8601 instant with a timezone or null")
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ParsePrdError(
+            "deadline must be an ISO-8601 instant with a timezone or null"
+        ) from exc
+    if parsed.tzinfo is None or parsed.tzinfo.utcoffset(parsed) is None:
+        raise ParsePrdError("deadline must be an ISO-8601 instant with a timezone or null")
+
+
+def validate_parse_objective(payload: Any, *, allow_iteration: bool) -> None:
+    """Apply the iteration objective table to a decoded parse reply.
+
+    Does not merge config defaults or write the objective file.
+    """
+    has_objective = isinstance(payload, dict) and "objective" in payload
+    if not allow_iteration:
+        if has_objective:
+            raise ParsePrdError("objective is not allowed when iteration is off")
+        return
+    if not isinstance(payload, dict) or not isinstance(payload.get("objective"), dict):
+        raise ParsePrdError("iteration parse requires an objective object")
+    tasks = payload.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        raise ParsePrdError("iteration parse requires a non-empty tasks array")
+    objective = payload["objective"]
+    unknown = sorted(set(objective) - _OBJECTIVE_KEYS)
+    if unknown:
+        raise ParsePrdError(f"objective has unknown keys: {', '.join(unknown)}")
+    _objective_command(objective.get("measure"), label="measure")
+    if "check" in objective:
+        _objective_command(objective.get("check"), label="check")
+    direction = objective.get("direction")
+    if direction not in ("max", "min"):
+        raise ParsePrdError("direction must be max or min")
+    if "target" in objective:
+        target = objective["target"]
+        if (
+            isinstance(target, bool)
+            or not isinstance(target, (int, float))
+            or not math.isfinite(target)
+        ):
+            raise ParsePrdError("target must be a finite number")
+    for key in _OBJECTIVE_INT_KEYS:
+        if key not in objective:
+            continue
+        value = objective[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ParsePrdError(f"{key} must be an integer >= 1")
+    if "screen" in objective:
+        _objective_command(objective.get("screen"), label="screen")
+    if "confirmRuns" in objective:
+        value = objective["confirmRuns"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ParsePrdError("confirmRuns must be an integer >= 1")
+    if "minDelta" in objective:
+        _objective_non_negative_number(objective["minDelta"], key="minDelta")
+    if "maxCost" in objective:
+        _objective_positive_number(objective["maxCost"], key="maxCost")
+    path_lists: dict[str, list[str]] = {}
+    for key in _OBJECTIVE_PATH_KEYS:
+        if key not in objective:
+            continue
+        path_lists[key] = _objective_path_list(objective[key], key=key)
+    if "protectedPaths" in path_lists and "preservePaths" in path_lists:
+        overlap = set(path_lists["protectedPaths"]) & set(path_lists["preservePaths"])
+        if overlap:
+            joined = ", ".join(sorted(overlap))
+            raise ParsePrdError(
+                "protectedPaths and preservePaths share identical pattern(s): " + joined
+            )
+    for key in _OBJECTIVE_OPTIONAL_INT_KEYS:
+        if key not in objective:
+            continue
+        value = objective[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ParsePrdError(f"{key} must be an integer >= 1")
+    if "domain" in objective:
+        domain = objective["domain"]
+        if not isinstance(domain, str) or domain not in _OBJECTIVE_DOMAINS:
+            raise ParsePrdError("domain must be one of: default, research, lean")
+    if "deadline" in objective:
+        _objective_deadline(objective["deadline"])
+
+
 def interpret_parse_response(
     response_text: str,
     *,
     project_root: Path | None = None,
     cloud_config: CloudConfig | None = None,
     prd_content: str | None = None,
+    allow_iteration: bool = False,
 ) -> tuple[
     list[dict[str, Any]],
     list[str] | None,
@@ -1021,6 +1364,8 @@ def interpret_parse_response(
     except json.JSONDecodeError as exc:
         raise ParsePrdError(f"invalid JSON in agent response: {exc}") from exc
     try:
+        _reject_parse_attempt_fields(_raw_task_list(payload))
+        validate_parse_objective(payload, allow_iteration=allow_iteration)
         assessment = extract_cloud_assessment_from_payload(payload)
         warnings = extract_warnings_from_payload(payload)
         tasks = parse_tasks_payload(payload, project_root=project_root)
@@ -1158,6 +1503,127 @@ def persist_parsed_tasks(
         store.save_tag_tasks(tasks, tag=tag, merge=True)
 
 
+def _restore_snapshot(path: Path, prior: bytes | None) -> None:
+    if prior is None:
+        if path.is_file():
+            path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(prior)
+
+
+def _iteration_defaults(project_root: Path):
+    from cyclopsctl.config import discover_config_path, load_effective_config
+    from cyclopsctl.iteration_config import IterationConfig, parse_iteration_config
+
+    path = discover_config_path(None, project_root)
+    if path is None:
+        return IterationConfig()
+    return parse_iteration_config({}, load_effective_config(path))
+
+
+def _stored_objective(raw: dict[str, Any], defaults: Any):
+    from cyclopsctl.iteration_objectives import IterationObjective
+
+    return IterationObjective(
+        measure=raw["measure"],
+        direction=raw["direction"],
+        max_attempts=raw["maxAttempts"] if "maxAttempts" in raw else defaults.max_attempts,
+        plateau=raw["plateau"] if "plateau" in raw else defaults.plateau,
+        max_failures=raw["maxFailures"] if "maxFailures" in raw else defaults.max_failures,
+        deadline=raw["deadline"] if "deadline" in raw else None,
+        status="pending",
+        reason=None,
+        barren_plans=0,
+        check=raw["check"] if "check" in raw else None,
+        target=raw["target"] if "target" in raw else None,
+        screen=raw["screen"] if "screen" in raw else None,
+        confirm_runs=raw["confirmRuns"] if "confirmRuns" in raw else defaults.confirm_runs,
+        min_delta=raw["minDelta"] if "minDelta" in raw else defaults.min_delta,
+        max_cost=raw["maxCost"] if "maxCost" in raw else defaults.max_cost,
+        protected_paths=(
+            list(raw["protectedPaths"])
+            if "protectedPaths" in raw
+            else list(defaults.protected_paths)
+        ),
+        preserve_paths=(
+            list(raw["preservePaths"])
+            if "preservePaths" in raw
+            else list(defaults.preserve_paths)
+        ),
+        check_timeout_seconds=(
+            raw["checkTimeoutSeconds"]
+            if "checkTimeoutSeconds" in raw
+            else defaults.check_timeout_seconds
+        ),
+        screen_timeout_seconds=(
+            raw["screenTimeoutSeconds"]
+            if "screenTimeoutSeconds" in raw
+            else defaults.screen_timeout_seconds
+        ),
+        pivot_after=raw["pivotAfter"] if "pivotAfter" in raw else defaults.pivot_after,
+        domain=raw["domain"] if "domain" in raw else defaults.domain,
+    )
+
+
+def _objective_dict_from_response(response_text: str) -> dict[str, Any]:
+    payload = json.loads(extract_json_text(response_text))
+    objective = payload.get("objective") if isinstance(payload, dict) else None
+    if not isinstance(objective, dict):
+        raise ParsePrdError("iteration parse requires an objective object")
+    return objective
+
+
+def persist_scaffold_and_objective(
+    store: TaskStore,
+    tasks: list[dict[str, Any]],
+    *,
+    tag: str,
+    append: bool,
+    objective: dict[str, Any] | None,
+    delete_existing_objective: bool,
+) -> None:
+    """Write tasks and the tag objective while holding ``tasks.json``'s lock.
+
+    A failure after either write restores both files to their previous bytes
+    (or removes them when they did not exist). The objective is not copied
+    into ``tasks.json``. Omitted ``maxAttempts``, ``plateau``,
+    ``maxFailures``, ``confirmRuns``, ``minDelta``, ``maxCost``,
+    ``protectedPaths``, ``preservePaths``, ``checkTimeoutSeconds``,
+    ``screenTimeoutSeconds``, ``pivotAfter``, and ``domain`` take
+    ``[iteration]`` defaults. Omitted ``check``, ``target``, and ``screen``
+    stay absent.
+    """
+    from cyclopsctl.iteration_objectives import (
+        delete_objective,
+        resolve_objectives_path,
+        save_objective,
+    )
+
+    tasks_path = store.tasks_path
+    objectives_path = resolve_objectives_path(store.project_root)
+    with task_store_lock(tasks_path):
+        prior_tasks = tasks_path.read_bytes() if tasks_path.is_file() else None
+        prior_objectives = (
+            objectives_path.read_bytes() if objectives_path.is_file() else None
+        )
+        try:
+            stored = (
+                _stored_objective(objective, _iteration_defaults(store.project_root))
+                if objective is not None
+                else None
+            )
+            persist_parsed_tasks(store, tasks, tag=tag, append=append)
+            if stored is not None:
+                save_objective(objectives_path, tag, stored)
+            elif delete_existing_objective:
+                delete_objective(objectives_path, tag)
+        except Exception:
+            _restore_snapshot(tasks_path, prior_tasks)
+            _restore_snapshot(objectives_path, prior_objectives)
+            raise
+
+
 def _resolve_api_key(explicit: str | None) -> str:
     key = explicit or os.environ.get("CURSOR_API_KEY", "").strip()
     if not key:
@@ -1192,6 +1658,7 @@ def _call_parse_agent_once(
         return run
 
     progress = bootstrap_progress_writer(_log_parse_progress)
+    response = ""
     try:
         result = send_and_wait(
             agent,
@@ -1201,6 +1668,11 @@ def _call_parse_agent_once(
             wait_fn=wait_fn,
             on_activity=progress,
         )
+        # Read before close. GetRunConversation fails after CloseAgent, and
+        # Run.result is only the last assistant segment.
+        response = joined_assistant_text(captured_run.get("run")).strip()
+        if not response:
+            response = (result.result or "").strip()
     except AgentRunError:
         raise
     finally:
@@ -1209,9 +1681,6 @@ def _call_parse_agent_once(
         if callable(close):
             close()
 
-    response = joined_assistant_text(captured_run.get("run")).strip()
-    if not response:
-        response = (result.result or "").strip()
     if not response:
         raise ParsePrdError("agent completed without returning task JSON")
     return response
@@ -1293,6 +1762,19 @@ def parse_prd_with_cursor(
     store = TaskStore(resolved_root, backend="native")
     active_tag = tag or store.current_tag() or DEFAULT_TAG
 
+    if append and cfg.allow_iteration:
+        from cyclopsctl.iteration_objectives import load_objective, resolve_objectives_path
+
+        existing_objective = load_objective(
+            resolve_objectives_path(resolved_root),
+            active_tag,
+        )
+        if existing_objective is not None:
+            raise ParsePrdError(
+                f"Tag {active_tag} already has an iteration objective. "
+                "Use a new tag, or --replace."
+            )
+
     api_key = _resolve_api_key(cfg.api_key)
     candidates = bootstrap_model_attempt_chain(
         cfg.parse_model,
@@ -1328,6 +1810,7 @@ def parse_prd_with_cursor(
         mark_tasks=cfg.mark_tasks,
         cloud_max_tasks=cfg.cloud_max_tasks,
         allow_phases=cfg.allow_phases,
+        allow_iteration=cfg.allow_iteration,
     )
     response = _call_parse_agent(
         project_root=resolved_root,
@@ -1356,6 +1839,7 @@ def parse_prd_with_cursor(
             project_root=resolved_root,
             cloud_config=cloud_marking,
             prd_content=prd_content,
+            allow_iteration=cfg.allow_iteration,
         )
         ignore_new_phases = append and existing_phases is not None
         if ignore_new_phases and phase_names:
@@ -1379,6 +1863,7 @@ def parse_prd_with_cursor(
         )
         return tasks, phase_names, warnings
 
+    accepted_response = response
     try:
         tasks, phase_names, warnings = _accept(response)
     except ParsePrdError as first_error:
@@ -1387,6 +1872,7 @@ def parse_prd_with_cursor(
             invalid_response=response,
             error_message=str(first_error),
             allow_phases=cfg.allow_phases,
+            allow_iteration=cfg.allow_iteration,
         )
         repair_response = _call_parse_agent(
             project_root=resolved_root,
@@ -1398,6 +1884,7 @@ def parse_prd_with_cursor(
             wait_fn=wait_fn,
             list_models=list_models,
         )
+        accepted_response = repair_response
         try:
             tasks, phase_names, warnings = _accept(repair_response)
         except ParsePrdError as second_error:
@@ -1417,7 +1904,24 @@ def parse_prd_with_cursor(
             tag=active_tag,
             phase_names=phase_names,
         )
-    persist_parsed_tasks(store, tasks, tag=active_tag, append=append)
+    objective = (
+        _objective_dict_from_response(accepted_response) if cfg.allow_iteration else None
+    )
+    persist_scaffold_and_objective(
+        store,
+        tasks,
+        tag=active_tag,
+        append=append,
+        objective=objective,
+        delete_existing_objective=not cfg.allow_iteration and not append,
+    )
+    report = build_report_from_parsed_tasks(tasks, tag=active_tag)
+    if report is not None:
+        store.save_complexity_report(report, tag=active_tag)
+        classified = len(report["complexityAnalysis"])
+        _log_parse_progress(
+            f"Saved complexity report from parse-prd ({classified} tasks classified)"
+        )
     if new_prd is not None:
         _write_prd_preserving_newlines(resolved_prd, new_prd)
         from cyclopsctl.prd_capabilities import refresh_capability_prd_hash

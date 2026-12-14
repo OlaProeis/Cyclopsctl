@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 from cyclopsctl.config import CloudConfig
 from cyclopsctl.phases.definitions import load_phases_definitions
 from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR
-from cyclopsctl.tasks.store import TaskStore
+from cyclopsctl.tasks.store import TaskStore, TaskStoreNotFoundError
 
 _TERMINAL_STATUSES = frozenset({"done", "cancelled"})
 
@@ -79,7 +79,11 @@ def check_queue_capabilities(
 ) -> QueueCapabilities:
     """Inspect remaining tasks and phase files for the tag's queue needs."""
     resolved_root = project_root.resolve()
-    tasks = _remaining_tasks(store.load_tag_tasks(tag))
+    try:
+        raw_tasks = store.load_tag_tasks(tag)
+    except TaskStoreNotFoundError:
+        raw_tasks = []
+    tasks = _remaining_tasks(raw_tasks)
 
     cloud_tasks = 0
     cloud_tasks_needing_repo = 0

@@ -14,12 +14,15 @@ Turn a `prd.md` into native task JSON using only `CURSOR_API_KEY`.
 ## Decomposition prompt
 
 `parse-prd-prompt.md` instructs the model to split the PRD into many small, flat,
-self-contained tasks rather than hitting a target count. Granularity is driven by a
-complexity target (size each task to score ~3–6 on the analyzer's 1–10 scale; split
-anything that would score 7+) plus explicit split heuristics and a worked example.
-There is **no subtask concept** — every task is a flat unit implemented in one
-cycle. The prompt also forbids the agent from writing or editing any files (it must
-return JSON only); the cyclopsctl owns persistence.
+self-contained tasks rather than hitting a target count. Every task emits a required
+3-tier capability classification (`modelTier`: `"low"` / `"medium"` / `"high"` and
+`tierReason`; see `docs/tasks/parse-prd-model-tier-prompt.md` and
+`docs/tasks/parse-prd-model-tier-validation.md`) plus explicit split heuristics and a
+worked example. There is **no subtask concept** — every task is a flat unit
+implemented in one cycle. The prompt also forbids the agent from writing or editing
+any files (it must return JSON only) and reminds the model that `prdExcerpt` and
+`details` are JSON strings (keep literal backticks unescaped, escape backslashes,
+never emit illegal markdown `` \` `` escapes); the cyclopsctl owns persistence.
 
 The prompt also asks the model for a top-level `warnings` array (`prdExcerpt`, `reason`, `choices`, `taskIds`) and a `paths` list on every task. Prompt rules: `docs/tasks/parse-prd-warnings-paths.md`. Runtime validation (repair on bad schema, PRD substring filter, path normalizer): `docs/tasks/parse-prd-warnings-validation.md`. The operator question and the sentence rewrite are in `docs/tasks/parse-prd-accepted-warnings.md`.
 

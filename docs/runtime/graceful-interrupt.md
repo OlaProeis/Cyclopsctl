@@ -6,7 +6,7 @@
 
 On Ctrl+C during `cyclopsctl run`:
 
-1. **Desk integration (when active):** On the **first** stop request only, `request_stop()` calls `desk_run.write_result_once` with `outcome=stopped` and exit code **130** **before** `cancel_active_run`, session close, or callbacks. State comes from `set_desk_run_result_context` in `interrupt.py` (wired by CLI desk integration). If `desk_dir` or `run_id` is unset, the write is skipped. A second Ctrl+C hard-exits without calling `request_stop` again; the first write must land before cleanup so a forced exit still leaves a result (`docs/archive/prd-pipeline-desk.md`). `write_result_once` is imported lazily inside `interrupt.py` to avoid a cycle with `desk_run`.
+1. **Desk integration (when active):** On the **first** stop request only, `request_stop()` calls `desk_run.write_result_once` with `outcome=stopped` and exit code **130** **before** `cancel_active_run`, session close, or callbacks. State comes from `set_desk_run_result_context` in `interrupt.py` (wired by CLI desk integration) and is kept current via `update_desk_run_result_context` / `get_desk_run_result_context` as `loop._after_task_turn` completes cycles, so early Ctrl+C writes report accurate `cycles_finished` and `task_id`. If `desk_dir` or `run_id` is unset, the write is skipped. A second Ctrl+C hard-exits without calling `request_stop` again; the first write must land before cleanup so a forced exit still leaves a result (`docs/archive/prd-pipeline-desk.md`). `write_result_once` is imported lazily inside `interrupt.py` to avoid a cycle with `desk_run`.
 2. **`RunInterruptController`** sets `stop_requested` and runs registered cleanup callbacks.
 3. The active **`CycleSession`** cancels the in-flight run (`cancel_active_run` → `run.cancel()`) and is then closed (agent disposed).
 4. The runner's watchdog (`_wait_with_watchdog`, see `docs/runtime/run-budget.md`) observes `stop_requested` within one second and raises `AgentRunError(interrupted=True)`, which the retry path treats as non-retryable and converts to **`RunInterruptedError`**. Ctrl+C is therefore delivered promptly on Windows instead of after the bridge socket read returns.
@@ -43,7 +43,7 @@ See `docs/tasks/desk-run.md` and `docs/runtime/pipeline-desk.md`.
 
 | Module | Role |
 |--------|------|
-| `interrupt.py` | `RunInterruptController` (signal count, hard exit on second SIGINT), `RunInterruptedError`, `INTERRUPT_EXIT_CODE`, `set_desk_run_result_context` / early `stopped` via `desk_run.write_result_once` |
+| `interrupt.py` | `RunInterruptController` (signal count, hard exit on second SIGINT), `RunInterruptedError`, `INTERRUPT_EXIT_CODE`, `set_desk_run_result_context` / `update_desk_run_result_context` / `get_desk_run_result_context` and early `stopped` via `desk_run.write_result_once` |
 | `desk_run.py` | `write_result_once` for the first-stop `stopped` result; stop-file watcher; `CTRL_CLOSE_EVENT` handler (`docs/tasks/desk-run.md`) |
 | `runner.py` | Watchdog `stop_requested` poll, `AgentRunError.interrupted`, `cancel_run` |
 | `session.py` | `cancel_active_run`, tracks the in-flight `Run` |

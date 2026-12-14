@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,9 +14,11 @@ from cursor_sdk import ModelSelection, SDKModel
 
 from cyclopsctl.models import (
     COMPOSER_COMPLEXITY_MAX,
+    COMPOSER_MODEL_ID,
     FABLE_COMPLEXITY_MIN,
     GROK_COMPLEXITY_MAX,
     GROK_COMPLEXITY_MIN,
+    GROK_MODEL_ID,
     ModelCapabilities,
     discover_model_capabilities,
 )
@@ -28,6 +30,62 @@ logger = logging.getLogger(__name__)
 OPUS_COMPLEXITY_THRESHOLD = 9  # legacy alias for FABLE_COMPLEXITY_MIN
 MIN_COMPLEXITY_SCORE = 1
 MAX_COMPLEXITY_SCORE = 10
+
+ModelTier = Literal["low", "medium", "high"]
+VALID_MODEL_TIERS: tuple[ModelTier, ...] = ("low", "medium", "high")
+_TIER_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3}
+
+
+def normalize_model_tier(value: object, *, label: str = "modelTier") -> ModelTier:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a non-empty string")
+    normalized = value.strip().lower()
+    if not normalized:
+        raise ValueError(f"{label} must be a non-empty string")
+    if normalized not in _TIER_RANK:
+        raise ValueError(
+            f'{label} must be one of {", ".join(VALID_MODEL_TIERS)}; got {value!r}'
+        )
+    return normalized  # narrowed by membership in _TIER_RANK
+
+
+def legacy_score_to_tier(score: int) -> ModelTier:
+    if score <= COMPOSER_COMPLEXITY_MAX:
+        return "low"
+    if GROK_COMPLEXITY_MIN <= score <= GROK_COMPLEXITY_MAX:
+        return "medium"
+    return "high"
+
+
+def tier_to_legacy_score(tier: ModelTier) -> int:
+    mapping: dict[ModelTier, int] = {"low": 3, "medium": 6, "high": 9}
+    return mapping[tier]
+
+
+def next_higher_tier(tier: ModelTier) -> ModelTier | None:
+    if tier == "low":
+        return "medium"
+    if tier == "medium":
+        return "high"
+    return None
+
+
+def max_model_tier(left: ModelTier | None, right: ModelTier | None) -> ModelTier | None:
+    if left is None:
+        return right
+    if right is None:
+        return left
+    if _TIER_RANK[left] >= _TIER_RANK[right]:
+        return left
+    return right
+
+
+@dataclass(frozen=True)
+class TierRoutingOverrides:
+    low: str | None = None
+    medium: str | None = None
+    high: str | None = None
+
 
 _OPUS_UNAVAILABLE_WARNING = (
     "Opus high-thinking preset is not available on this account; "
@@ -47,6 +105,7 @@ ModelAlias = Literal[
     "composer-fast",
     "grok-standard",
     "grok-fast",
+    "grok-advanced",
     "fable-high-thinking",
     "opus-high-thinking",
     "neon-high",
@@ -67,6 +126,7 @@ KNOWN_MODEL_ALIASES: frozenset[str] = frozenset(
         "grok-4.6",
         "grok-4.5",
         "grok-fast",
+        "grok-advanced",
         "fable",
         "fable-high-thinking",
         "fable-5.2",
@@ -95,6 +155,7 @@ _ALIAS_TO_CANONICAL: dict[str, ModelAlias | str] = {
     "grok-4.6": "grok-standard",
     "grok-4.5": "grok-standard",
     "grok-fast": "grok-fast",
+    "grok-advanced": "grok-advanced",
     "fable": "fable-high-thinking",
     "fable-high-thinking": "fable-high-thinking",
     "fable-5.2": "fable-high-thinking",
@@ -122,9 +183,21 @@ class ComplexityReport:
     """Read-only task id → complexity score map (parent tasks only)."""
 
     scores: Mapping[int, int]
+    tiers: Mapping[int, ModelTier] = field(default_factory=dict)
+    oversized: Mapping[int, bool] = field(default_factory=dict)
 
     def score_for(self, task_id: int) -> int | None:
         return self.scores.get(task_id)
+
+    def tier_for(self, task_id: int) -> ModelTier | None:
+        if task_id in self.tiers:
+            return self.tiers[task_id]
+        if task_id in self.scores:
+            return legacy_score_to_tier(self.scores[task_id])
+        return None
+
+    def is_oversized(self, task_id: int) -> bool:
+        return bool(self.oversized.get(task_id, False))
 
 
 @dataclass(frozen=True)
@@ -142,6 +215,7 @@ class RoutingFallback:
 
     model: str | None = None
     missing_score: str | None = None
+    missing_tier: str | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +229,8 @@ class RoutingConfig:
     opus_enabled: bool = True
     fable_enabled: bool = True
     advanced_model: str | None = None
+    tiers: TierRoutingOverrides | None = None
+    escalate_on_failure: bool = True
 
     @property
     def uses_custom_rules(self) -> bool:
@@ -172,6 +248,8 @@ class RoutingDecision:
     used_grok: bool = False
     used_neon: bool = False
     fallback: bool = False
+    model_tier: ModelTier | None = None
+    escalated_from: ModelTier | None = None
 
     @property
     def used_premium(self) -> bool:
@@ -200,6 +278,47 @@ def parse_complexity_payload(data: Mapping[str, Any]) -> dict[int, int]:
             continue
         scores[parent_id] = score
     return scores
+
+
+def parse_complexity_report_data(data: Mapping[str, Any]) -> ComplexityReport:
+    """Extract scores, tiers, and oversized flags from a complexity report object."""
+    analysis = data.get("complexityAnalysis")
+    if not isinstance(analysis, list):
+        return ComplexityReport(scores={})
+
+    scores: dict[int, int] = {}
+    tiers: dict[int, ModelTier] = {}
+    oversized: dict[int, bool] = {}
+    for item in analysis:
+        if not isinstance(item, dict):
+            continue
+        task_id_raw = item.get("taskId")
+        if task_id_raw is None:
+            continue
+        try:
+            parent_id = int(task_id_raw)
+        except (TypeError, ValueError):
+            continue
+
+        tier_raw = item.get("modelTier")
+        if tier_raw is not None:
+            try:
+                tiers[parent_id] = normalize_model_tier(tier_raw)
+            except ValueError:
+                pass
+
+        score_raw = item.get("complexityScore")
+        if score_raw is not None:
+            try:
+                scores[parent_id] = int(score_raw)
+            except (TypeError, ValueError):
+                pass
+
+        oversized_raw = item.get("oversized")
+        if isinstance(oversized_raw, bool):
+            oversized[parent_id] = oversized_raw
+
+    return ComplexityReport(scores=scores, tiers=tiers, oversized=oversized)
 
 
 @dataclass(frozen=True)
@@ -244,7 +363,58 @@ def inspect_complexity_report(path: Path | None) -> ComplexityReportLoad:
             problem="invalid",
         )
 
-    return ComplexityReportLoad(report=ComplexityReport(scores=parse_complexity_payload(data)))
+    return ComplexityReportLoad(report=parse_complexity_report_data(data))
+
+
+def _fallback_model_candidates(
+    failed_model_id: str,
+    capabilities: ModelCapabilities,
+) -> tuple[ModelSelection, ...]:
+    grok_standard = capabilities.grok_standard or ModelSelection(id=GROK_MODEL_ID)
+    composer_standard = capabilities.composer_standard or ModelSelection(
+        id=COMPOSER_MODEL_ID
+    )
+    lower = failed_model_id.lower()
+    if "gemini" in lower or "neon" in lower:
+        return (grok_standard, composer_standard)
+    if any(token in lower for token in ("claude", "fable", "opus", "sonnet")):
+        return (grok_standard, composer_standard)
+    if "grok" in lower:
+        return (composer_standard,)
+    if "composer" in lower:
+        return (grok_standard,)
+    return (grok_standard, composer_standard)
+
+
+def resolve_fallback_model(
+    failed_model_id: str,
+    *,
+    excluded_model_ids: Collection[str] = (),
+    capabilities: ModelCapabilities | None = None,
+) -> ModelSelection | None:
+    """Return the next cross-provider model after a refused or failed runtime id."""
+    if capabilities is None:
+        caps = ModelCapabilities(
+            composer=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            grok_available=True,
+            grok=ModelSelection(id=GROK_MODEL_ID),
+            grok_standard=ModelSelection(id=GROK_MODEL_ID),
+            opus_available=False,
+            opus=None,
+        )
+    else:
+        caps = capabilities
+    excluded_lower = {model_id.lower() for model_id in excluded_model_ids}
+    failed_lower = failed_model_id.lower()
+    for candidate in _fallback_model_candidates(failed_model_id, caps):
+        candidate_lower = candidate.id.lower()
+        if candidate_lower == failed_lower:
+            continue
+        if candidate_lower in excluded_lower:
+            continue
+        return candidate
+    return None
 
 
 def load_complexity_report(path: Path | None) -> ComplexityReport:
@@ -358,11 +528,25 @@ def _parse_routing_fallback(raw: object) -> RoutingFallback:
         if missing_raw is not None
         else None
     )
-    if model is None and missing_score is None:
-        raise RoutingConfigError(
-            "routing.fallback must include at least one of model or missing_score"
+    missing_tier_raw = raw.get("missing_tier")
+    missing_tier = (
+        _normalize_model_reference(
+            missing_tier_raw,
+            label="routing.fallback.missing_tier",
         )
-    return RoutingFallback(model=model, missing_score=missing_score)
+        if missing_tier_raw is not None
+        else None
+    )
+    if model is None and missing_score is None and missing_tier is None:
+        raise RoutingConfigError(
+            "routing.fallback must include at least one of model, missing_score, "
+            "or missing_tier"
+        )
+    return RoutingFallback(
+        model=model,
+        missing_score=missing_score,
+        missing_tier=missing_tier,
+    )
 
 
 def _parse_tier(raw: object | None, *, field: str) -> str:
@@ -390,6 +574,29 @@ def _parse_grok_tier(raw: object | None) -> str:
     return _parse_tier(raw, field="grok_tier")
 
 
+_ROUTING_TIER_KEYS: frozenset[str] = frozenset({"low", "medium", "high"})
+
+
+def _parse_routing_tiers(raw: object | None) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise RoutingConfigError("routing.tiers must be a table")
+    if not raw:
+        return None
+    parsed: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            raise RoutingConfigError(f"routing.tiers unknown key: {key!r}")
+        if key not in _ROUTING_TIER_KEYS:
+            raise RoutingConfigError(f"routing.tiers unknown key: {key}")
+        parsed[key] = _normalize_model_reference(
+            value,
+            label=f"routing.tiers.{key}",
+        )
+    return parsed
+
+
 def parse_routing_config(data: Mapping[str, Any]) -> RoutingConfig:
     """Parse and validate a routing config mapping from TOML or JSON."""
     rules_raw = data.get("rules", [])
@@ -397,6 +604,15 @@ def parse_routing_config(data: Mapping[str, Any]) -> RoutingConfig:
         rules_raw = []
     if not isinstance(rules_raw, list):
         raise RoutingConfigError("routing.rules must be an array")
+
+    raw_tiers = _parse_routing_tiers(data.get("tiers"))
+    if raw_tiers and rules_raw:
+        raise RoutingConfigError("routing.tiers and routing.rules cannot both be set")
+
+    escalate_on_failure_raw = data.get("escalate_on_failure", True)
+    if not isinstance(escalate_on_failure_raw, bool):
+        raise RoutingConfigError("routing.escalate_on_failure must be a boolean")
+    escalate_on_failure = escalate_on_failure_raw
 
     rules = tuple(_parse_routing_rule(item, index=index) for index, item in enumerate(rules_raw))
     _validate_non_overlapping_rules(rules)
@@ -416,6 +632,14 @@ def parse_routing_config(data: Mapping[str, Any]) -> RoutingConfig:
     fable_enabled = fable_enabled_raw
     advanced_model = _parse_advanced_model(data.get("advanced_model"))
 
+    tier_overrides: TierRoutingOverrides | None = None
+    if raw_tiers:
+        tier_overrides = TierRoutingOverrides(
+            low=raw_tiers.get("low"),
+            medium=raw_tiers.get("medium"),
+            high=raw_tiers.get("high"),
+        )
+
     return RoutingConfig(
         rules=rules,
         fallback=fallback,
@@ -424,6 +648,8 @@ def parse_routing_config(data: Mapping[str, Any]) -> RoutingConfig:
         opus_enabled=opus_enabled,
         fable_enabled=fable_enabled,
         advanced_model=advanced_model,
+        tiers=tier_overrides,
+        escalate_on_failure=escalate_on_failure,
     )
 
 
@@ -489,6 +715,19 @@ def load_routing_config_from_json(path: Path) -> RoutingConfig:
     return parse_routing_config(data)
 
 
+def _grok_for_tier(
+    capabilities: ModelCapabilities,
+    *,
+    tier: ModelTier | None,
+) -> ModelSelection | None:
+    """Standard Grok for medium/low; advanced preset (or standard) for high."""
+    if not capabilities.grok_available:
+        return None
+    if tier == "high":
+        return capabilities.grok_advanced or capabilities.grok
+    return capabilities.grok
+
+
 def resolve_model_alias(
     model_ref: str,
     *,
@@ -532,6 +771,11 @@ def resolve_model_alias(
     if canonical == "opus-high-thinking":
         if capabilities.opus_available and capabilities.opus is not None:
             return capabilities.opus, True, False, False, False
+        return capabilities.composer, False, False, False, False
+    if canonical == "grok-advanced":
+        preferred = capabilities.grok_advanced or capabilities.grok
+        if preferred is not None:
+            return preferred, False, False, True, False
         return capabilities.composer, False, False, False, False
     if canonical == "neon-high":
         if capabilities.neon_available and capabilities.neon is not None:
@@ -628,6 +872,7 @@ def _resolve_legacy_score(
         default_model=default_model,
         advanced=advanced,
         grok_is_substitute=grok_is_substitute,
+        tier="high",
     )
 
 
@@ -638,6 +883,7 @@ def _resolve_advanced_band(
     default_model: str,
     advanced: str,
     grok_is_substitute: bool = False,
+    tier: ModelTier | None = "high",
 ) -> RoutingDecision:
     """Pick the configured 9–10 family, then Grok, then the default model."""
     if advanced == "neon" and capabilities.neon_available and capabilities.neon is not None:
@@ -660,18 +906,19 @@ def _resolve_advanced_band(
             used_opus=False,
             used_fable=True,
         )
-    if advanced == "grok" and capabilities.grok_available and capabilities.grok is not None:
+    grok_model = _grok_for_tier(capabilities, tier=tier)
+    if advanced == "grok" and grok_model is not None:
         return RoutingDecision(
-            model=capabilities.grok,
+            model=grok_model,
             complexity_score=score,
             used_opus=False,
             used_grok=True,
             fallback=grok_is_substitute,
         )
 
-    if capabilities.grok_available and capabilities.grok is not None:
+    if grok_model is not None:
         return RoutingDecision(
-            model=capabilities.grok,
+            model=grok_model,
             complexity_score=score,
             used_opus=False,
             used_grok=True,
@@ -756,9 +1003,10 @@ def _resolve_configured_score(
 
     def _premium_substitute() -> RoutingDecision:
         """When Fable/Opus is gated or unavailable, prefer Grok then fallback."""
-        if capabilities.grok_available and capabilities.grok is not None:
+        grok_model = _grok_for_tier(capabilities, tier="high")
+        if grok_model is not None:
             return RoutingDecision(
-                model=capabilities.grok,
+                model=grok_model,
                 complexity_score=score,
                 used_opus=False,
                 used_grok=True,
@@ -805,6 +1053,189 @@ def _resolve_configured_score(
         used_grok=used_grok,
         used_neon=used_neon,
         fallback=False,
+    )
+
+
+def resolve_model_for_tier(
+    tier: ModelTier | None,
+    *,
+    capabilities: ModelCapabilities,
+    routing_config: RoutingConfig | None,
+    default_model: str,
+    opus_enabled: bool = True,
+    fable_enabled: bool = True,
+    neon_enabled: bool = True,
+    advanced_model: str | None = None,
+) -> RoutingDecision:
+    """Resolve a runtime model for a complexity tier."""
+    grok_tier = routing_config.grok_tier if routing_config is not None else "standard"
+    fallback_cfg = routing_config.fallback if routing_config is not None else None
+
+    if tier is None:
+        model_ref = None
+        if fallback_cfg is not None:
+            model_ref = (
+                fallback_cfg.missing_tier
+                or fallback_cfg.missing_score
+                or fallback_cfg.model
+            )
+        if model_ref:
+            model, used_opus, used_fable, used_grok, used_neon = resolve_model_alias(
+                model_ref,
+                capabilities=capabilities,
+                grok_tier=grok_tier,
+            )
+        else:
+            model = capabilities.composer
+            used_opus = used_fable = used_grok = used_neon = False
+        return RoutingDecision(
+            model=model,
+            complexity_score=None,
+            used_opus=used_opus,
+            used_fable=used_fable,
+            used_grok=used_grok,
+            used_neon=used_neon,
+            fallback=True,
+            model_tier=None,
+        )
+
+    override: str | None = None
+    if routing_config is not None and routing_config.tiers is not None:
+        override = getattr(routing_config.tiers, tier)
+
+    if override:
+        return _resolve_tier_override(
+            tier,
+            override,
+            capabilities=capabilities,
+            grok_tier=grok_tier,
+            fallback_ref=fallback_cfg.model if fallback_cfg is not None else None,
+            default_model=default_model,
+            opus_enabled=opus_enabled,
+            fable_enabled=fable_enabled,
+            neon_enabled=neon_enabled,
+        )
+
+    if tier == "low":
+        return RoutingDecision(
+            model=capabilities.composer,
+            complexity_score=None,
+            used_opus=False,
+            model_tier="low",
+        )
+
+    if tier == "medium":
+        if capabilities.grok is not None:
+            return RoutingDecision(
+                model=capabilities.grok,
+                complexity_score=None,
+                used_opus=False,
+                used_grok=True,
+                model_tier="medium",
+            )
+        return RoutingDecision(
+            model=capabilities.composer,
+            complexity_score=None,
+            used_opus=False,
+            fallback=True,
+            model_tier="medium",
+        )
+
+    advanced = advanced_model or effective_advanced_model(
+        routing_config,
+        fable_enabled=fable_enabled,
+        opus_enabled=opus_enabled,
+    )
+    if advanced == "neon" and not neon_enabled:
+        advanced = "grok"
+    user_chose_grok = (
+        routing_config is not None and routing_config.advanced_model == "grok"
+    )
+    decision = _resolve_advanced_band(
+        tier_to_legacy_score("high"),
+        capabilities=capabilities,
+        default_model=default_model,
+        advanced=advanced,
+        grok_is_substitute=advanced == "grok" and not user_chose_grok,
+        tier="high",
+    )
+    return replace(decision, model_tier="high")
+
+
+def _resolve_tier_override(
+    tier: ModelTier,
+    model_ref: str,
+    *,
+    capabilities: ModelCapabilities,
+    grok_tier: str,
+    fallback_ref: str | None,
+    default_model: str,
+    opus_enabled: bool,
+    fable_enabled: bool,
+    neon_enabled: bool,
+) -> RoutingDecision:
+    """Apply one ``[routing.tiers]`` alias with the same gates as custom rules."""
+    canonical = _ALIAS_TO_CANONICAL.get(model_ref.lower(), model_ref)
+    wants_opus = canonical == "opus-high-thinking"
+    wants_fable = canonical == "fable-high-thinking"
+    wants_neon = canonical == "neon-high"
+
+    def _premium_substitute() -> RoutingDecision:
+        grok_model = _grok_for_tier(capabilities, tier=tier)
+        if grok_model is not None:
+            return RoutingDecision(
+                model=grok_model,
+                complexity_score=None,
+                used_opus=False,
+                used_grok=True,
+                fallback=True,
+                model_tier=tier,
+            )
+        substitute_ref = fallback_ref or default_model
+        model, used_opus, used_fable, used_grok, used_neon = resolve_model_alias(
+            substitute_ref,
+            capabilities=capabilities,
+            grok_tier=grok_tier,
+        )
+        return RoutingDecision(
+            model=model,
+            complexity_score=None,
+            used_opus=used_opus,
+            used_fable=used_fable,
+            used_grok=used_grok,
+            used_neon=used_neon,
+            fallback=True,
+            model_tier=tier,
+        )
+
+    if wants_opus and not opus_enabled:
+        return _premium_substitute()
+    if wants_fable and not fable_enabled:
+        return _premium_substitute()
+    if wants_neon and not neon_enabled:
+        return _premium_substitute()
+
+    model, used_opus, used_fable, used_grok, used_neon = resolve_model_alias(
+        model_ref,
+        capabilities=capabilities,
+        grok_tier=grok_tier,
+    )
+    if wants_opus and not used_opus:
+        return _premium_substitute()
+    if wants_fable and not used_fable:
+        return _premium_substitute()
+    if wants_neon and not used_neon:
+        return _premium_substitute()
+
+    return RoutingDecision(
+        model=model,
+        complexity_score=None,
+        used_opus=used_opus,
+        used_fable=used_fable,
+        used_grok=used_grok,
+        used_neon=used_neon,
+        fallback=False,
+        model_tier=tier,
     )
 
 
@@ -925,14 +1356,45 @@ class ModelRouter:
     def fable_runtime_enabled(self) -> bool:
         return self._fable_runtime_enabled
 
-    def route(self, task_id: int) -> RoutingDecision:
+    @property
+    def neon_runtime_enabled(self) -> bool:
+        return self._neon_runtime_enabled
+
+    def next_fallback_model(
+        self,
+        failed_model_id: str,
+        *,
+        excluded_model_ids: Collection[str] = (),
+    ) -> ModelSelection | None:
+        """Pick the next cross-provider model after ``failed_model_id``."""
+        return resolve_fallback_model(
+            failed_model_id,
+            excluded_model_ids=excluded_model_ids,
+            capabilities=self._capabilities,
+        )
+
+    def route(
+        self,
+        task_id: int,
+        *,
+        min_tier: ModelTier | None = None,
+    ) -> RoutingDecision:
         """
         Select a runtime model for a parent task id.
 
-        Uses default Composer/Grok/Fable bands when no custom routing rules
-        are configured; otherwise applies validated rules and fallbacks.
+        ``min_tier`` raises the report tier and never lowers it. Custom
+        ``[[routing.rules]]`` still resolve by score; otherwise the effective
+        tier selects the model.
         """
+        base_tier = self._report.tier_for(task_id)
         score = self._report.score_for(task_id)
+        effective_tier = max_model_tier(base_tier, min_tier)
+        if min_tier is not None and (
+            effective_tier != base_tier or base_tier is None
+        ):
+            escalated_from: ModelTier | None = base_tier or "low"
+        else:
+            escalated_from = None
         config_opus_enabled = (
             self._routing_config.opus_enabled
             if self._routing_config is not None
@@ -943,40 +1405,74 @@ class ModelRouter:
             if self._routing_config is not None
             else True
         )
+        opus_enabled = config_opus_enabled and self._opus_runtime_enabled
+        fable_enabled = config_fable_enabled and self._fable_runtime_enabled
         advanced = effective_advanced_model(
             self._routing_config,
-            fable_enabled=config_fable_enabled and self._fable_runtime_enabled,
-            opus_enabled=config_opus_enabled and self._opus_runtime_enabled,
+            fable_enabled=fable_enabled,
+            opus_enabled=opus_enabled,
         )
         if advanced == "neon" and not self._neon_runtime_enabled:
             advanced = "grok"
-        decision = resolve_model_for_score(
-            score,
-            routing_config=self._routing_config,
-            capabilities=self._capabilities,
-            default_model=self._default_model,
-            opus_enabled=config_opus_enabled and self._opus_runtime_enabled,
-            fable_enabled=config_fable_enabled and self._fable_runtime_enabled,
-            advanced_model=advanced,
-        )
-
         if (
-            decision.fallback
-            and decision.complexity_score is not None
-            and (
-                self._routing_config is None
-                or not self._routing_config.uses_custom_rules
-            )
+            self._routing_config is not None
+            and self._routing_config.uses_custom_rules
         ):
-            if (
-                GROK_COMPLEXITY_MIN
+            if escalated_from is None and score is not None:
+                effective_score: int | None = score
+            elif effective_tier is not None:
+                effective_score = tier_to_legacy_score(effective_tier)
+            else:
+                effective_score = None
+            decision = resolve_model_for_score(
+                effective_score,
+                routing_config=self._routing_config,
+                capabilities=self._capabilities,
+                default_model=self._default_model,
+                opus_enabled=opus_enabled,
+                fable_enabled=fable_enabled,
+                advanced_model=advanced,
+            )
+            decision = replace(
+                decision,
+                model_tier=effective_tier,
+                escalated_from=escalated_from,
+            )
+        else:
+            decision = resolve_model_for_tier(
+                effective_tier,
+                routing_config=self._routing_config,
+                capabilities=self._capabilities,
+                default_model=self._default_model,
+                opus_enabled=opus_enabled,
+                fable_enabled=fable_enabled,
+                neon_enabled=self._neon_runtime_enabled,
+                advanced_model=advanced,
+            )
+            decision = replace(
+                decision,
+                complexity_score=score,
+                escalated_from=escalated_from,
+            )
+
+        if decision.fallback and (
+            self._routing_config is None
+            or not self._routing_config.uses_custom_rules
+        ):
+            is_medium = decision.model_tier == "medium" or (
+                decision.complexity_score is not None
+                and GROK_COMPLEXITY_MIN
                 <= decision.complexity_score
                 <= GROK_COMPLEXITY_MAX
-                and not decision.used_grok
-            ):
+            )
+            is_high = decision.model_tier == "high" or (
+                decision.complexity_score is not None
+                and decision.complexity_score >= FABLE_COMPLEXITY_MIN
+            )
+            if is_medium and not decision.used_grok:
                 self._warn_grok_unavailable_once()
             elif (
-                decision.complexity_score >= FABLE_COMPLEXITY_MIN
+                is_high
                 and not decision.used_fable
                 and not decision.used_opus
                 and not decision.used_grok

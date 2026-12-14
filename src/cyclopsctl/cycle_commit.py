@@ -143,6 +143,7 @@ def _plan_local_task_commit(
     task: NextTaskResult,
     baseline: Path,
     extra_allowed_paths: Sequence[str] = (),
+    run_start_porcelain: str = "",
 ) -> TaskCommitPlan:
     from cyclopsctl import loop as _loop
 
@@ -153,6 +154,7 @@ def _plan_local_task_commit(
         task_id=task.numeric_id,
         title=task.title,
         extra_allowed_paths=extra_allowed_paths,
+        run_start_porcelain=run_start_porcelain,
     )
 
 
@@ -335,7 +337,9 @@ def _restore_other_breaches(
     )
     if result.unrestored:
         return False
-    plan = _plan_local_task_commit(config, task, baseline)
+    plan = _plan_local_task_commit(
+        config, task, baseline, run_start_porcelain=run_start_porcelain
+    )
     if any(path in plan.breaches for path in paths):
         return False
     if consecutive_restored_paths is not None:
@@ -399,7 +403,11 @@ def _repair_path_breach_or_abort(
     if baseline is None:
         return "clear"
     plan = _plan_local_task_commit(
-        config, task, baseline, extra_allowed_paths=extra_allowed_paths
+        config,
+        task,
+        baseline,
+        extra_allowed_paths=extra_allowed_paths,
+        run_start_porcelain=run_start_porcelain,
     )
     if not plan.breaches:
         return "clear"
@@ -431,7 +439,11 @@ def _repair_path_breach_or_abort(
         except AgentRunError:
             agent_failed = True
         plan = _plan_local_task_commit(
-            config, task, baseline, extra_allowed_paths=extra_allowed_paths
+            config,
+            task,
+            baseline,
+            extra_allowed_paths=extra_allowed_paths,
+            run_start_porcelain=run_start_porcelain,
         )
         owned, other = split_breach_owners(plan.breaches, owners)
         if other and not _restore_other_breaches(
@@ -461,7 +473,11 @@ def _repair_path_breach_or_abort(
         if not other and not agent_failed:
             agent_repaired = True
         plan = _plan_local_task_commit(
-            config, task, baseline, extra_allowed_paths=extra_allowed_paths
+            config,
+            task,
+            baseline,
+            extra_allowed_paths=extra_allowed_paths,
+            run_start_porcelain=run_start_porcelain,
         )
         owned, other = split_breach_owners(plan.breaches, owners)
     elif other and not _restore_other_breaches(
@@ -482,7 +498,11 @@ def _repair_path_breach_or_abort(
         )
     elif other:
         plan = _plan_local_task_commit(
-            config, task, baseline, extra_allowed_paths=extra_allowed_paths
+            config,
+            task,
+            baseline,
+            extra_allowed_paths=extra_allowed_paths,
+            run_start_porcelain=run_start_porcelain,
         )
         owned, other = split_breach_owners(plan.breaches, owners)
     if other:
@@ -554,6 +574,7 @@ def _commit_verified_local_task(
     log: CycleLogger,
     cycle_number: int,
     extra_allowed_paths: Sequence[str] = (),
+    run_start_porcelain: str = "",
 ) -> bool:
     """Stage the planner's paths after a passed or skipped verification.
 
@@ -592,7 +613,11 @@ def _commit_verified_local_task(
         delete_commit_baseline(baseline)
         return False
     plan = _plan_local_task_commit(
-        config, task, baseline, extra_allowed_paths=extra_allowed_paths
+        config,
+        task,
+        baseline,
+        extra_allowed_paths=extra_allowed_paths,
+        run_start_porcelain=run_start_porcelain,
     )
     if plan.breaches:
         print(str(PathBreachError(task.numeric_id, plan.breaches)), file=sys.stderr)

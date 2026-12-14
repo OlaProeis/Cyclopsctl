@@ -737,6 +737,19 @@ def _executor_list_display(task: dict[str, Any]) -> str:
     return executor if executor is not None else "—"
 
 
+def _tier_or_complexity_display(task: dict[str, Any]) -> str:
+    tier_raw = task.get("modelTier")
+    if isinstance(tier_raw, str) and tier_raw.strip():
+        tier = tier_raw.strip().lower()
+        if task.get("oversized") is True:
+            return f"{tier} (oversized)"
+        return tier
+    complexity_raw = task.get("complexity")
+    if complexity_raw is not None:
+        return str(complexity_raw)
+    return "—"
+
+
 def format_list_table(
     tasks: list[dict[str, Any]],
     *,
@@ -754,7 +767,7 @@ def format_list_table(
     table.add_column("Title", overflow="fold")
     table.add_column("Status", no_wrap=True)
     table.add_column("Phase", no_wrap=True)
-    table.add_column("Complexity", justify="right", no_wrap=True)
+    table.add_column("Tier", no_wrap=True)
     table.add_column("Dependencies", no_wrap=True)
     show_executor = _list_shows_executor_column(tasks)
     if show_executor:
@@ -772,11 +785,10 @@ def format_list_table(
         title = str(task.get("title", ""))
         status = _task_status(task)
         phase_display = _phase_display(task)
-        complexity_raw = task.get("complexity")
-        complexity = str(complexity_raw) if complexity_raw is not None else "—"
+        tier_display = _tier_or_complexity_display(task)
         deps = _dependencies(task)
         deps_display = ", ".join(deps) if deps else "—"
-        row = [task_id, title, status, phase_display, complexity, deps_display]
+        row = [task_id, title, status, phase_display, tier_display, deps_display]
         if show_executor:
             row.append(_executor_list_display(task))
         table.add_row(*row)
@@ -801,6 +813,10 @@ def format_list_plain(
         max(len(_task_status(task)) for task in tasks),
     )
     phase_w = max(len("Phase"), max(len(_phase_display(task)) for task in tasks))
+    tier_w = max(
+        len("Tier"),
+        max(len(_tier_or_complexity_display(task)) for task in tasks),
+    )
     show_executor = _list_shows_executor_column(tasks)
     executor_w = 0
     if show_executor:
@@ -810,11 +826,11 @@ def format_list_plain(
         )
     header_cols = (
         f"{'ID':>{id_w}}  {'Title':<24}  {'Status':<{status_w}}  "
-        f"{'Phase':<{phase_w}}  {'Cx':>2}  Dependencies"
+        f"{'Phase':<{phase_w}}  {'Tier':<{tier_w}}  Dependencies"
     )
     rule_cols = (
         f"{'-' * id_w}  {'-' * 24}  {'-' * status_w}  "
-        f"{'-' * phase_w}  {'--':>2}  {'-' * 12}"
+        f"{'-' * phase_w}  {'-' * tier_w}  {'-' * 12}"
     )
     if show_executor:
         header_cols += f"  {'Executor':<{executor_w}}"
@@ -825,13 +841,12 @@ def format_list_plain(
         title = str(task.get("title", ""))[:24]
         status = _task_status(task)
         phase_display = _phase_display(task)
-        complexity_raw = task.get("complexity")
-        complexity = str(complexity_raw) if complexity_raw is not None else "—"
+        tier_display = _tier_or_complexity_display(task)
         deps = _dependencies(task)
         deps_display = ", ".join(deps) if deps else "—"
         line = (
             f"{task_id:>{id_w}}  {title:<24}  {status:<{status_w}}  "
-            f"{phase_display:<{phase_w}}  {complexity:>2}  {deps_display}"
+            f"{phase_display:<{phase_w}}  {tier_display:<{tier_w}}  {deps_display}"
         )
         if show_executor:
             line += f"  {_executor_list_display(task):<{executor_w}}"

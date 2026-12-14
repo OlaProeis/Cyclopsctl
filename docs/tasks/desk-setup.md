@@ -8,7 +8,7 @@ The pipeline desk runs tag preparation in a **windowless** child before the firs
 python -m cyclopsctl.desk_setup --project-root <root> --prd <path> --tag <name> --row-id <id>
 ```
 
-Stdout and stderr append to `.cyclopsctl/logs/desk-setup-<row-id>.log` for the whole process. Exit **0** on success; **1** on any exception (message and traceback in the log).
+Stdout and stderr append to `.cyclopsctl/logs/desk-setup-<row-id>.log` for the whole process. Before calling `run_desk_setup`, `main()` enters `managed_sdk_bridge(project_root)` (from `sdk_bridge.py`) so Windows SDK parse/analyze calls use cyclopsctl's managed bridge instead of hitting Python pipe/socket crashes (`[Errno 22] Invalid argument`). Exit **0** on success; **1** on any exception (message and traceback in the log).
 
 ## Branching (tag-only)
 

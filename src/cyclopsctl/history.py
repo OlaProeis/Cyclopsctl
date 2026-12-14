@@ -255,6 +255,38 @@ def handover_ready_for_implementation(handover_path: Path) -> bool:
     return not snap.missing and snap.task_id is not None and snap.task_id > 0
 
 
+def _project_has_saved_tasks(project_root: Path) -> bool:
+    """True when ``tasks.json`` already holds at least one task."""
+    path = project_root / ".cyclopsctl" / "tasks" / "tasks.json"
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for value in data.values():
+        if not isinstance(value, dict):
+            continue
+        tasks = value.get("tasks")
+        if isinstance(tasks, list) and tasks:
+            return True
+    return False
+
+
+def handover_is_idle_queue(project_root: Path, handover_path: Path) -> bool:
+    """True when Task ID 0 is a finished queue, not the greenfield template.
+
+    The template and a completed queue both use ``# Task ID: 0``. A task
+    store that already has tasks means this handover is an idle queue.
+    """
+    snap = snapshot_handover(handover_path, allow_missing=True)
+    if snap.missing or snap.task_id != 0:
+        return False
+    return _project_has_saved_tasks(project_root)
+
+
 def resolve_startup(
     *,
     project_root: Path,
@@ -299,7 +331,9 @@ def resolve_startup(
             strict=strict,
         )
 
-    if handover_ready_for_implementation(handover_path):
+    if handover_ready_for_implementation(handover_path) or handover_is_idle_queue(
+        project_root, handover_path
+    ):
         resumed = (
             history is not None
             and history.bootstrap_complete

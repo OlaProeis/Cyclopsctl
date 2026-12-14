@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
+import os
+import re
+import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
 from pathlib import Path
 
-from cyclopsctl.config import ConfigError, CyclopsctlConfig
-from cyclopsctl.alignment import format_alignment_mismatch_message, verify_handover_alignment
+from cyclopsctl.config import (
+    ConfigError,
+    CyclopsctlConfig,
+    DEFAULT_MEMORY_NUDGE_MIN_COMPLEXITY,
+)
 from cyclopsctl.history import (
     StartupResolution,
     build_history_from_run,
@@ -27,11 +34,16 @@ from cyclopsctl.history import (
     write_history,
 )
 from cyclopsctl.prompt import (
+    append_iteration_section_to_implementation_prompt,
     build_fallback_implementation_prompt,
     compose_agent_prompt,
     snapshot_handover,
 )
-from cyclopsctl.interrupt import RunInterruptController, RunInterruptedError
+from cyclopsctl.interrupt import (
+    RunInterruptController,
+    RunInterruptedError,
+    update_desk_run_result_context,
+)
 from cyclopsctl.phase_exit import (
     EXIT_CLOUD_TASKS_HELD,
     PhaseRunStop,
@@ -42,9 +54,47 @@ from cyclopsctl.phase_exit import (
     phase_run_stop_from_stuck,
 )
 from cyclopsctl.logging import CycleLogRecord, CycleLogger, DEFAULT_CYCLE_LOGGER
-from cyclopsctl.routing import ModelRouter, RoutingDecision
+from cyclopsctl.routing import (
+    ModelRouter,
+    ModelTier,
+    RoutingDecision,
+    _TIER_RANK,
+    legacy_score_to_tier,
+    max_model_tier,
+    next_higher_tier,
+    normalize_model_tier,
+)
+from cyclopsctl.cycle_recovery import (
+    _affected_task_ids,
+    _invoke_run_recovery,
+    _offer_exception_recovery,
+    _recovery_case,
+    _refresh_after_recovery,
+    _reset_guard_after_recovery,
+    apply_restart_context_tier,
+    escalate_repeated_path_breach,
+    load_and_consume_restart_context,
+)
+from cyclopsctl.cycle_commit import (
+    REPEATED_RESTORE_THRESHOLD,
+    _commit_verified_local_task,
+    _done_dependency_owners_for,
+    _effective_task_paths,
+    _ensure_commit_baseline_before_implementation,
+    _local_commit_baseline,
+    _plan_local_task_commit,
+    _raise_path_breach,
+    _reopen_breach_owners,
+    _repair_path_breach_or_abort,
+    _restore_other_breaches,
+    _revert_done_to_in_progress,
+    _task_paths_for_commit,
+    capture_run_start_porcelain,
+    reset_unrestored_paths,
+)
 from cyclopsctl.session import CycleSession
 from cyclopsctl.tui import (
+    RichCycleLogger,
     TaskQueueSnapshot,
     activity_callback_for_logger,
     build_task_queue_snapshot,
@@ -72,19 +122,31 @@ from cyclopsctl.task_selection import (
     handover_selection_fallback_reason,
     task_status_is_runnable,
 )
+from cyclopsctl.alignment import (
+    HandoverAlignmentError,
+    format_alignment_mismatch_message,
+    verify_handover_alignment,
+)
 from cyclopsctl.memory import FactsSnapshot
 from cyclopsctl.runner import (
     INSTANT_FAILURE_BACKOFF_SECONDS,
+    STARTUP_EXIT_CODE,
+    ActivityCallback,
     AgentRunError,
+    PlanUpdateCallback,
     RunFailureKind,
     SendRunResult,
     is_empty_detail_run_failure,
     retry_delay_seconds,
     should_retry_transient_failure,
     should_retry_with_composer_after_opus_failure,
+    should_retry_with_fallback_model,
 )
+from cyclopsctl.recovery import LoopGuard, run_recovery
 from cyclopsctl.sdk_bridge import active_managed_bridge, recover_managed_bridge
+from cyclopsctl.subprocess_util import run_text
 from cyclopsctl.host import wait_for_memory_headroom as _wait_for_memory_headroom
+from cyclopsctl.models import format_model_display_name
 from cyclopsctl.state import RunStateStatus, RunStateTracker, recover_stale_running_state
 
 CLOUD_CYCLE_MODEL_ID = "cloud"
@@ -92,36 +154,77 @@ from cyclopsctl.git_summary import (
     WorktreeFingerprint,
     capture_cycle_git_diff_summary,
     capture_git_head,
+    capture_worktree_content_digest,
     capture_worktree_fingerprint,
     worktree_changed_since,
+    worktree_contents_changed_since,
+)
+from cyclopsctl.failure_recovery import (
+    append_failure_recovery_log,
+    restore_introduced_paths,
+)
+from cyclopsctl.parallel_schedule import (
+    DirtyMainCheckoutError,
+    ParallelBatchIncompleteError,
+    ParallelWorktreeError,
 )
 from cyclopsctl.path_repair import append_path_repair_log, render_path_repair_prompt
 from cyclopsctl.task_commit import (
     PathBreachError,
+    ReopenUncommittedOwnerError,
     TaskCommitError,
+    capture_git_diff_stat_for_paths,
     capture_porcelain,
     commit_baseline_path,
     commit_staged_plan,
     delete_commit_baseline,
+    delete_reopen_note,
     done_dependency_owners,
     ensure_commit_baseline,
+    format_reopen_context_section,
     git_author_ident_configured,
+    is_test_or_fixture_path,
     plan_task_commit,
     porcelain_omitting,
     read_commit_baseline,
+    read_reopen_note,
     split_breach_owners,
     write_commit_baseline,
+    write_reopen_note,
+)
+from cyclopsctl.cycle_verification import (
+    _OrchestratorVerificationCapture,
+    _collect_verify_fix_allowed_paths,
+    _describe_verify_fix_failure,
+    _escalate_new_verification_regression,
+    _failure_ids,
+    _paths_changed_between_porcelain,
+    _porcelain_status_index,
+    _resolve_verification_command,
+    _run_orchestrator_verification,
+    _run_tag_final_verification,
+    _split_baseline_failures,
+    _sync_known_baseline_failures,
+    _sync_prior_red_signature,
+    _verification_metrics_text,
+    _verify_fix_diff_text,
+    _verify_fix_keeps_tests,
 )
 from cyclopsctl.transcript_export import write_transcript_sidecar
 from cyclopsctl.verification import (
     VerificationFailedError,
     VerificationResult,
     build_verification_fix_prompt,
+    extract_failing_test_files,
+    extract_failure_signature,
+    resolve_verification_plan,
     run_verification_command,
     unique_verification_log_path,
 )
 from cyclopsctl.verify import (
+    AiContextVerificationError,
     HandoverVerificationError,
+    ImplementationHandoverViolationError,
     capture_ai_context_snapshot,
     capture_pre_update_snapshot,
     guard_handover_files_after_implementation,
@@ -137,6 +240,15 @@ from cyclopsctl.phases.agent_guard import (
 )
 
 logger = logging.getLogger(__name__)
+
+_ITERATION_ATTEMPT_VERIFICATION_LABEL = "skipped"
+_RECOVERY_RESUME_ACTIONS = frozenset(
+    {"resolved", "widen_paths", "retry_with_fallback_model"}
+)
+_recovery_run: contextvars.ContextVar["_RecoveryRun | None"] = contextvars.ContextVar(
+    "cyclopsctl_recovery_run",
+    default=None,
+)
 
 GetNextTaskFn = Callable[..., NextTaskLookup]
 SleepFn = Callable[[float], None]
@@ -166,6 +278,7 @@ class CycleOutcome:
     duration_seconds: float
     git_diff_summary: str | None = None
     verification_detail: str = ""
+    health_sample: Any | None = None
 
 
 @dataclass
@@ -207,6 +320,9 @@ class RunLoopResult:
     """Result after completing the configured number of verified cycles."""
 
     completed_cycles: int
+    completed_tasks: int = 0
+    reopen_attempts: int = 0
+    recovery_attempts: int = 0
     outcomes: list[CycleOutcome] = field(default_factory=list)
     skipped_tasks: list[SkippedTask] = field(default_factory=list)
     empty_queue: bool = False
@@ -221,6 +337,7 @@ class RunLoopResult:
     cloud_outcome: Any = None
     # Cloud tasks held after precondition or remote failure (not persisted between runs).
     held: dict[int, HeldTask] = field(default_factory=dict)
+    maintenance_runs: int = 0
 
 
 def _resolve_router(
@@ -297,6 +414,281 @@ def _is_bootstrap_cycle_one(
     return cycle_index == 0 and use_first_prompt_for_cycle_one
 
 
+def _stored_topic_ids(
+    config: CyclopsctlConfig,
+    task: NextTaskResult | None,
+) -> list[str] | None:
+    """Topic ids persisted on the task, or None when unset or unreadable."""
+    if task is None or not config.tag:
+        return None
+    from cyclopsctl.tasks.models import load_task_record
+    from cyclopsctl.tasks.store import TaskStore, TaskStoreError
+
+    try:
+        records = TaskStore(config.project_root).get_tasks_for_tag(config.tag)
+    except TaskStoreError:
+        return None
+    for record in records:
+        raw_id = record.get("id")
+        if raw_id is None or str(raw_id) != str(task.numeric_id):
+            continue
+        try:
+            return load_task_record(record).topics
+        except ValueError:
+            logger.warning(
+                "task %s has an invalid topics field; omitting attached topics",
+                task.numeric_id,
+            )
+            return None
+    return None
+
+
+_ATTACHED_TOPICS_HEADING = "## Attached topics"
+_ATTACHED_TOPICS_NOTE = (
+    "These files are already in the prompt above this handover. "
+    "Do not open them during implementation."
+)
+_NO_TOPIC_MATCH_LINE = "No topic file matched this task."
+_ATTACHED_TOPICS_SECTION_RE = re.compile(
+    r"^## Attached topics\n.*?(?=^## |\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def _topics_dir(config: CyclopsctlConfig) -> Path:
+    return config.ai_context.parent / "ai-context" / "topics"
+
+
+def _topic_tag(config: CyclopsctlConfig, tag: str | None = None) -> str:
+    if tag:
+        return tag
+    if config.tag:
+        return config.tag
+    from cyclopsctl.tasks.store import TaskStore
+
+    return TaskStore(config.project_root).current_tag()
+
+
+def render_handover_attached_topics_section(topic_ids: list[str]) -> str:
+    """Handover section listing attached topic ids, without topic bodies."""
+    if topic_ids:
+        body = f"{', '.join(topic_ids)}\n\n{_ATTACHED_TOPICS_NOTE}"
+    else:
+        body = _NO_TOPIC_MATCH_LINE
+    return f"{_ATTACHED_TOPICS_HEADING}\n\n{body}\n"
+
+
+_UPDATE_TOPICS_HEADING = "## Topics for this task"
+_UPDATE_TOPICS_NO_ATTACHMENT_LINE = (
+    "No topic was attached. You may create at most one new topic."
+)
+_UPDATE_TOPICS_GUIDANCE = (
+    "The implementation prompt already included these files.\n"
+    "- Edit `ai-context/topics/<id>.md` only to fix a sentence this task made false.\n"
+    "- Create at most one new topic, and only for a stable area no current topic's "
+    "paths cover.\n"
+    "- A topic is not a copy of the doc you just wrote. One line may name the doc path.\n"
+    "- Add a fact only for a gotcha that is not already a sentence in an attached topic.\n"
+    "- Do not edit the topic index in `ai-context.md`. Cyclopsctl rewrites it after "
+    "this step.\n"
+    "- Do not edit Rules (DO NOT UPDATE), Implementation Phase Rules, or Update Phase "
+    "Rules."
+)
+
+
+def render_update_topics_block(topic_ids: list[str] | None) -> str:
+    """Update-phase block naming attached topic ids without topic bodies."""
+    if topic_ids:
+        ids_line = ", ".join(topic_ids)
+    else:
+        ids_line = _UPDATE_TOPICS_NO_ATTACHMENT_LINE
+    return f"{_UPDATE_TOPICS_HEADING}\n\n{ids_line}\n\n{_UPDATE_TOPICS_GUIDANCE}\n"
+
+
+def compose_update_phase_message(
+    update_body: str,
+    topic_ids: list[str] | None,
+) -> str:
+    """Append the update-phase topics block after the update handover text."""
+    block = render_update_topics_block(topic_ids)
+    body = update_body.rstrip()
+    if not body:
+        return block
+    return f"{body}\n\n{block}"
+
+
+def upsert_attached_topics_section(text: str, topic_ids: list[str]) -> str:
+    """Replace the Attached topics section, or append it when missing."""
+    section = render_handover_attached_topics_section(topic_ids)
+    if _ATTACHED_TOPICS_SECTION_RE.search(text):
+        return _ATTACHED_TOPICS_SECTION_RE.sub(section, text, count=1)
+    stripped = text.rstrip("\n")
+    if not stripped:
+        return section
+    return f"{stripped}\n\n{section}"
+
+
+def _topic_ids_differ(stored: list[str] | None, resolved: list[str]) -> bool:
+    if stored is None:
+        return True
+    return list(stored) != list(resolved)
+
+
+def _load_stored_topic_ids(
+    config: CyclopsctlConfig,
+    task_id: int,
+    tag: str,
+) -> list[str] | None:
+    from cyclopsctl.tasks.models import load_task_record
+    from cyclopsctl.tasks.store import TaskStore
+
+    for record in TaskStore(config.project_root).get_tasks_for_tag(tag):
+        raw_id = record.get("id")
+        if raw_id is None or str(raw_id) != str(task_id):
+            continue
+        if "topics" not in record:
+            return None
+        try:
+            return load_task_record(record).topics
+        except ValueError:
+            logger.warning(
+                "task %s has an invalid topics field; treating topics as unset",
+                task_id,
+            )
+            return None
+    return None
+
+
+def _topic_task_fields(
+    config: CyclopsctlConfig,
+    task_id: int,
+    tag: str,
+) -> tuple[list[str], str, str, str] | None:
+    try:
+        detail = get_task_show_detail(config.project_root, str(task_id), tag=tag)
+    except (TasksCliError, TaskStoreError):
+        return None
+    return (
+        list(detail.paths or []),
+        detail.title or "",
+        detail.description or "",
+        detail.details or "",
+    )
+
+
+def _resolve_task_topic_ids(
+    config: CyclopsctlConfig,
+    task_id: int,
+    tag: str,
+) -> list[str] | None:
+    fields = _topic_task_fields(config, task_id, tag)
+    if fields is None:
+        return None
+    paths, title, description, details = fields
+    from cyclopsctl.topics import resolve_topics
+
+    memory = config.memory
+    selected, _dropped = resolve_topics(
+        paths,
+        title,
+        description,
+        details,
+        _topics_dir(config),
+        memory.topics_per_task,
+        memory.topic_max_chars,
+        memory.topics_max_chars,
+        task_id=str(task_id),
+    )
+    return selected
+
+
+def _write_attached_topics_section(
+    config: CyclopsctlConfig,
+    topic_ids: list[str],
+) -> None:
+    path = config.current_handover
+    if not path.is_file():
+        return
+    text = path.read_text(encoding="utf-8")
+    updated = upsert_attached_topics_section(text, topic_ids)
+    if updated != text:
+        path.write_text(updated, encoding="utf-8", newline="\n")
+
+
+def _stamp_topics_on_handover(
+    config: CyclopsctlConfig,
+    task_id: int,
+    *,
+    tag: str | None = None,
+) -> None:
+    """Resolve topics for ``task_id``, store them, and append the handover section."""
+    if task_id <= 0:
+        return
+    active = _topic_tag(config, tag)
+    selected = _resolve_task_topic_ids(config, task_id, active)
+    if selected is None:
+        return
+    from cyclopsctl.tasks.store import assign_task_topics
+
+    assign_task_topics(config.project_root, task_id, selected, tag=active)
+    _write_attached_topics_section(config, selected)
+
+
+def _refresh_attached_topics_before_snapshot(
+    config: CyclopsctlConfig,
+    task: NextTaskResult,
+) -> None:
+    """Re-resolve topics after alignment and before the guard snapshot."""
+    active = _topic_tag(config)
+    selected = _resolve_task_topic_ids(config, task.numeric_id, active)
+    if selected is None:
+        return
+    stored = _load_stored_topic_ids(config, task.numeric_id, active)
+    if not _topic_ids_differ(stored, selected):
+        return
+    from cyclopsctl.tasks.store import assign_task_topics
+
+    assign_task_topics(config.project_root, task.numeric_id, selected, tag=active)
+    _write_attached_topics_section(config, selected)
+
+
+def _refresh_topic_index(config: CyclopsctlConfig) -> None:
+    from cyclopsctl.topics import rewrite_topic_index_file
+
+    rewrite_topic_index_file(config.ai_context, _topics_dir(config))
+
+
+def _write_task_handover(
+    config: CyclopsctlConfig,
+    *,
+    get_next_task_fn: GetNextTaskFn,
+    exclude_task_ids: set[int] | None = None,
+    tag: str | None = None,
+    hold_fallback_task_ids: Sequence[int] | None = None,
+) -> tuple[str, int | None]:
+    """Write the next handover, then persist and append attached topics."""
+    from cyclopsctl.bootstrap import write_next_handover
+    from cyclopsctl.prompt import HandoverTestBudget
+
+    active = config.tag if tag is None else tag
+    text, task_id = write_next_handover(
+        project_root=config.project_root,
+        current_handover=config.current_handover,
+        complexity_report=config.complexity_report,
+        tag=active,
+        get_next_task_fn=get_next_task_fn,
+        show_task_fn=get_task_show_detail,
+        exclude_task_ids=exclude_task_ids,
+        hold_fallback_task_ids=hold_fallback_task_ids,
+        test_budget=HandoverTestBudget.from_configs(
+            config.budget, config.resources, config.verification
+        ),
+    )
+    if task_id:
+        _stamp_topics_on_handover(config, task_id, tag=active)
+    return text, task_id
+
+
 def _agent_prompt(
     config: CyclopsctlConfig,
     body: str,
@@ -307,12 +699,15 @@ def _agent_prompt(
     from cyclopsctl.memory import facts_section_for_task
 
     facts_section = ""
+    topic_ids: list[str] | None = None
     if attach_ai_context:
+        topic_ids = _stored_topic_ids(config, task)
         facts_section = facts_section_for_task(
             config.project_root,
             tag=config.tag,
             task=task,
             show_task_fn=get_task_show_detail,
+            attached_topic_ids=list(topic_ids or []),
         )
     composed, _attachment = compose_agent_prompt(
         body,
@@ -321,6 +716,7 @@ def _agent_prompt(
         max_chars=config.ai_context_max_chars,
         attach_ai_context=attach_ai_context,
         facts_section=facts_section,
+        topic_ids=topic_ids,
     )
     return composed
 
@@ -367,6 +763,43 @@ def _raise_if_interrupted(
 
 
 _IMPLEMENTATION_OPUS_FALLBACK_ATTEMPTS = 2
+_CROSS_PROVIDER_FALLBACK_MAX_SWITCHES = 2
+_PARTIAL_WORK_FALLBACK_RESUME_NOTE = (
+    "Previous model ({failed_model_id}) was refused by its provider mid-task. "
+    "Inspect the partial edits already in the working tree and finish the "
+    "remaining work for this task without redoing completed parts."
+)
+
+
+def _recovery_model_fallback_resume_note(
+    *,
+    diagnosis: str,
+    failed_model_id: str,
+    fallback_model_id: str,
+) -> str:
+    parts: list[str] = []
+    text = diagnosis.strip()
+    if text:
+        parts.append(f"Recovery diagnosis: {text}")
+    parts.append(
+        f"The previous model ({failed_model_id}) failed for provider or "
+        f"model-specific reasons. Cyclopsctl is retrying on {fallback_model_id}. "
+        "Inspect existing working-tree edits and finish this task without "
+        "redoing completed work."
+    )
+    return "\n\n".join(parts)
+
+
+def _recovery_fallback_target_task_id(
+    outcome: Any,
+    affected_task_ids: Sequence[int],
+) -> int | None:
+    target = getattr(outcome, "target_task_id", None)
+    if target is not None:
+        return int(target)
+    if len(affected_task_ids) == 1:
+        return int(affected_task_ids[0])
+    return None
 
 
 def _persist_phase_failure(
@@ -394,6 +827,37 @@ def _persist_phase_failure(
     )
 
 
+def _append_iteration_context_to_implementation_prompt(
+    config: CyclopsctlConfig,
+    body: str,
+    *,
+    lookup: NextTaskLookup,
+    task_attempt: int,
+) -> str:
+    """Add ``## Iteration`` when the selected task is an attempt round."""
+    from cyclopsctl.iteration_objectives import load_objective, resolve_objectives_path
+
+    tag = _iteration_tag(config, lookup) or config.tag
+    objective = load_objective(resolve_objectives_path(config.project_root), tag)
+    if objective is None:
+        return body
+    return append_iteration_section_to_implementation_prompt(
+        body,
+        objective=objective,
+        attempt=task_attempt,
+    )
+
+
+def _merge_implementation_resume_notes(
+    resume_note: str | None,
+    fallback_resume_note: str | None,
+) -> str | None:
+    parts = [p.rstrip() for p in (fallback_resume_note, resume_note) if p]
+    if not parts:
+        return None
+    return "\n\n".join(parts)
+
+
 def _run_implementation_phase(
     config: CyclopsctlConfig,
     *,
@@ -408,14 +872,39 @@ def _run_implementation_phase(
     log: CycleLogger,
     interrupt: RunInterruptController | None,
     resume_note: str | None = None,
+    excluded_models: set[str] | None = None,
+    fallback_resume_note: str | None = None,
+    task_attempt: int | None = None,
+    escalated_tier_by_task: Mapping[int, ModelTier] | None = None,
 ) -> tuple[CycleSession, SendRunResult, RoutingDecision]:
     """
     Run the implementation prompt; retry once with Composer after Opus billing errors.
     """
-    current_routing = routing
     task_id = lookup.task.numeric_id if lookup.task is not None else 0
+    tried_models: set[str] = set(excluded_models or ())
+    current_routing = routing
+    if current_routing.model.id in tried_models:
+        next_model = model_router.next_fallback_model(
+            current_routing.model.id,
+            excluded_model_ids=tried_models,
+        )
+        if next_model is None:
+            raise RuntimeError(
+                f"No cross-provider fallback model remains for task {task_id} "
+                f"after excluding {sorted(tried_models)}"
+            )
+        current_routing = replace(current_routing, model=next_model)
 
-    for attempt in range(1, _IMPLEMENTATION_OPUS_FALLBACK_ATTEMPTS + 1):
+    worktree_at_impl_start = capture_worktree_fingerprint(config.project_root)
+    active_resume_note = _merge_implementation_resume_notes(
+        resume_note,
+        fallback_resume_note,
+    )
+    opus_attempt = 0
+    fallback_switches = 0
+
+    while True:
+        opus_attempt += 1
         session = make_session(model=current_routing.model)
         session.__enter__()
         impl_exc: AgentRunError | None = None
@@ -431,8 +920,24 @@ def _run_implementation_phase(
                     selected_task=lookup,
                     handover_fallback_reason=handover_fallback_reason,
                 )
-                if resume_note:
-                    impl_body = f"{resume_note.rstrip()}\n\n{impl_body}"
+                if active_resume_note:
+                    impl_body = f"{active_resume_note.rstrip()}\n\n{impl_body}"
+                if task_attempt is not None:
+                    impl_body = _append_iteration_context_to_implementation_prompt(
+                        config,
+                        impl_body,
+                        lookup=lookup,
+                        task_attempt=task_attempt,
+                    )
+                reopen_note = read_reopen_note(
+                    config.project_root,
+                    _resolve_active_tag(config),
+                    task_id,
+                )
+                if reopen_note:
+                    section = format_reopen_context_section(reopen_note)
+                    if section:
+                        impl_body = f"{impl_body.rstrip()}\n\n{section}\n"
                 impl = session.start_implementation(
                     _agent_prompt(
                         config,
@@ -460,47 +965,95 @@ def _run_implementation_phase(
         if impl_exc is not None:
             session.__exit__(type(impl_exc), impl_exc, impl_exc.__traceback__)
             if (
-                attempt < _IMPLEMENTATION_OPUS_FALLBACK_ATTEMPTS
-                and current_routing.used_premium
+                opus_attempt < _IMPLEMENTATION_OPUS_FALLBACK_ATTEMPTS
+                and (current_routing.used_premium or current_routing.used_neon)
                 and should_retry_with_composer_after_opus_failure(impl_exc)
             ):
                 premium_label = (
                     "Fable"
                     if current_routing.used_fable
+                    else "Neon"
+                    if current_routing.used_neon
                     else "Opus"
+                )
+                failed_model_id = current_routing.model.id
+                if current_routing.used_neon:
+                    model_router.disable_neon_runtime()
+                else:
+                    model_router.disable_premium_runtime()
+                current_routing = _route_for_task(
+                    model_router, task_id, escalated_tier_by_task
                 )
                 log.log_warning(
                     f"{premium_label} agent run failed (billing or credits); "
-                    "retrying implementation with Composer",
+                    f"retrying implementation with {current_routing.model.id}",
                     cycle_number=cycle_number,
-                    attempt=attempt,
+                    attempt=opus_attempt,
                     task_id=task_id,
-                    failed_model_id=current_routing.model.id,
+                    failed_model_id=failed_model_id,
+                    fallback_model_id=current_routing.model.id,
                     error=str(impl_exc),
                     result_detail=impl_exc.result_detail,
                     agent_id=impl_exc.agent_id,
                     run_id=impl_exc.run_id,
                 )
-                model_router.disable_premium_runtime()
-                current_routing = model_router.route(task_id)
                 _record_runtime_fact(
                     config,
                     task_id=task_id,
                     text=(
-                        f"Task {task_id}: {premium_label} ({routing.model.id}) was unavailable "
-                        f"(billing/credits); cyclopsctl fell back to {current_routing.model.id}. "
-                        "Expect Composer-class output on high-complexity tasks until credits "
-                        "are restored."
+                        f"Task {task_id}: {premium_label} ({failed_model_id}) was unavailable "
+                        f"(billing/credits); cyclopsctl fell back to {current_routing.model.id} "
+                        "for high-complexity tasks until credits are restored."
                     ),
                     extra_tags=("routing",),
                 )
+                continue
+            if (
+                should_retry_with_fallback_model(impl_exc)
+                and fallback_switches < _CROSS_PROVIDER_FALLBACK_MAX_SWITCHES
+            ):
+                refused_model_id = current_routing.model.id
+                tried_models.add(refused_model_id)
+                next_model = model_router.next_fallback_model(
+                    refused_model_id,
+                    excluded_model_ids=tried_models,
+                )
+                if next_model is None:
+                    raise impl_exc
+                log.log_warning(
+                    "Provider refused implementation content; switching to a "
+                    "cross-provider fallback model",
+                    cycle_number=cycle_number,
+                    task_id=task_id,
+                    refused_model_id=refused_model_id,
+                    fallback_model_id=next_model.id,
+                    bridge_error_code=impl_exc.bridge_error_code,
+                )
+                _record_runtime_fact(
+                    config,
+                    task_id=task_id,
+                    text=(
+                        f"Task {task_id}: {refused_model_id} refused the implementation "
+                        f"request; cyclopsctl retried on {next_model.id}."
+                    ),
+                    extra_tags=("routing",),
+                )
+                if worktree_changed_since(config.project_root, worktree_at_impl_start):
+                    partial_note = _PARTIAL_WORK_FALLBACK_RESUME_NOTE.format(
+                        failed_model_id=refused_model_id,
+                    )
+                    active_resume_note = (
+                        f"{partial_note}\n\n{active_resume_note}"
+                        if active_resume_note
+                        else partial_note
+                    )
+                current_routing = replace(current_routing, model=next_model)
+                fallback_switches += 1
                 continue
             raise impl_exc
 
         assert impl is not None
         return session, impl, current_routing
-
-    raise RuntimeError("implementation retry loop exited without result or re-raise")
 
 
 def _record_runtime_fact(
@@ -521,6 +1074,53 @@ def _record_runtime_fact(
         source_task=task_id,
         extra_tags=extra_tags,
     )
+
+
+def _route_for_task(
+    model_router: ModelRouter,
+    task_id: int,
+    escalated_tier_by_task: Mapping[int, ModelTier] | None,
+) -> RoutingDecision:
+    min_tier = escalated_tier_by_task.get(task_id) if escalated_tier_by_task else None
+    return model_router.route(task_id, min_tier=min_tier)
+
+
+def _escalate_task_tier(
+    task_id: int,
+    *,
+    current_tier: ModelTier | None,
+    escalated_tiers: dict[int, ModelTier],
+    config: CyclopsctlConfig,
+    log: CycleLogger,
+    reason: str,
+    cycle_number: int,
+) -> ModelTier | None:
+    if config.routing is not None and not config.routing.escalate_on_failure:
+        return None
+    base = max_model_tier(current_tier or "low", escalated_tiers.get(task_id))
+    assert base is not None
+    promoted = next_higher_tier(base)
+    if promoted is None:
+        return None
+    escalated_tiers[task_id] = promoted
+    log.log_warning(
+        f"Task {task_id}: escalating model tier from {base} to {promoted} ({reason})",
+        cycle_number=cycle_number,
+        task_id=task_id,
+        previous_tier=base,
+        escalated_tier=promoted,
+        reason=reason,
+    )
+    _record_runtime_fact(
+        config,
+        task_id=task_id,
+        text=(
+            f"Task {task_id}: cyclopsctl escalated the model tier from {base} to "
+            f"{promoted} ({reason})."
+        ),
+        extra_tags=("routing",),
+    )
+    return promoted
 
 
 def _annotate_work_in_progress(
@@ -586,6 +1186,45 @@ def _record_agent_failure_fact(
         )
 
 
+def _memory_nudge_threshold_met(
+    config: CyclopsctlConfig,
+    *,
+    complexity_score: int | None,
+    model_tier: str | None = None,
+) -> bool:
+    """True when the task is complex enough to warrant a same-agent fact nudge."""
+    explicit_model_tier = model_tier is not None
+    effective_tier: ModelTier | None = None
+    if model_tier is not None:
+        try:
+            effective_tier = normalize_model_tier(model_tier, label="model_tier")
+        except ValueError:
+            effective_tier = None
+    if effective_tier is None and complexity_score is not None:
+        effective_tier = legacy_score_to_tier(complexity_score)
+
+    min_tier = normalize_model_tier(
+        config.memory.nudge_min_tier,
+        label="memory.nudge_min_tier",
+    )
+
+    if effective_tier is not None and (
+        config.memory.nudge_min_complexity == DEFAULT_MEMORY_NUDGE_MIN_COMPLEXITY
+        or explicit_model_tier
+    ):
+        return _TIER_RANK[effective_tier] >= _TIER_RANK[min_tier]
+
+    if (
+        complexity_score is not None
+        and config.memory.nudge_min_complexity != DEFAULT_MEMORY_NUDGE_MIN_COMPLEXITY
+    ):
+        return complexity_score >= config.memory.nudge_min_complexity
+
+    if effective_tier is not None:
+        return _TIER_RANK[effective_tier] >= _TIER_RANK[min_tier]
+    return False
+
+
 def _maybe_nudge_for_facts(
     config: CyclopsctlConfig,
     *,
@@ -593,19 +1232,24 @@ def _maybe_nudge_for_facts(
     cycle_number: int,
     task: NextTaskResult,
     complexity_score: int | None,
+    model_tier: str | None = None,
     pre_facts: FactsSnapshot,
     log: CycleLogger,
 ) -> None:
     """Ask the same agent for facts when the update phase stored none.
 
-    Only for tasks at or above ``memory.nudge_min_complexity``; trivial tasks
-    rarely teach anything durable and the extra send is not worth it.
+    Uses ``memory.nudge_min_tier`` when tier routing is available; falls back to
+    ``memory.nudge_min_complexity`` only when the operator customized that threshold.
     """
     if not config.memory.nudge:
         return
-    score = complexity_score if complexity_score is not None else task.complexity
-    if score is None or score < config.memory.nudge_min_complexity:
+    if not _memory_nudge_threshold_met(
+        config,
+        complexity_score=complexity_score,
+        model_tier=model_tier,
+    ):
         return
+    score = complexity_score if complexity_score is not None else task.complexity
     from cyclopsctl.memory import facts_grew, render_fact_nudge_prompt
 
     if facts_grew(pre_facts):
@@ -642,280 +1286,261 @@ def _maybe_nudge_for_facts(
     )
 
 
-def _resolve_verification_command(config: CyclopsctlConfig) -> str | None:
-    """``[verification] command`` or the handover's ``## Verification`` block."""
-    if config.verification.command:
-        return config.verification.command
-    from cyclopsctl.bootstrap import _verification_command_from_existing_handover
+def _build_cycle_health_sample(
+    *,
+    cycle_number: int,
+    task_id: int,
+    capture: _OrchestratorVerificationCapture,
+    commit_skipped_red: bool,
+) -> Any | None:
+    if not capture.active or capture.final_result is None:
+        return None
+    from cyclopsctl.maintenance import CycleVerificationSample, parse_verification_metrics
 
-    return _verification_command_from_existing_handover(config.current_handover)
+    result = capture.final_result
+    metrics = parse_verification_metrics(_verification_metrics_text(result))
+    return CycleVerificationSample(
+        cycle_number=cycle_number,
+        task_id=task_id,
+        passed=result.passed,
+        timed_out=result.timed_out,
+        initial_duration_seconds=capture.initial_duration_seconds,
+        suite_runs=capture.suite_runs,
+        flake_recovered=capture.flake_recovered,
+        commit_skipped_red=commit_skipped_red,
+        metrics=metrics,
+        log_path=result.log_path,
+    )
 
 
-def _run_orchestrator_verification(
+def _with_health_sample(
+    outcome: CycleOutcome,
+    sample: Any | None,
+) -> CycleOutcome:
+    if sample is None:
+        return outcome
+    return replace(outcome, health_sample=sample)
+
+
+def _should_record_cycle_health_sample(
+    config: CyclopsctlConfig,
+    outcome: CycleOutcome,
+) -> bool:
+    if config.dry_run or outcome.model_id == CLOUD_CYCLE_MODEL_ID:
+        return False
+    if outcome.verification_result in {
+        "reopened",
+        _ITERATION_ATTEMPT_VERIFICATION_LABEL,
+    }:
+        return False
+    return outcome.health_sample is not None
+
+
+def _finish_iteration_attempt_cycle(
     config: CyclopsctlConfig,
     *,
+    selected_task: NextTaskResult,
     session: CycleSession,
-    task: NextTaskResult,
-    cycle_number: int,
     impl: SendRunResult,
+    routing: RoutingDecision,
+    started_at: datetime,
+    cycle_number: int,
+    handover_relaxed: bool,
+    git_start_head: str | None,
+    iteration_state: dict[str, Any] | None,
+    get_task_by_id_fn: GetTaskByIdFn,
+    raw_get_next_task: GetNextTaskFn,
+    resume_exclude: set[int],
+    list_pending_fn: ListPendingTasksFn | None,
     log: CycleLogger,
-    interrupt: RunInterruptController | None,
     state_tracker: RunStateTracker | None,
-) -> VerificationResult | None:
-    """Run the project's full verification once, after implementation.
+    interrupt: RunInterruptController | None,
+) -> CycleOutcome:
+    """After attempt implementation: mark done, advance iteration, skip verify/update/commit."""
+    from cyclopsctl.memory import capture_facts_snapshot, facts_path, verify_facts_after_update
 
-    Returns ``None`` when verification is not owned by the orchestrator or not
-    due this cycle. A finished non-zero exit is repeated once (flake log)
-    before any fix agent; timeout, interrupt, and launch failure are not.
-    On a failure that remains, the same agent gets up to
-    ``[verification] max_fix_attempts`` targeted fix follow-ups; a suite that
-    is still red afterwards either stops the run (``on_failure = "stop"``) or
-    is recorded as a runtime fact and the cycle continues. The re-run after a
-    fix attempt is not flake-retried. ``run_by`` ``agent`` and ``off`` never
-    reach this path (``due`` is false).
+    _reconcile_task_status_after_update(
+        config,
+        task=selected_task,
+        get_task_by_id_fn=get_task_by_id_fn,
+        log=log,
+        cycle_number=cycle_number,
+    )
 
-    A fix follow-up whose agent run fails (bridge stream drop, budget breach,
-    backend refusal) is absorbed the same way as a fix that did not help: the
-    suite is re-run and ``on_failure`` decides. Only an operator interrupt
-    propagates. The implementation itself is already finished on disk, so an
-    ``AgentRunError`` here must never end the run with exit code 2.
-    """
-    verification = config.verification
-    if not verification.due(cycle_number):
-        return None
-    command = _resolve_verification_command(config)
-    if not command:
+    pre_handover = capture_pre_update_snapshot(
+        config.current_handover,
+        allow_missing=handover_relaxed,
+    )
+    pre_ai_context = capture_ai_context_snapshot(
+        config.ai_context,
+        allow_missing=not config.require_ai_context,
+    )
+    pre_facts = capture_facts_snapshot(facts_path(config.project_root))
+    log.log_handover_snapshot(
+        cycle_number=cycle_number,
+        total_cycles=config.cycles,
+        label="before",
+        path=pre_handover.snapshot.path,
+        task_id=pre_handover.snapshot.task_id,
+        content_hash=pre_handover.snapshot.content_hash,
+        missing=pre_handover.snapshot.missing,
+        captured_at=pre_handover.captured_at,
+    )
+
+    _raise_if_interrupted(
+        interrupt,
+        cycle_number=cycle_number,
+        phase="snapshot",
+        agent_id=impl.agent_id,
+        run_id=impl.run_id,
+    )
+
+    write_exclude = set(resume_exclude)
+    write_exclude.add(selected_task.numeric_id)
+    iteration_finished = _advance_after_attempt_success(
+        config,
+        task=selected_task,
+        iteration_state=iteration_state,
+        log=log,
+        cycle_number=cycle_number,
+    )
+    if iteration_finished:
+        written_task_id = 0
         log.log_warning(
-            "Verification is owned by cyclopsctl but no command is configured; skipping "
-            "(set [verification] command or a ## Verification block in the handover)",
+            "Wrote iteration finish handover",
             cycle_number=cycle_number,
+            next_task_id=0,
+            handover_path=config.current_handover,
         )
-        return None
+    else:
+        _handover_text, written_task_id = _write_task_handover(
+            config,
+            get_next_task_fn=raw_get_next_task,
+            exclude_task_ids=write_exclude or None,
+        )
+        log.log_warning(
+            "Wrote next handover from tasks next",
+            cycle_number=cycle_number,
+            next_task_id=written_task_id,
+            handover_path=config.current_handover,
+        )
+    if written_task_id is None and list_pending_fn is not None:
+        from cyclopsctl.phases.selection import load_phase_queue_hold
 
-    def _persist(event: str) -> None:
-        if state_tracker is None:
-            return
+        if (
+            load_phase_queue_hold(config.project_root, config.tag) is None
+            and not _exclude_holds_pending_cloud_task(config, write_exclude)
+        ):
+            _raise_if_queue_blocked(
+                config,
+                lookup=NextTaskLookup.empty(tag=config.tag),
+                resume_exclude=write_exclude,
+                raw_list_pending=list_pending_fn,
+            )
+
+    after = read_post_update_snapshot(config.current_handover)
+    log.log_handover_snapshot(
+        cycle_number=cycle_number,
+        total_cycles=config.cycles,
+        label="after",
+        path=after.path,
+        task_id=after.task_id,
+        content_hash=after.content_hash,
+        missing=after.missing,
+    )
+
+    verify_handover_advanced(
+        pre_handover,
+        after,
+        project_root=config.project_root,
+        tag=config.tag,
+        get_next_task_fn=raw_get_next_task,
+    )
+    ai_context_result = verify_ai_context_after_update(
+        pre_ai_context,
+        require_ai_context=config.require_ai_context,
+    )
+    for warning in ai_context_result.warnings:
+        log.log_warning(
+            warning,
+            cycle_number=cycle_number,
+            ai_context_path=config.ai_context,
+        )
+    verify_facts_after_update(pre_facts)
+    log.log_verification_result(
+        cycle_number=cycle_number,
+        total_cycles=config.cycles,
+        result="passed",
+        before_task_id=pre_handover.snapshot.task_id,
+        after_task_id=after.task_id,
+        before_hash=pre_handover.snapshot.content_hash,
+        after_hash=after.content_hash,
+    )
+    if state_tracker is not None:
         state_tracker.persist(
             cycle_number=cycle_number,
             total_cycles=config.cycles,
-            phase="verify",
-            last_event=event,
-            task_id=task.numeric_id,
-            task_title=task.title,
+            phase="complete",
+            last_event="iteration attempt finished",
+            task_id=selected_task.numeric_id,
+            task_title=selected_task.title,
             agent_id=impl.agent_id,
             run_id=impl.run_id,
         )
 
-    def _stop_requested() -> bool:
-        return interrupt is not None and interrupt.stop_requested
-
-    def _run(attempt: int, *, log_path: Path | None = None) -> VerificationResult:
-        # A retried cycle must not overwrite the previous attempt's log: the
-        # first run's output is exactly what explains why the retry happened.
-        if log_path is None:
-            log_path = unique_verification_log_path(
-                config.project_root, cycle_number, attempt=attempt
-            )
-        _persist("verification running" if attempt == 0 else f"verification re-run {attempt}")
-        log.log_suite_start(
-            cycle_number=cycle_number,
-            command=command,
-            attempt=attempt,
-            log_path=log_path,
-            timeout_minutes=verification.timeout_minutes,
+    completed_at = datetime.now(timezone.utc)
+    git_diff_summary = None
+    if config.git_summary:
+        git_diff_summary = capture_cycle_git_diff_summary(
+            config.project_root,
+            git_start_head,
         )
-        started = time.monotonic()
-        result = run_verification_command(
-            command,
-            project_root=config.project_root,
-            log_path=log_path,
-            timeout_seconds=verification.timeout_seconds,
-            max_memory_bytes=config.resources.max_memory_bytes,
-            max_process_memory_bytes=config.resources.max_process_memory_bytes,
-            stop_requested=_stop_requested,
-        )
-        _raise_if_interrupted(
-            interrupt,
-            cycle_number=cycle_number,
-            phase="verify",
-            agent_id=impl.agent_id,
-            run_id=impl.run_id,
-        )
-        log.log_suite_result(
-            cycle_number=cycle_number,
-            attempt=attempt,
-            passed=result.passed,
-            detail=result.describe(),
-            log_path=result.log_path or log_path,
-            elapsed_seconds=time.monotonic() - started,
-        )
-        return result
-
-    def _flake_log_path() -> Path:
-        """``verify-cycle-<N>-flake.log``, or ``-r2``/``-r3`` when that name exists.
-
-        Same collision suffix as :func:`unique_verification_log_path`.
-        """
-        base = (
-            config.project_root
-            / ".cyclopsctl"
-            / "logs"
-            / f"verify-cycle-{cycle_number}-flake.log"
-        )
-        if not base.exists():
-            return base
-        for retry in range(2, 101):
-            candidate = base.with_name(f"{base.stem}-r{retry}{base.suffix}")
-            if not candidate.exists():
-                return candidate
-        return base
-
-    result = _run(0)
-    if result.passed:
-        _persist("verification passed")
-        return result
-
-    # Flags win over the exit code: a timed-out process can also be non-zero.
-    # Only a finished ordinary failure is worth one immediate repeat.
-    ordinary_failure = (
-        not result.timed_out
-        and not result.interrupted
-        and result.launch_error is None
-        and result.exit_code not in (0, None)
-    )
-    if ordinary_failure:
-        # attempt=1 labels the dashboard step "re-run #1" (the one repeat).
-        # The log name is ``-flake``, not ``-fixN``, so it is not a fix attempt.
-        result = _run(1, log_path=_flake_log_path())
-        if result.passed:
-            _persist("verification passed")
-            _record_runtime_fact(
-                config,
-                task_id=task.numeric_id,
-                text=(
-                    f"Task {task.numeric_id}: verification failed once and passed on an "
-                    "immediate rerun with no agent fix."
-                ),
-                extra_tags=("verification", "flaky"),
-            )
-            return result
-
-    max_fix = verification.max_fix_attempts
-    for attempt in range(1, max_fix + 1):
-        _persist(f"verification fix attempt {attempt}/{max_fix}")
-        prompt = build_verification_fix_prompt(
-            result,
-            task_id=task.numeric_id,
-            attempt=attempt,
-            max_attempts=max_fix,
-        )
-        if interrupt is not None:
-            interrupt.set_active_session(session)
-        try:
-            fix = session.run_verify_fix(
-                _agent_prompt(config, prompt, attach_ai_context=False),
-            )
-        except AgentRunError as fix_exc:
-            if fix_exc.interrupted:
-                raise
-            # The implementation is finished and on disk; only the optional
-            # fix round died (bridge stream drop, budget, backend refusal).
-            # Ending the whole run here would discard a completed task over a
-            # best-effort follow-up, so treat it like a fix that did not help:
-            # re-run the suite to see what state the agent left, then apply
-            # [verification] on_failure as usual.
-            fix = SendRunResult(
-                agent_id=fix_exc.agent_id or impl.agent_id,
-                run_id=fix_exc.run_id or "",
-                status="cancelled" if fix_exc.budget_exceeded else "error",
-                result=fix_exc.result_detail or "",
-            )
-            reason = _describe_verify_fix_failure(fix_exc)
-            log.log_warning(
-                "Verification fix agent run failed; cyclopsctl keeps the cycle going "
-                "and re-runs the suite to record the state the agent left behind.",
-                cycle_number=cycle_number,
-                task_id=task.numeric_id,
-                attempt=attempt,
-                max_attempts=max_fix,
-                reason=reason,
-                agent_id=fix_exc.agent_id,
-                run_id=fix_exc.run_id,
-                same_agent_continued=fix_exc.same_agent_continued,
-                instant_retries=fix_exc.instant_retries,
-            )
-            _record_runtime_fact(
-                config,
-                task_id=task.numeric_id,
-                text=(
-                    f"Task {task.numeric_id}: the verification-fix agent run failed "
-                    f"({reason}) in fix attempt {attempt}/{max_fix}; cyclopsctl "
-                    "continued the cycle. Long fix rounds that re-run the full suite "
-                    "are the usual cause; keep fix tests targeted."
-                ),
-                extra_tags=("verification", "drop"),
-            )
-        finally:
-            if interrupt is not None:
-                interrupt.set_active_session(None)
-        log.log_run_complete(
-            cycle_number=cycle_number,
-            total_cycles=config.cycles,
-            phase="verify-fix",
-            agent_id=fix.agent_id,
-            run_id=fix.run_id,
-            status=fix.status,
-        )
-        _raise_if_interrupted(
-            interrupt,
-            cycle_number=cycle_number,
-            phase="verify-fix",
-            agent_id=fix.agent_id,
-            run_id=fix.run_id,
-        )
-        result = _run(attempt)
-        if result.passed:
-            _persist("verification passed after fix")
-            _record_runtime_fact(
-                config,
-                task_id=task.numeric_id,
-                text=(
-                    f"Task {task.numeric_id}: cyclopsctl's verification run failed once and "
-                    f"passed after {attempt} fix attempt(s). Run the targeted tests for the "
-                    "files you touch before finishing so the fix round is not needed."
-                ),
-                extra_tags=("verification",),
-            )
-            return result
-
-    _persist("verification still failing")
-    _record_runtime_fact(
-        config,
-        task_id=task.numeric_id,
-        text=(
-            f"Task {task.numeric_id}: cyclopsctl's verification ({result.describe()}) was "
-            f"still failing after {max_fix} fix attempt(s); log: {result.log_path}. "
-            "The next task should start by checking whether these failures persist."
-        ),
-        extra_tags=("verification", "failing"),
-    )
-    if verification.stop_on_failure:
-        raise VerificationFailedError(
-            f"Verification failed for task {task.numeric_id} in cycle {cycle_number}: "
-            f"{result.describe()}. Log: {result.log_path}. "
-            "([verification] on_failure = \"stop\")",
-            cycle_number=cycle_number,
-            task_id=task.numeric_id,
-            log_path=result.log_path,
-        )
-    log.log_warning(
-        "Verification still failing; continuing the cycle ([verification] on_failure = "
-        "\"continue\"). The failure is recorded as a runtime fact.",
+    record = CycleLogRecord(
         cycle_number=cycle_number,
-        detail=result.describe(),
-        log_path=str(result.log_path) if result.log_path else None,
+        total_cycles=config.cycles,
+        next_task_id=selected_task.numeric_id,
+        next_task_title=selected_task.title,
+        model_id=format_model_display_name(routing.model),
+        agent_id=impl.agent_id,
+        impl_run_id=impl.run_id,
+        impl_status=impl.status,
+        update_run_id="",
+        update_status=_ITERATION_ATTEMPT_VERIFICATION_LABEL,
+        handover_before_task_id=pre_handover.snapshot.task_id,
+        handover_after_task_id=after.task_id,
+        handover_before_hash=pre_handover.snapshot.content_hash,
+        handover_after_hash=after.content_hash,
+        verification_result=_ITERATION_ATTEMPT_VERIFICATION_LABEL,
+        started_at=started_at,
+        completed_at=completed_at,
+        git_diff_summary=git_diff_summary,
     )
-    return result
+    log.log_cycle(record)
+    if config.export_transcript_dir is not None:
+        write_transcript_sidecar(
+            config.export_transcript_dir,
+            cycle_number=cycle_number,
+            task_id=selected_task.numeric_id,
+            agent_id=impl.agent_id,
+            run_id=impl.run_id,
+            model=routing.model.id,
+            status="passed",
+        )
+
+    duration_seconds = max(0.0, (completed_at - started_at).total_seconds())
+
+    return CycleOutcome(
+        cycle_number=cycle_number,
+        task_id=selected_task.numeric_id,
+        task_title=selected_task.title,
+        model_id=format_model_display_name(routing.model),
+        agent_id=impl.agent_id,
+        impl_run_id=impl.run_id,
+        update_run_id="",
+        verification_result=_ITERATION_ATTEMPT_VERIFICATION_LABEL,
+        duration_seconds=duration_seconds,
+        git_diff_summary=git_diff_summary,
+    )
 
 
 def _run_single_cycle(
@@ -936,9 +1561,21 @@ def _run_single_cycle(
     exclude_task_ids: set[int] | None = None,
     list_pending_fn: ListPendingTasksFn | None = None,
     resume_note: str | None = None,
+    iteration_state: dict[str, Any] | None = None,
+    uncommitted_completions: set[int] | None = None,
+    excluded_models: set[str] | None = None,
+    fallback_resume_note: str | None = None,
+    verification_baseline: dict[str, str | None] | None = None,
+    known_baseline_failures: set[str] | None = None,
+    escalated_tier_by_task: dict[int, ModelTier] | None = None,
+    verification_tier_state: dict[str, int] | None = None,
+    run_start_porcelain: str = "",
+    consecutive_restored_paths: dict[str, int] | None = None,
+    cycle_restored_paths: set[str] | None = None,
 ) -> CycleOutcome:
     """Execute one implement → update → verify cycle."""
     started_at = datetime.now(timezone.utc)
+    verification_capture = _OrchestratorVerificationCapture()
 
     if not lookup.found or lookup.task is None:
         raise RuntimeError("empty queue should be handled before _run_single_cycle")
@@ -948,7 +1585,10 @@ def _run_single_cycle(
 
     selected_task = lookup.task
     assert selected_task is not None
-    routing: RoutingDecision = model_router.route(selected_task.numeric_id)
+    task_attempt = _task_attempt_number(config, selected_task.numeric_id)
+    routing = _route_for_task(
+        model_router, selected_task.numeric_id, escalated_tier_by_task
+    )
 
     bootstrap_cycle_one = _is_bootstrap_cycle_one(
         cycle_index,
@@ -1045,6 +1685,7 @@ def _run_single_cycle(
             project_root=alignment.project_root,
         )
 
+    _refresh_attached_topics_before_snapshot(config, selected_task)
     handover_at_start = capture_pre_update_snapshot(
         config.current_handover,
         allow_missing=handover_relaxed,
@@ -1059,7 +1700,7 @@ def _run_single_cycle(
         total_cycles=config.cycles,
         next_task_id=selected_task.numeric_id,
         next_task_title=selected_task.title,
-        model_id=routing.model.id,
+        model_id=format_model_display_name(routing.model),
         handover_task_id=handover_at_start.snapshot.task_id,
         timestamp=started_at,
         queue_snapshot=queue_snapshot,
@@ -1078,7 +1719,7 @@ def _run_single_cycle(
             total_cycles=config.cycles,
             next_task_id=selected_task.numeric_id,
             next_task_title=selected_task.title,
-            model_id=routing.model.id,
+            model_id=format_model_display_name(routing.model),
             handover_task_id=handover_at_start.snapshot.task_id,
             aligned=aligned,
             timestamp=started_at,
@@ -1103,7 +1744,7 @@ def _run_single_cycle(
             total_cycles=config.cycles,
             next_task_id=selected_task.numeric_id,
             next_task_title=selected_task.title,
-            model_id=routing.model.id,
+            model_id=format_model_display_name(routing.model),
             agent_id="",
             impl_run_id="",
             impl_status="dry-run",
@@ -1123,7 +1764,7 @@ def _run_single_cycle(
             cycle_number=cycle_number,
             task_id=selected_task.numeric_id,
             task_title=selected_task.title,
-            model_id=routing.model.id,
+            model_id=format_model_display_name(routing.model),
             agent_id="",
             impl_run_id="",
             update_run_id="",
@@ -1152,12 +1793,13 @@ def _run_single_cycle(
         log=log,
         cycle_number=cycle_number,
     )
-    _ensure_commit_baseline_before_implementation(
-        config,
-        task=selected_task,
-        log=log,
-        cycle_number=cycle_number,
-    )
+    if task_attempt is None:
+        _ensure_commit_baseline_before_implementation(
+            config,
+            task=selected_task,
+            log=log,
+            cycle_number=cycle_number,
+        )
 
     try:
         session, impl, routing = _run_implementation_phase(
@@ -1173,6 +1815,10 @@ def _run_single_cycle(
             log=log,
             interrupt=interrupt,
             resume_note=resume_note,
+            excluded_models=excluded_models,
+            fallback_resume_note=fallback_resume_note,
+            task_attempt=task_attempt,
+            escalated_tier_by_task=escalated_tier_by_task,
         )
     except AgentRunError as exc:
         _annotate_work_in_progress(config, exc=exc, start=worktree_at_start, log=log)
@@ -1247,6 +1893,32 @@ def _run_single_cycle(
                 agent_id=impl.agent_id,
                 run_id=impl.run_id,
             )
+        delete_reopen_note(
+            config.project_root,
+            _resolve_active_tag(config),
+            selected_task.numeric_id,
+        )
+
+        if task_attempt is not None:
+            return _finish_iteration_attempt_cycle(
+                config,
+                selected_task=selected_task,
+                session=session,
+                impl=impl,
+                routing=routing,
+                started_at=started_at,
+                cycle_number=cycle_number,
+                handover_relaxed=handover_relaxed,
+                git_start_head=git_start_head,
+                iteration_state=iteration_state,
+                get_task_by_id_fn=get_task_by_id_fn,
+                raw_get_next_task=raw_get_next_task,
+                resume_exclude=resume_exclude,
+                list_pending_fn=list_pending_fn,
+                log=log,
+                state_tracker=state_tracker,
+                interrupt=interrupt,
+            )
 
         repair_action = _repair_path_breach_or_abort(
             config,
@@ -1258,6 +1930,12 @@ def _run_single_cycle(
             allow_repair=True,
             raw_get_next_task=raw_get_next_task,
             resume_exclude=resume_exclude,
+            uncommitted_completions=uncommitted_completions,
+            model_router=model_router,
+            escalated_tier_by_task=escalated_tier_by_task,
+            run_start_porcelain=run_start_porcelain,
+            consecutive_restored_paths=consecutive_restored_paths,
+            cycle_restored_paths=cycle_restored_paths,
         )
         if repair_action == "repaired":
             repaired_guard = guard_handover_files_after_implementation(
@@ -1282,13 +1960,14 @@ def _run_single_cycle(
                 cycle_number=cycle_number,
                 task_id=selected_task.numeric_id,
                 task_title=selected_task.title,
-                model_id=routing.model.id,
+                model_id=format_model_display_name(routing.model),
                 agent_id=impl.agent_id,
                 impl_run_id=impl.run_id,
                 update_run_id="",
                 verification_result="reopened",
                 duration_seconds=max(0.0, (completed_at - started_at).total_seconds()),
             )
+        verify_fix_allowed_paths: list[str] = []
         verification_result = _run_orchestrator_verification(
             config,
             session=session,
@@ -1298,6 +1977,11 @@ def _run_single_cycle(
             log=log,
             interrupt=interrupt,
             state_tracker=state_tracker,
+            verification_baseline=verification_baseline,
+            known_baseline_failures=known_baseline_failures,
+            verify_fix_allowed_paths=verify_fix_allowed_paths,
+            verification_capture=verification_capture,
+            verification_tier_state=verification_tier_state,
         )
 
         pre_handover = capture_pre_update_snapshot(
@@ -1333,7 +2017,10 @@ def _run_single_cycle(
         if interrupt is not None:
             interrupt.set_active_session(session)
         try:
-            update_body = config.update_handover_text()
+            update_body = compose_update_phase_message(
+                config.update_handover_text(),
+                _stored_topic_ids(config, selected_task),
+            )
             log.log_warning(
                 "Sending update phase prompt",
                 cycle_number=cycle_number,
@@ -1401,6 +2088,7 @@ def _run_single_cycle(
                     text=fact_text,
                     extra_tags=fact_tags,
                 )
+            _refresh_topic_index(config)
             _raise_if_interrupted(
                 interrupt,
                 cycle_number=cycle_number,
@@ -1415,6 +2103,7 @@ def _run_single_cycle(
                     cycle_number=cycle_number,
                     task=selected_task,
                     complexity_score=routing.complexity_score,
+                    model_tier=routing.model_tier,
                     pre_facts=pre_facts,
                     log=log,
                 )
@@ -1454,7 +2143,7 @@ def _run_single_cycle(
                 run_id=update.run_id,
             )
 
-        _repair_path_breach_or_abort(
+        repair_action = _repair_path_breach_or_abort(
             config,
             task=selected_task,
             session=session,
@@ -1464,15 +2153,42 @@ def _run_single_cycle(
             allow_repair=False,
             raw_get_next_task=raw_get_next_task,
             resume_exclude=resume_exclude,
+            uncommitted_completions=uncommitted_completions,
+            extra_allowed_paths=verify_fix_allowed_paths,
+            model_router=model_router,
+            escalated_tier_by_task=escalated_tier_by_task,
+            run_start_porcelain=run_start_porcelain,
+            consecutive_restored_paths=consecutive_restored_paths,
+            cycle_restored_paths=cycle_restored_paths,
         )
-        _commit_verified_local_task(
+        if repair_action == "reopened":
+            completed_at = datetime.now(timezone.utc)
+            return CycleOutcome(
+                cycle_number=cycle_number,
+                task_id=selected_task.numeric_id,
+                task_title=selected_task.title,
+                model_id=format_model_display_name(routing.model),
+                agent_id=impl.agent_id,
+                impl_run_id=impl.run_id,
+                update_run_id=update.run_id,
+                verification_result="reopened",
+                duration_seconds=max(0.0, (completed_at - started_at).total_seconds()),
+            )
+        committed = _commit_verified_local_task(
             config,
             task=selected_task,
             verification_result=verification_result,
             get_task_by_id_fn=get_task_by_id_fn,
             log=log,
             cycle_number=cycle_number,
+            extra_allowed_paths=verify_fix_allowed_paths,
+            run_start_porcelain=run_start_porcelain,
         )
+        if uncommitted_completions is not None:
+            if committed:
+                uncommitted_completions.discard(selected_task.numeric_id)
+            else:
+                uncommitted_completions.add(selected_task.numeric_id)
 
         _reconcile_task_status_after_update(
             config,
@@ -1482,31 +2198,37 @@ def _run_single_cycle(
             cycle_number=cycle_number,
         )
 
-        from cyclopsctl.bootstrap import write_next_handover
-        from cyclopsctl.prompt import HandoverTestBudget
-
         # The task that just finished is never a valid "next" task, even when
         # its status write failed or handover-only mode has no task store.
         write_exclude = set(resume_exclude)
         write_exclude.add(selected_task.numeric_id)
-        _handover_text, written_task_id = write_next_handover(
-            project_root=config.project_root,
-            current_handover=config.current_handover,
-            complexity_report=config.complexity_report,
-            tag=config.tag,
-            get_next_task_fn=raw_get_next_task,
-            show_task_fn=get_task_show_detail,
-            exclude_task_ids=write_exclude or None,
-            test_budget=HandoverTestBudget.from_configs(
-                config.budget, config.resources, config.verification
-            ),
-        )
-        log.log_warning(
-            "Wrote next handover from tasks next",
+        iteration_finished = _advance_after_attempt_success(
+            config,
+            task=selected_task,
+            iteration_state=iteration_state,
+            log=log,
             cycle_number=cycle_number,
-            next_task_id=written_task_id,
-            handover_path=config.current_handover,
         )
+        if iteration_finished:
+            written_task_id = 0
+            log.log_warning(
+                "Wrote iteration finish handover",
+                cycle_number=cycle_number,
+                next_task_id=0,
+                handover_path=config.current_handover,
+            )
+        else:
+            _handover_text, written_task_id = _write_task_handover(
+                config,
+                get_next_task_fn=raw_get_next_task,
+                exclude_task_ids=write_exclude or None,
+            )
+            log.log_warning(
+                "Wrote next handover from tasks next",
+                cycle_number=cycle_number,
+                next_task_id=written_task_id,
+                handover_path=config.current_handover,
+            )
         if written_task_id is None and list_pending_fn is not None:
             # ``# Task ID: 0`` is a finished queue only when no phase gate is
             # still holding work. Runnable pending tasks are still an error.
@@ -1603,7 +2325,7 @@ def _run_single_cycle(
         total_cycles=config.cycles,
         next_task_id=selected_task.numeric_id,
         next_task_title=selected_task.title,
-        model_id=routing.model.id,
+        model_id=format_model_display_name(routing.model),
         agent_id=impl.agent_id,
         impl_run_id=impl.run_id,
         impl_status=impl.status,
@@ -1631,18 +2353,32 @@ def _run_single_cycle(
         )
 
     duration_seconds = max(0.0, (completed_at - started_at).total_seconds())
-
-    return CycleOutcome(
+    commit_skipped_red = (
+        verification_result is not None
+        and not verification_result.passed
+        and not committed
+    )
+    health_sample = _build_cycle_health_sample(
         cycle_number=cycle_number,
         task_id=selected_task.numeric_id,
-        task_title=selected_task.title,
-        model_id=routing.model.id,
-        agent_id=impl.agent_id,
-        impl_run_id=impl.run_id,
-        update_run_id=update.run_id,
-        verification_result="passed",
-        duration_seconds=duration_seconds,
-        git_diff_summary=git_diff_summary,
+        capture=verification_capture,
+        commit_skipped_red=commit_skipped_red,
+    )
+
+    return _with_health_sample(
+        CycleOutcome(
+            cycle_number=cycle_number,
+            task_id=selected_task.numeric_id,
+            task_title=selected_task.title,
+            model_id=format_model_display_name(routing.model),
+            agent_id=impl.agent_id,
+            impl_run_id=impl.run_id,
+            update_run_id=update.run_id,
+            verification_result="passed",
+            duration_seconds=duration_seconds,
+            git_diff_summary=git_diff_summary,
+        ),
+        health_sample,
     )
 
 
@@ -1762,6 +2498,17 @@ def _run_cycle_with_retry(
     queue_snapshot: TaskQueueSnapshot,
     exclude_task_ids: set[int] | None = None,
     list_pending_fn: ListPendingTasksFn | None = None,
+    iteration_state: dict[str, Any] | None = None,
+    uncommitted_completions: set[int] | None = None,
+    excluded_models: set[str] | None = None,
+    fallback_resume_note: str | None = None,
+    verification_baseline: dict[str, str | None] | None = None,
+    known_baseline_failures: set[str] | None = None,
+    escalated_tier_by_task: dict[int, ModelTier] | None = None,
+    verification_tier_state: dict[str, int] | None = None,
+    run_start_porcelain: str = "",
+    consecutive_restored_paths: dict[str, int] | None = None,
+    cycle_restored_paths: set[str] | None = None,
 ) -> CycleOutcome:
     max_attempts = config.retry_max_attempts if config.retry_transient_enabled else 1
     bridge_deaths = 0
@@ -1785,6 +2532,17 @@ def _run_cycle_with_retry(
                 exclude_task_ids=exclude_task_ids,
                 list_pending_fn=list_pending_fn,
                 resume_note=resume_note,
+                iteration_state=iteration_state,
+                uncommitted_completions=uncommitted_completions,
+                excluded_models=excluded_models,
+                fallback_resume_note=fallback_resume_note,
+                verification_baseline=verification_baseline,
+                known_baseline_failures=known_baseline_failures,
+                escalated_tier_by_task=escalated_tier_by_task,
+                verification_tier_state=verification_tier_state,
+                run_start_porcelain=run_start_porcelain,
+                consecutive_restored_paths=consecutive_restored_paths,
+                cycle_restored_paths=cycle_restored_paths,
             )
         except AgentRunError as exc:
             if exc.interrupted or (interrupt is not None and interrupt.stop_requested):
@@ -2043,19 +2801,6 @@ def _describe_update_failure(exc: AgentRunError) -> str:
     return "run error with no SDK detail (infrastructure drop)"
 
 
-def _describe_verify_fix_failure(exc: AgentRunError) -> str:
-    """One-line reason for a verify-fix agent failure (log line and runtime fact)."""
-    if exc.budget_exceeded:
-        return exc.result_detail or "budget exceeded"
-    if exc.result_detail:
-        return f"run error: {exc.result_detail}"
-    if exc.bridge_error_code:
-        return f"run error: {exc.bridge_error_code}"
-    if exc.kind == RunFailureKind.STARTUP:
-        return f"send/wait failed: {exc}"
-    return "run error with no SDK detail (infrastructure drop)"
-
-
 def _record_protected_hashes_at_cycle_start(
     config: CyclopsctlConfig,
     *,
@@ -2115,405 +2860,6 @@ def _log_phase_files_guard(
     )
 
 
-def _local_commit_baseline(
-    config: CyclopsctlConfig,
-    task: NextTaskResult,
-) -> Path | None:
-    """Baseline file for a local cycle when per-task commits are on.
-
-    The directory tag is :func:`_resolve_active_tag` (explicit config tag,
-    otherwise the store's current tag). Cloud cycles never reach this helper.
-    Missing file means the project is not a git work tree (commit already
-    skipped at baseline time).
-    """
-    if config.dry_run or not config.git.commit_per_task:
-        return None
-    if _task_is_cloud(config, task):
-        return None
-    path = commit_baseline_path(
-        config.project_root,
-        _resolve_active_tag(config),
-        task.numeric_id,
-    )
-    if not path.is_file():
-        return None
-    return path
-
-
-def _task_paths_for_commit(
-    config: CyclopsctlConfig,
-    task: NextTaskResult,
-) -> list[str] | None:
-    return _effective_task_paths(config, task.numeric_id)
-
-
-def _effective_task_paths(
-    config: CyclopsctlConfig,
-    task_id: int,
-) -> list[str] | None:
-    """This task's own ``paths``.
-
-    Missing or empty ``paths`` stays missing or empty so the planner still
-    treats that as "stage every non-denied change". Done-dependency paths are
-    not added here; a breach on those files reopens the dependency instead.
-    """
-    record = _load_task_record(config, task_id)
-    if record is None:
-        return None
-    raw = record.get("paths")
-    if not isinstance(raw, list):
-        return None
-    return [str(item) for item in raw]
-
-
-def _plan_local_task_commit(
-    config: CyclopsctlConfig,
-    task: NextTaskResult,
-    baseline: Path,
-):
-    return plan_task_commit(
-        read_commit_baseline(baseline),
-        capture_porcelain(config.project_root),
-        _task_paths_for_commit(config, task),
-        task_id=task.numeric_id,
-        title=task.title,
-    )
-
-
-def _revert_done_to_in_progress(
-    config: CyclopsctlConfig,
-    *,
-    task: NextTaskResult,
-    get_task_by_id_fn: GetTaskByIdFn,
-) -> None:
-    """Put the task back to in-progress when a commit block follows a done mark."""
-    try:
-        lookup = get_task_by_id_fn(config.project_root, task.task_id, tag=config.tag)
-    except (TasksCliError, TaskStoreError):
-        return
-    if not lookup.found or lookup.task is None:
-        return
-    status = (lookup.task.status or "").strip()
-    if status != DONE_STATUS:
-        return
-    try:
-        set_task_status(config.project_root, task.task_id, IN_PROGRESS_STATUS, tag=config.tag)
-    except (TasksCliError, TaskStoreError):
-        return
-
-
-def _done_dependency_owners_for(
-    config: CyclopsctlConfig,
-    task_id: int,
-) -> dict[str, int]:
-    try:
-        from cyclopsctl.tasks.store import TaskStore, TaskStoreError
-
-        tasks = TaskStore(config.project_root).load_tag_tasks(_resolve_active_tag(config))
-    except (OSError, ValueError, TaskStoreError):
-        return {}
-    return done_dependency_owners(tasks, task_id)
-
-
-def _raise_path_breach(
-    config: CyclopsctlConfig,
-    *,
-    task: NextTaskResult,
-    breaches: tuple[str, ...],
-    get_task_by_id_fn: GetTaskByIdFn,
-) -> None:
-    print(str(PathBreachError(task.numeric_id, breaches)), file=sys.stderr)
-    _revert_done_to_in_progress(
-        config,
-        task=task,
-        get_task_by_id_fn=get_task_by_id_fn,
-    )
-    raise PathBreachError(task.numeric_id, breaches)
-
-
-def _reopen_breach_owners(
-    config: CyclopsctlConfig,
-    *,
-    task: NextTaskResult,
-    owned: dict[int, tuple[str, ...]],
-    log: CycleLogger,
-    cycle_number: int,
-    raw_get_next_task: GetNextTaskFn,
-    resume_exclude: set[int],
-) -> None:
-    """Set each owning task back to in-progress and point the handover at the lowest one."""
-    from cyclopsctl.bootstrap import write_next_handover
-    from cyclopsctl.prompt import HandoverTestBudget
-
-    tag = _resolve_active_tag(config)
-    current = capture_porcelain(config.project_root)
-    set_task_status(
-        config.project_root,
-        task.task_id,
-        "pending",
-        tag=config.tag,
-    )
-    for owner_id, paths in sorted(owned.items()):
-        set_task_status(
-            config.project_root,
-            str(owner_id),
-            IN_PROGRESS_STATUS,
-            tag=config.tag,
-        )
-        write_commit_baseline(
-            config.project_root,
-            tag,
-            owner_id,
-            porcelain_omitting(current, paths),
-        )
-    write_exclude = set(resume_exclude)
-    _handover_text, written_task_id = write_next_handover(
-        project_root=config.project_root,
-        current_handover=config.current_handover,
-        complexity_report=config.complexity_report,
-        tag=config.tag,
-        get_next_task_fn=raw_get_next_task,
-        show_task_fn=get_task_show_detail,
-        exclude_task_ids=write_exclude or None,
-        test_budget=HandoverTestBudget.from_configs(
-            config.budget, config.resources, config.verification
-        ),
-    )
-    owner_ids = ", ".join(str(owner_id) for owner_id in sorted(owned))
-    log.log_warning(
-        f"Task {task.numeric_id}: reopened task {owner_ids} to fix a path breach",
-        cycle_number=cycle_number,
-        task_id=task.numeric_id,
-        reopened_task_ids=owner_ids,
-        next_task_id=written_task_id,
-    )
-
-
-def _repair_path_breach_or_abort(
-    config: CyclopsctlConfig,
-    *,
-    task: NextTaskResult,
-    session: CycleSession,
-    log: CycleLogger,
-    cycle_number: int,
-    get_task_by_id_fn: GetTaskByIdFn,
-    allow_repair: bool,
-    raw_get_next_task: GetNextTaskFn,
-    resume_exclude: set[int],
-) -> str:
-    """Repair one breach, reopen the owning task, or abort.
-
-    Returns ``clear`` when nothing was outside the allowlist, ``repaired``
-    when the agent moved the extra paths back and the cycle can continue, or
-    ``reopened`` when a done dependency was put back in progress and this
-    cycle should stop before verification. A stray path that remains raises
-    :class:`PathBreachError`.
-    """
-    baseline = _local_commit_baseline(config, task)
-    if baseline is None:
-        return "clear"
-    plan = _plan_local_task_commit(config, task, baseline)
-    if not plan.breaches:
-        return "clear"
-    if not allow_repair:
-        _raise_path_breach(
-            config,
-            task=task,
-            breaches=plan.breaches,
-            get_task_by_id_fn=get_task_by_id_fn,
-        )
-    owners = _done_dependency_owners_for(config, task.numeric_id)
-    owned, other = split_breach_owners(plan.breaches, owners)
-    original = plan.breaches
-    tag = _resolve_active_tag(config) or "master"
-    if other:
-        listed = ", ".join(other)
-        log.log_warning(
-            f"Task {task.numeric_id}: asking the agent to move {listed} back into the task paths",
-            cycle_number=cycle_number,
-            task_id=task.numeric_id,
-        )
-        allowed = _task_paths_for_commit(config, task) or []
-        owned_paths = tuple(path for paths in owned.values() for path in paths)
-        prompt = render_path_repair_prompt(
-            task_id=task.numeric_id,
-            allowed_paths=allowed,
-            breach_paths=other,
-            owned_paths=owned_paths,
-        )
-        try:
-            session.run_verify_fix(_agent_prompt(config, prompt, attach_ai_context=False))
-        except AgentRunError:
-            append_path_repair_log(
-                config.project_root,
-                tag=tag,
-                task_id=task.numeric_id,
-                breach_paths=original,
-                action="aborted",
-                remaining_paths=original,
-            )
-            _raise_path_breach(
-                config,
-                task=task,
-                breaches=original,
-                get_task_by_id_fn=get_task_by_id_fn,
-            )
-        plan = _plan_local_task_commit(config, task, baseline)
-        owned, other = split_breach_owners(plan.breaches, owners)
-        if other:
-            append_path_repair_log(
-                config.project_root,
-                tag=tag,
-                task_id=task.numeric_id,
-                breach_paths=original,
-                action="aborted",
-                remaining_paths=plan.breaches,
-            )
-            _raise_path_breach(
-                config,
-                task=task,
-                breaches=plan.breaches,
-                get_task_by_id_fn=get_task_by_id_fn,
-            )
-    if owned:
-        _reopen_breach_owners(
-            config,
-            task=task,
-            owned=owned,
-            log=log,
-            cycle_number=cycle_number,
-            raw_get_next_task=raw_get_next_task,
-            resume_exclude=resume_exclude,
-        )
-        append_path_repair_log(
-            config.project_root,
-            tag=tag,
-            task_id=task.numeric_id,
-            breach_paths=original,
-            action="reopened",
-            reopened_task_ids=tuple(sorted(owned)),
-            remaining_paths=tuple(path for paths in owned.values() for path in paths),
-        )
-        return "reopened"
-    append_path_repair_log(
-        config.project_root,
-        tag=tag,
-        task_id=task.numeric_id,
-        breach_paths=original,
-        action="repaired",
-    )
-    return "repaired"
-
-
-def _commit_verified_local_task(
-    config: CyclopsctlConfig,
-    *,
-    task: NextTaskResult,
-    verification_result: VerificationResult | None,
-    get_task_by_id_fn: GetTaskByIdFn,
-    log: CycleLogger,
-    cycle_number: int,
-) -> None:
-    """Stage the planner's paths after a passed or skipped verification.
-
-    ``commit_per_task`` false, dry-run, and cloud tasks skip this step. A
-    non-repo (no baseline file) finishes without a commit. Missing
-    ``user.name`` / ``user.email`` and an empty stage list finish the task,
-    delete the baseline, and do not commit. A still-red suite (only reached
-    when ``on_failure`` is continue) does not commit, deletes the baseline,
-    and still finishes. A failed ``git commit`` leaves the task in-progress,
-    keeps the baseline, and does not advance the handover.
-    """
-    if config.dry_run or not config.git.commit_per_task or _task_is_cloud(config, task):
-        return
-    baseline = _local_commit_baseline(config, task)
-    if verification_result is not None and not verification_result.passed:
-        log.log_warning(
-            f"Task {task.numeric_id}: verification failed; not committing.",
-            cycle_number=cycle_number,
-            task_id=task.numeric_id,
-        )
-        if baseline is not None:
-            delete_commit_baseline(baseline)
-        return
-    if baseline is None:
-        return
-    if not git_author_ident_configured(config.project_root):
-        log.log_warning(
-            f"Task {task.numeric_id}: git has no user.name or user.email; not committing.",
-            cycle_number=cycle_number,
-            task_id=task.numeric_id,
-        )
-        delete_commit_baseline(baseline)
-        return
-    plan = _plan_local_task_commit(config, task, baseline)
-    if plan.breaches:
-        print(str(PathBreachError(task.numeric_id, plan.breaches)), file=sys.stderr)
-        _revert_done_to_in_progress(
-            config,
-            task=task,
-            get_task_by_id_fn=get_task_by_id_fn,
-        )
-        raise PathBreachError(task.numeric_id, plan.breaches)
-    if not plan.stage_paths:
-        log.log_warning(
-            f"Task {task.numeric_id}: no file changes to commit.",
-            cycle_number=cycle_number,
-            task_id=task.numeric_id,
-        )
-        delete_commit_baseline(baseline)
-        return
-    completed = commit_staged_plan(config.project_root, plan)
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
-        print(detail or f"Task {task.numeric_id}: git commit failed", file=sys.stderr)
-        _revert_done_to_in_progress(
-            config,
-            task=task,
-            get_task_by_id_fn=get_task_by_id_fn,
-        )
-        raise TaskCommitError(
-            detail or f"Task {task.numeric_id}: git commit failed"
-        )
-    delete_commit_baseline(baseline)
-    log.log_warning(
-        f"Task {task.numeric_id}: committed {len(plan.stage_paths)} path(s)",
-        cycle_number=cycle_number,
-        task_id=task.numeric_id,
-        subject=plan.subject,
-    )
-
-
-def _ensure_commit_baseline_before_implementation(
-    config: CyclopsctlConfig,
-    *,
-    task: NextTaskResult,
-    log: CycleLogger,
-    cycle_number: int,
-) -> None:
-    """Record porcelain before the implementation agent when missing (local cycles).
-
-    The baseline directory uses :func:`_resolve_active_tag`, so an unset config
-    tag follows the queue's current tag instead of always using ``master``.
-    """
-    if config.dry_run:
-        return
-
-    def _warn(message: str) -> None:
-        log.log_warning(
-            message,
-            cycle_number=cycle_number,
-            task_id=task.numeric_id,
-        )
-
-    ensure_commit_baseline(
-        config.project_root,
-        _resolve_active_tag(config),
-        task.numeric_id,
-        on_warning=_warn,
-    )
-
-
 def _recover_dirty_main_checkout(
     config: CyclopsctlConfig,
     *,
@@ -2523,6 +2869,8 @@ def _recover_dirty_main_checkout(
     make_session: Callable[..., CycleSession],
     log: CycleLogger,
     cycle_number: int,
+    completed_cycles: int = 0,
+    escalated_tier_by_task: Mapping[int, ModelTier] | None = None,
 ) -> None:
     """Ask one agent to clear dirt that blocks a parallel batch.
 
@@ -2543,7 +2891,7 @@ def _recover_dirty_main_checkout(
     )
     session = None
     try:
-        routing = model_router.route(task_ids[0])
+        routing = _route_for_task(model_router, task_ids[0], escalated_tier_by_task)
         budget = config.budget
         cleanup_budget = BudgetConfig(
             implementation_timeout_minutes=budget.update_timeout_minutes,
@@ -2555,6 +2903,13 @@ def _recover_dirty_main_checkout(
             model=routing.model,
             project_root=config.project_root,
             budget=cleanup_budget,
+            setting_sources=None,
+        )
+        log.begin_clean_main_dashboard(
+            cycle_number,
+            config.cycles,
+            completed_cycles,
+            list(task_ids),
         )
         session.start_implementation(
             render_clean_main_checkout_prompt(paths, task_ids)
@@ -2673,12 +3028,26 @@ def _resume_one_parallel_record(
     model_router: ModelRouter,
     make_session: Callable[..., CycleSession],
     interrupt: RunInterruptController | None,
+    log: CycleLogger,
+    escalated_tier_by_task: Mapping[int, ModelTier] | None = None,
 ) -> str:
-    """Resume one in-progress parallel record, or return ``none`` / ``main``."""
-    from cyclopsctl.parallel_schedule import resume_parallel_record
+    """Resume one in-progress parallel record, or return ``none`` / ``main``.
+
+    ``max_agents`` 1 never resumes a worktree. The record is removed and the
+    caller runs the task on the main checkout.
+    """
+    from cyclopsctl.parallel_schedule import release_parallel_record, resume_parallel_record
     from cyclopsctl.prompt import HandoverTestBudget
 
     if config.dry_run:
+        return "none"
+    if config.parallel.max_agents <= 1:
+        if release_parallel_record(config.project_root, config.tag or "", task_id):
+            log.log_warning(
+                "max_agents is 1; not resuming the parallel worktree",
+                cycle_number=cycle_number,
+                task_id=task_id,
+            )
         return "none"
 
     verification = config.verification
@@ -2688,12 +3057,18 @@ def _resume_one_parallel_record(
         config.resources,
         verification,
     )
+    member_sinks = parallel_member_sinks_for_logger(log)
 
     def start_agent(member_id: int, worktree: Path):
         from cyclopsctl.parallel_schedule import compose_parallel_worktree_implementation_prompt
 
-        routing = model_router.route(member_id)
-        session = make_session(model=routing.model, project_root=worktree)
+        routing = _route_for_task(model_router, member_id, escalated_tier_by_task)
+        session = make_session(
+            model=routing.model,
+            project_root=worktree,
+            on_activity=member_sinks.activity_for(member_id),
+            on_plan_update=member_sinks.plan_for(member_id),
+        )
         prompt, _attachment = compose_parallel_worktree_implementation_prompt(
             main_project_root=config.project_root,
             worktree_root=worktree,
@@ -2712,7 +3087,10 @@ def _resume_one_parallel_record(
                 session.cancel_active_run()
 
             def run_verify_fix(self, fix_prompt: str) -> None:
-                session.run_verify_fix(fix_prompt)
+                if session.agent_id is None:
+                    session.start_verify_fix(fix_prompt)
+                else:
+                    session.run_verify_fix(fix_prompt)
 
         return _Handle()
 
@@ -2738,6 +3116,7 @@ def _resume_one_parallel_record(
             prompt=prompt,
             model_router=model_router,
             make_session=make_session,
+            escalated_tier_by_task=escalated_tier_by_task,
         )
 
     return resume_parallel_record(
@@ -2772,13 +3151,14 @@ def _run_parallel_main_update(
     prompt: str,
     model_router: ModelRouter,
     make_session: Callable[..., CycleSession],
+    escalated_tier_by_task: Mapping[int, ModelTier] | None = None,
 ) -> None:
     """Run the update prompt on a new main-checkout agent.
 
     The implementation agent lived in a worktree and is already closed.
     ``run_update`` requires that same session, so this starts an update agent.
     """
-    routing = model_router.route(task_id)
+    routing = _route_for_task(model_router, task_id, escalated_tier_by_task)
     session = make_session(model=routing.model, project_root=config.project_root)
     try:
         session.start_update(_agent_prompt(config, prompt, attach_ai_context=False))
@@ -2786,15 +3166,147 @@ def _run_parallel_main_update(
         session.close()
 
 
+class ParallelMemberSinks:
+    """Cached per-task activity and plan callbacks for parallel worktree agents."""
+
+    def __init__(self, log: CycleLogger | None) -> None:
+        self._log = log
+        self._activity: dict[int, ActivityCallback | None] = {}
+        self._plan: dict[int, PlanUpdateCallback | None] = {}
+
+    def activity_for(self, task_id: int) -> ActivityCallback | None:
+        key = int(task_id)
+        if key not in self._activity:
+            self._activity[key] = _member_activity_callback(self._log, key)
+        return self._activity[key]
+
+    def plan_for(self, task_id: int) -> PlanUpdateCallback | None:
+        key = int(task_id)
+        if key not in self._plan:
+            self._plan[key] = _member_plan_callback(self._log, key)
+        return self._plan[key]
+
+
+def parallel_member_sinks_for_logger(log: CycleLogger | None) -> ParallelMemberSinks:
+    """Return per-member sinks that write only into split panes while the batch runs."""
+    return ParallelMemberSinks(log)
+
+
+def _member_activity_callback(
+    log: CycleLogger | None,
+    task_id: int,
+) -> ActivityCallback | None:
+    if not isinstance(log, RichCycleLogger):
+        return None
+
+    def emit(line: str) -> None:
+        log.state.append_member_activity(task_id, line)
+        log._maybe_refresh_activity()
+
+    return emit
+
+
+def _member_plan_callback(
+    log: CycleLogger | None,
+    task_id: int,
+) -> PlanUpdateCallback | None:
+    if not isinstance(log, RichCycleLogger):
+        return None
+
+    def apply(todos: Sequence[Mapping[str, Any]], merge: bool) -> None:
+        log.state.set_member_plan(task_id, todos, merge=merge)
+        log._maybe_refresh_activity()
+
+    return apply
+
+
+def _parallel_batch_dashboard_members(
+    config: CyclopsctlConfig,
+    task_ids: Sequence[int],
+    model_router: ModelRouter,
+    *,
+    escalated_tier_by_task: Mapping[int, ModelTier] | None = None,
+) -> list[dict[str, Any]]:
+    members: list[dict[str, Any]] = []
+    for task_id in task_ids:
+        lookup = get_task_by_id(
+            config.project_root,
+            str(task_id),
+            tag=config.tag,
+        )
+        title = f"Task {task_id}"
+        if lookup.found and lookup.task is not None:
+            title = lookup.task.title
+        routing = _route_for_task(model_router, task_id, escalated_tier_by_task)
+        members.append(
+            {
+                "id": task_id,
+                "title": title,
+                "model": format_model_display_name(routing.model),
+            }
+        )
+    return members
+
+
+def _parallel_batch_on_phase(
+    log: CycleLogger,
+    *,
+    dry_run: bool,
+    task_ids: Sequence[int],
+) -> Callable[[str, str, str], None] | None:
+    """Return a batch phase hook for split-dashboard runs, or ``None`` when omitted."""
+    if dry_run or len(task_ids) < 2:
+        return None
+
+    def _on_phase(task_id: str, phase: str, detail: str) -> None:
+        log.note_parallel_phase(int(task_id), phase, detail)
+
+    return _on_phase
+
+
+def _parallel_dashboard_brackets_batch(
+    log: CycleLogger,
+    *,
+    dry_run: bool,
+    task_ids: Sequence[int],
+    cycle_number: int,
+    total_cycles: int,
+    completed_cycles: int,
+    members: Sequence[Mapping[str, Any]],
+    queue_snapshot: TaskQueueSnapshot | None,
+    verification_due: bool,
+    run_batch: Callable[[], None],
+) -> None:
+    """Open the split dashboard around ``run_parallel_worktree_batch`` when eligible."""
+    if dry_run or len(task_ids) < 2:
+        run_batch()
+        return
+    log.begin_parallel_dashboard(
+        cycle_number,
+        total_cycles,
+        completed_cycles,
+        members,
+        queue_snapshot,
+        verification_due,
+    )
+    try:
+        run_batch()
+    finally:
+        log.end_parallel_dashboard()
+
+
 def _run_parallel_worktree_batch(
     config: CyclopsctlConfig,
     *,
     task_ids: tuple[int, ...],
     cycle_number: int,
+    completed_cycles: int,
+    queue_snapshot: TaskQueueSnapshot,
     model_router: ModelRouter,
     make_session: Callable[..., CycleSession],
     log: CycleLogger,
     interrupt: RunInterruptController | None,
+    escalated_tier_by_task: Mapping[int, ModelTier] | None = None,
 ) -> None:
     """Concurrent worktree agents, then land, update, and commit on main."""
     from cyclopsctl.parallel_schedule import (
@@ -2812,10 +3324,16 @@ def _run_parallel_worktree_batch(
         config.resources,
         verification,
     )
+    member_sinks = parallel_member_sinks_for_logger(log)
 
     def start_agent(task_id: int, worktree: Path):
-        routing = model_router.route(task_id)
-        session = make_session(model=routing.model, project_root=worktree)
+        routing = _route_for_task(model_router, task_id, escalated_tier_by_task)
+        session = make_session(
+            model=routing.model,
+            project_root=worktree,
+            on_activity=member_sinks.activity_for(task_id),
+            on_plan_update=member_sinks.plan_for(task_id),
+        )
         prompt, _attachment = compose_parallel_worktree_implementation_prompt(
             main_project_root=config.project_root,
             worktree_root=worktree,
@@ -2834,7 +3352,10 @@ def _run_parallel_worktree_batch(
                 session.cancel_active_run()
 
             def run_verify_fix(self, fix_prompt: str) -> None:
-                session.run_verify_fix(fix_prompt)
+                if session.agent_id is None:
+                    session.start_verify_fix(fix_prompt)
+                else:
+                    session.run_verify_fix(fix_prompt)
 
         return _Handle()
 
@@ -2858,29 +3379,58 @@ def _run_parallel_worktree_batch(
         cycle_number=cycle_number,
         batch_task_ids=list(task_ids),
     )
-    run_parallel_worktree_batch(
-        project_root=config.project_root,
-        tag=config.tag or "",
+    verification_due = verification.due(cycle_number)
+    members = _parallel_batch_dashboard_members(
+        config,
+        task_ids,
+        model_router,
+        escalated_tier_by_task=escalated_tier_by_task,
+    )
+    on_phase = _parallel_batch_on_phase(
+        log,
+        dry_run=config.dry_run,
+        task_ids=task_ids,
+    )
+
+    def _run_agents_batch() -> None:
+        run_parallel_worktree_batch(
+            project_root=config.project_root,
+            tag=config.tag or "",
+            task_ids=task_ids,
+            cycle_number=cycle_number,
+            command=command,
+            on_failure=verification.on_failure,
+            start_agent=start_agent,
+            verification_due=verification_due,
+            max_fix_attempts=verification.max_fix_attempts,
+            timeout_seconds=verification.timeout_seconds,
+            max_memory_bytes=config.resources.max_memory_bytes,
+            max_process_memory_bytes=config.resources.max_process_memory_bytes,
+            stop_requested=(
+                (lambda: interrupt.stop_requested) if interrupt is not None else None
+            ),
+            task_paths_for=_task_paths_for,
+            on_phase=on_phase,
+        )
+
+    _parallel_dashboard_brackets_batch(
+        log,
+        dry_run=config.dry_run,
         task_ids=task_ids,
         cycle_number=cycle_number,
-        command=command,
-        on_failure=verification.on_failure,
-        start_agent=start_agent,
-        verification_due=verification.due(cycle_number),
-        max_fix_attempts=verification.max_fix_attempts,
-        timeout_seconds=verification.timeout_seconds,
-        max_memory_bytes=config.resources.max_memory_bytes,
-        max_process_memory_bytes=config.resources.max_process_memory_bytes,
-        stop_requested=(
-            (lambda: interrupt.stop_requested) if interrupt is not None else None
-        ),
-        task_paths_for=_task_paths_for,
+        total_cycles=config.cycles,
+        completed_cycles=completed_cycles,
+        members=members,
+        queue_snapshot=queue_snapshot,
+        verification_due=verification_due,
+        run_batch=_run_agents_batch,
     )
     land_ready_worktrees(
         project_root=config.project_root,
         tag=config.tag or "",
         task_ids=task_ids,
         task_paths_for=_task_paths_for,
+        on_phase=on_phase,
     )
 
     def _update_on_main(task_id: int, prompt: str) -> None:
@@ -2890,6 +3440,7 @@ def _run_parallel_worktree_batch(
             prompt=prompt,
             model_router=model_router,
             make_session=make_session,
+            escalated_tier_by_task=escalated_tier_by_task,
         )
 
     log.log_warning(
@@ -2906,6 +3457,7 @@ def _run_parallel_worktree_batch(
         task_paths_for=_task_paths_for,
         commit_per_task=config.git.commit_per_task,
         record_flake_facts=config.memory.auto_runtime_facts,
+        on_phase=on_phase,
     )
 
 
@@ -3343,6 +3895,7 @@ def _resolve_runnable_task(
 
 
 _MAX_PHASE_STEPS_PER_RUN = 32
+_MAX_ITERATION_SPINS = 8
 _PhaseIdleAction = str  # "retry" selects again; "stop" means the run already finished
 
 
@@ -3602,22 +4155,12 @@ def _write_handover_after_cloud_task(
     exclude_task_ids: set[int],
 ) -> None:
     """Rewrite the handover from ``tasks next``, excluding the task just finished."""
-    from cyclopsctl.bootstrap import write_next_handover
-    from cyclopsctl.prompt import HandoverTestBudget
-
     write_exclude = set(exclude_task_ids)
     write_exclude.add(task.numeric_id)
-    write_next_handover(
-        project_root=config.project_root,
-        current_handover=config.current_handover,
-        complexity_report=config.complexity_report,
-        tag=config.tag,
+    _write_task_handover(
+        config,
         get_next_task_fn=get_next_task_fn,
-        show_task_fn=get_task_show_detail,
         exclude_task_ids=write_exclude or None,
-        test_budget=HandoverTestBudget.from_configs(
-            config.budget, config.resources, config.verification
-        ),
     )
 
 
@@ -3675,6 +4218,7 @@ def run_cloud_cycle(ctx: CloudCycleContext, task: NextTaskResult) -> CloudCycleR
         list_precondition_checks,
         write_result,
     )
+    from cyclopsctl.tasks.backend import CloudBriefInjection
     from cyclopsctl.tasks.store import TaskStore
 
     config = ctx.config
@@ -3764,6 +4308,11 @@ def run_cloud_cycle(ctx: CloudCycleContext, task: NextTaskResult) -> CloudCycleR
             logger=logger,
             on_activity=on_activity,
             stop_requested=stop_requested,
+            brief_injection=CloudBriefInjection(
+                ai_context_path=config.ai_context,
+                ai_context_max_chars=config.ai_context_max_chars,
+                memory=config.memory,
+            ),
         )
     except KeyboardInterrupt:
         from cyclopsctl.cloud_executor import load_record
@@ -3905,20 +4454,11 @@ def _refresh_handover_after_phase_change(
     exclude_task_ids: set[int],
 ) -> None:
     """Rewrite the handover from ``tasks next`` after a pass or an applied patch."""
-    from cyclopsctl.bootstrap import write_next_handover
-    from cyclopsctl.prompt import HandoverTestBudget
-
-    write_next_handover(
-        project_root=config.project_root,
-        current_handover=config.current_handover,
-        complexity_report=config.complexity_report,
-        tag=tag,
+    _write_task_handover(
+        config,
         get_next_task_fn=get_next_task_fn,
-        show_task_fn=get_task_show_detail,
         exclude_task_ids=exclude_task_ids or None,
-        test_budget=HandoverTestBudget.from_configs(
-            config.budget, config.resources, config.verification
-        ),
+        tag=tag,
     )
 
 
@@ -4070,6 +4610,228 @@ def _finish_dry_run_idle(
     )
 
 
+def _task_attempt_number(config: CyclopsctlConfig, task_id: int) -> int | None:
+    """Stored ``attempt`` for a task, or ``None`` when it is scaffold work."""
+    record = _load_task_record(config, task_id)
+    if record is None:
+        return None
+    raw = record.get("attempt")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return None
+    return raw
+
+
+def _scored_loop_continues(
+    config: CyclopsctlConfig,
+    iteration_state: dict[str, Any],
+) -> bool:
+    """True when the scaffold is done and the objective is still open.
+
+    Attempt work after the ``--cycles`` budget follows the objective caps.
+    A barren idle, a dry run, and a finished objective stay on the budget.
+    """
+    if config.dry_run or iteration_state.get("finished") or iteration_state.get("barren"):
+        return False
+    tag = _iteration_tag(config)
+    if not tag:
+        return False
+    from cyclopsctl.iteration import objective_is_open, unfinished_scaffold
+
+    try:
+        open_objective = objective_is_open(config.project_root, tag)
+    except Exception:
+        return False
+    if not open_objective:
+        return False
+    return not unfinished_scaffold(config.project_root, tag)
+
+
+def _raise_if_iteration_objective_missing(
+    config: CyclopsctlConfig,
+    tag: str | None = None,
+) -> None:
+    """Fail when a stored yes left nothing for the loop to load."""
+    if config.dry_run:
+        return
+    if not tag:
+        tag = _iteration_tag(config)
+    if not tag:
+        return
+    from cyclopsctl.iteration import missing_iteration_objective_message
+
+    message = missing_iteration_objective_message(config.project_root, tag)
+    if message:
+        raise ConfigError(message)
+
+
+def _iteration_tag(config: CyclopsctlConfig, lookup: NextTaskLookup | None = None) -> str | None:
+    if lookup is not None:
+        tag = _active_phase_tag(config, lookup)
+        if tag:
+            return tag
+    return _resolve_active_tag(config)
+
+
+def _run_advance_iteration(
+    config: CyclopsctlConfig,
+    *,
+    tag: str,
+    iteration_state: dict[str, Any] | None,
+):
+    """One ``advance_iteration`` step. Measure and plan stay inside that function."""
+    from cyclopsctl.iteration import advance_iteration
+
+    state = iteration_state or {}
+    return advance_iteration(
+        config.project_root,
+        tag=tag,
+        config=config,
+        api_key=state.get("api_key"),
+        stop_requested=state.get("stop_requested"),
+    )
+
+
+def _latch_barren_idle(
+    config: CyclopsctlConfig,
+    *,
+    tag: str,
+    iteration_state: dict[str, Any] | None,
+) -> None:
+    """Remember a barren plan so this run does not measure again until an attempt ends."""
+    if iteration_state is None:
+        return
+    from cyclopsctl.iteration import iteration_measurement_pending
+
+    if iteration_measurement_pending(config.project_root, tag=tag):
+        iteration_state["barren"] = True
+
+
+def _write_iteration_finished_handover(config: CyclopsctlConfig, *, tag: str) -> None:
+    """``# Task ID: 0`` handover naming status, reason, and the winning score."""
+    from cyclopsctl.iteration_objectives import load_objective, resolve_objectives_path
+
+    objective = load_objective(resolve_objectives_path(config.project_root), tag)
+    status = objective.status if objective is not None else "done"
+    reason = objective.reason if objective is not None else None
+    if objective is not None and objective.best is not None:
+        score = str(objective.best.score)
+    else:
+        score = "none"
+    text = "\n".join(
+        [
+            "# Session Handover",
+            "",
+            "# Task ID: 0",
+            "",
+            "## Status: Iteration finished",
+            "",
+            f"Status: {status}",
+            f"Reason: {reason}",
+            f"Winning score: {score}",
+            "",
+        ]
+    )
+    config.current_handover.parent.mkdir(parents=True, exist_ok=True)
+    config.current_handover.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _advance_after_attempt_success(
+    config: CyclopsctlConfig,
+    *,
+    task: NextTaskResult,
+    iteration_state: dict[str, Any] | None,
+    log: CycleLogger,
+    cycle_number: int,
+) -> bool:
+    """Measure or promote after an attempt implementation. Return True when finished.
+
+    Scaffold tasks and dry runs keep the existing handover write. A finished
+    iteration writes the Task ID 0 handover here, before the normal next-task
+    handover. ``promoted`` and ``idle`` leave that write to the caller.
+    """
+    if config.dry_run or iteration_state is None:
+        return False
+    attempt = _task_attempt_number(config, task.numeric_id)
+    if attempt is None:
+        return False
+    tag = _iteration_tag(config)
+    if not tag:
+        return False
+    iteration_state["barren"] = False
+    _record_runtime_fact(
+        config,
+        task_id=task.numeric_id,
+        text=f"iteration attempt {attempt} task {task.numeric_id}",
+        extra_tags=("iteration",),
+    )
+    outcome = _run_advance_iteration(config, tag=tag, iteration_state=iteration_state)
+    log.log_warning(
+        f"Iteration advance after task {task.numeric_id}: {outcome}",
+        cycle_number=cycle_number,
+        task_id=task.numeric_id,
+        iteration=outcome,
+        attempt=attempt,
+    )
+    if outcome == "finished":
+        _write_iteration_finished_handover(config, tag=tag)
+        iteration_state["finished"] = True
+        return True
+    if outcome == "idle":
+        _latch_barren_idle(config, tag=tag, iteration_state=iteration_state)
+    return False
+
+
+def _finish_empty_or_advance_iteration(
+    config: CyclopsctlConfig,
+    *,
+    result: RunLoopResult,
+    lookup: NextTaskLookup,
+    raw_get_next_task: GetNextTaskFn,
+    resume_exclude: set[int],
+    log: CycleLogger,
+    tracker: RunStateTracker,
+    prior_completed_task_ids: list[int] | None,
+    cycle_number: int,
+    iteration_state: dict[str, Any] | None,
+    finish: Callable[..., _PhaseIdleAction],
+) -> _PhaseIdleAction:
+    """Measure only after phase-hold and cloud-hold have declined to stop.
+
+    ``promoted`` rewrites the handover and continues without consuming a cycle.
+    ``finished`` writes the Task ID 0 handover and stops exit 0. ``idle`` keeps
+    the empty-queue stop. A barren idle is not measured again in this run.
+    """
+    state = iteration_state or {}
+    tag = _iteration_tag(config, lookup)
+    _raise_if_iteration_objective_missing(config, tag)
+    if tag and not state.get("barren") and not config.dry_run:
+        outcome = _run_advance_iteration(config, tag=tag, iteration_state=iteration_state)
+        log.log_warning(
+            f"Iteration advance on idle queue: {outcome}",
+            cycle_number=cycle_number,
+            iteration=outcome,
+            tag=tag,
+        )
+        if outcome == "promoted":
+            _refresh_handover_after_phase_change(
+                config,
+                tag=tag,
+                get_next_task_fn=raw_get_next_task,
+                exclude_task_ids=resume_exclude,
+            )
+            return "retry-iteration"
+        if outcome == "finished":
+            _write_iteration_finished_handover(config, tag=tag)
+            return finish(
+                "Iteration finished",
+                empty_queue=True,
+                iteration="finished",
+            )
+        if outcome == "idle":
+            _latch_barren_idle(config, tag=tag, iteration_state=iteration_state)
+    return finish("Task queue empty; stopping run", empty_queue=True)
+
+
 def _finish_idle_run(
     config: CyclopsctlConfig,
     *,
@@ -4081,9 +4843,20 @@ def _finish_idle_run(
     message: str,
     empty_queue: bool,
     cycle_number: int,
+    verification_tier_state: dict[str, int] | None = None,
+    interrupt: RunInterruptController | None = None,
     **log_fields: object,
 ) -> RunLoopResult:
     """Stop the run with no further task cycle. Persists history when any cycle finished."""
+    if empty_queue:
+        _run_tag_final_verification(
+            config,
+            tag=lookup.tag,
+            cycle_number=cycle_number,
+            verification_tier_state=verification_tier_state,
+            log=log,
+            interrupt=interrupt,
+        )
     log.log_warning(
         message,
         completed_cycles=result.completed_cycles,
@@ -4142,11 +4915,123 @@ def _run_one_gate_replan(
     )
 
 
+def _phase_task_ids_for_recovery(
+    tasks: list[dict[str, Any]],
+    phase_name: str,
+) -> tuple[int, ...]:
+    found: list[int] = []
+    for task in tasks:
+        if task.get("phase") != phase_name:
+            continue
+        task_id = task.get("id")
+        if not isinstance(task_id, int) or isinstance(task_id, bool):
+            continue
+        found.append(task_id)
+    return tuple(found)
+
+
+def _run_gate_mechanical_pre_brake_recovery(
+    state: _RecoveryRun,
+    *,
+    run: Any,
+    command: str,
+    gate_id: str,
+    affected_task_ids: Sequence[int],
+    raw_get_next_task: GetNextTaskFn,
+    resume_exclude: set[int],
+    log: CycleLogger,
+) -> str:
+    """One recovery attempt before a mechanical gate failure brake. Returns the action."""
+    from cyclopsctl.phases.evaluate import EXIT_FAILED
+
+    if not _recovery_should_invoke(state):
+        return "capped"
+    fn = state.run_recovery_fn or run_recovery
+    tag = _resolve_active_tag(state.config) or "master"
+    incident_key = f"gate:{gate_id}"
+    try:
+        outcome = fn(
+            state.config.project_root,
+            state.config,
+            tag=tag,
+            kind="gate_mechanical_failed",
+            exit_code=EXIT_FAILED,
+            incident_key=incident_key,
+            error_text=run.describe(),
+            affected_task_ids=tuple(affected_task_ids),
+            incident_attempts=state.incident_attempts,
+            run_attempts=state.run_recovery_attempts,
+            loop_guard=state.guard,
+            failure_log_path=run.log_path,
+            api_key=state.api_key,
+            stop_requested=state.stop_requested,
+        )
+    except RunInterruptedError:
+        raise
+    except Exception as exc:
+        log.log_warning(
+            f"Recovery agent failed (gate_mechanical_failed); applying gate brake: {exc}",
+            kind="gate_mechanical_failed",
+            exit_code=EXIT_FAILED,
+            incident_key=incident_key,
+            error=str(exc),
+        )
+        return "halt"
+    state.incident_attempts[incident_key] = int(state.incident_attempts.get(incident_key, 0)) + 1
+    state.run_recovery_attempts += 1
+    action = str(getattr(outcome, "action", "") or "")
+    if action in _RECOVERY_RESUME_ACTIONS:
+        state.result.recovery_attempts += 1
+        _reset_guard_after_recovery(state.guard, incident_key, affected_task_ids)
+        _refresh_after_recovery(
+            state.config,
+            affected_task_ids=affected_task_ids,
+            raw_get_next_task=raw_get_next_task,
+            resume_exclude=resume_exclude,
+            log=log,
+        )
+    return action or "halt"
+
+
+def _mechanical_gate_pre_brake_recovery_for_evaluate(
+    *,
+    gate_id: str,
+    phase_name: str,
+    affected_task_ids: Sequence[int],
+    raw_get_next_task: GetNextTaskFn,
+    resume_exclude: set[int],
+    log: CycleLogger,
+):
+    """Build ``evaluate_gate``'s pre-brake hook from the active ``_RecoveryRun``, if any."""
+    from cyclopsctl.phases.gate_runner import GateRunResult
+
+    state = _recovery_run.get()
+    if state is None or not _recovery_should_invoke(state):
+        return None
+
+    def pre_brake_recovery(run: GateRunResult, command: str) -> str:
+        return _run_gate_mechanical_pre_brake_recovery(
+            state,
+            run=run,
+            command=command,
+            gate_id=gate_id,
+            affected_task_ids=affected_task_ids,
+            raw_get_next_task=raw_get_next_task,
+            resume_exclude=resume_exclude,
+            log=log,
+        )
+
+    return pre_brake_recovery
+
+
 def _evaluate_settled_pending_gate(
     config: CyclopsctlConfig,
     *,
     tag: str,
     held_ids: set[int] | None = None,
+    raw_get_next_task: GetNextTaskFn | None = None,
+    resume_exclude: set[int] | None = None,
+    log: CycleLogger | None = None,
 ):
     """Evaluate the current gate when it is still pending and its phase is settled."""
     from cyclopsctl.phases.definitions import PhasesDefinitionError, load_phases_definitions
@@ -4176,12 +5061,23 @@ def _evaluate_settled_pending_gate(
     runtime = tag_state.gate_state(phase.gate.id)
     if runtime.state != "pending" or not phase_settled(name, tasks, held_ids=held_ids):
         return None
+    pre_brake_recovery = None
+    if raw_get_next_task is not None and log is not None and resume_exclude is not None:
+        pre_brake_recovery = _mechanical_gate_pre_brake_recovery_for_evaluate(
+            gate_id=phase.gate.id,
+            phase_name=name,
+            affected_task_ids=_phase_task_ids_for_recovery(tasks, name),
+            raw_get_next_task=raw_get_next_task,
+            resume_exclude=resume_exclude,
+            log=log,
+        )
     return evaluate_gate(
         root,
         config=phases,
         tag_state=tag_state,
         tasks=tasks,
         phase_name=name,
+        pre_brake_recovery=pre_brake_recovery,
     )
 
 
@@ -4205,21 +5101,12 @@ def _finish_if_held_cloud_tasks(
     _emit_held_cloud_task_lines(result, log)
     result.phase_stop = "held"
     result.phase_stop_exit = EXIT_CLOUD_TASKS_HELD
-    from cyclopsctl.bootstrap import write_next_handover
-    from cyclopsctl.prompt import HandoverTestBudget
-
-    write_next_handover(
-        project_root=config.project_root,
-        current_handover=config.current_handover,
-        complexity_report=config.complexity_report,
-        tag=tag,
+    _write_task_handover(
+        config,
         get_next_task_fn=raw_get_next_task,
-        show_task_fn=get_task_show_detail,
         exclude_task_ids=set(resume_exclude) | set(result.held),
+        tag=tag,
         hold_fallback_task_ids=tuple(sorted(result.held)),
-        test_budget=HandoverTestBudget.from_configs(
-            config.budget, config.resources, config.verification
-        ),
     )
     _publish_checkout_after_handover(config, log=log)
     _finish_idle_run(
@@ -4309,6 +5196,9 @@ def _advance_when_no_eligible_task(
     api_key: str | None,
     stop_requested: Callable[[], bool] | None,
     cycle_number: int,
+    iteration_state: dict[str, Any] | None = None,
+    verification_tier_state: dict[str, int] | None = None,
+    interrupt: RunInterruptController | None = None,
 ) -> _PhaseIdleAction:
     """PRD steps 2–6 when no task is eligible. ``retry`` does not consume a cycle.
 
@@ -4331,6 +5221,8 @@ def _advance_when_no_eligible_task(
             message=message,
             empty_queue=empty_queue,
             cycle_number=cycle_number,
+            verification_tier_state=verification_tier_state,
+            interrupt=interrupt,
             **fields,
         )
         return "stop"
@@ -4380,7 +5272,19 @@ def _advance_when_no_eligible_task(
                 gate_state=gate_hold.gate_state,
                 phase=gate_hold.phase_name,
             )
-        return finish("Task queue empty; stopping run", empty_queue=True)
+        return _finish_empty_or_advance_iteration(
+            config,
+            result=result,
+            lookup=lookup,
+            raw_get_next_task=raw_get_next_task,
+            resume_exclude=resume_exclude,
+            log=log,
+            tracker=tracker,
+            prior_completed_task_ids=prior_completed_task_ids,
+            cycle_number=cycle_number,
+            iteration_state=iteration_state,
+            finish=finish,
+        )
 
     assert tag is not None
     pending_replan = find_pending_gate_replan(config.project_root, tag)
@@ -4426,7 +5330,12 @@ def _advance_when_no_eligible_task(
             return "retry"
 
     evaluation = _evaluate_settled_pending_gate(
-        config, tag=tag, held_ids=set(result.held)
+        config,
+        tag=tag,
+        held_ids=set(result.held),
+        raw_get_next_task=raw_get_next_task,
+        resume_exclude=resume_exclude,
+        log=log,
     )
     if evaluation is not None and evaluation.outcome != "unchanged":
         log.log_warning(
@@ -4652,7 +5561,19 @@ def _advance_when_no_eligible_task(
     )
     if held_stop == "stop":
         return "stop"
-    return finish("Task queue empty; stopping run", empty_queue=True)
+    return _finish_empty_or_advance_iteration(
+        config,
+        result=result,
+        lookup=lookup,
+        raw_get_next_task=raw_get_next_task,
+        resume_exclude=resume_exclude,
+        log=log,
+        tracker=tracker,
+        prior_completed_task_ids=prior_completed_task_ids,
+        cycle_number=cycle_number,
+        iteration_state=iteration_state,
+        finish=finish,
+    )
 
 
 _CLOUD_AGREED_MESSAGE = (
@@ -4727,6 +5648,448 @@ def _enable_cloud_after_operator_yes(
     )
 
 
+@dataclass
+class RunLoopCycleSession(CycleSession):
+    """Run-loop cycle session: new agents use ``sdk_bridge.create_local_agent``."""
+
+    agent_setting_sources: list[str] = field(default_factory=list)
+
+    def _create_run_loop_agent(self) -> Any:
+        from cyclopsctl.sdk_bridge import create_local_agent
+
+        return create_local_agent(
+            model=self.model,
+            project_root=self.project_root,
+            api_key=self.api_key,
+            create_agent=self.create_agent,
+            setting_sources=self.agent_setting_sources,
+        )
+
+    def start_implementation(self, prompt: str) -> SendRunResult:
+        if self._agent is not None:
+            self.close()
+        self._agent = self._create_run_loop_agent()
+        self.implementation = self._send_and_wait_phase(
+            prompt, phase="implementation"
+        )
+        return self.implementation
+
+    def start_update(self, prompt: str) -> SendRunResult:
+        if self._agent is not None:
+            self.close()
+        self._agent = self._create_run_loop_agent()
+        self.update = self._send_and_wait_phase(prompt, phase="update")
+        return self.update
+
+    def start_verify_fix(self, prompt: str) -> SendRunResult:
+        if self._agent is not None:
+            self.close()
+        self._agent = self._create_run_loop_agent()
+        return self._send_and_wait_phase(prompt, phase="verify-fix")
+
+
+def _make_default_cycle_session(
+    config: CyclopsctlConfig,
+    *,
+    api_key: str | None,
+    activity_callback: ActivityCallback,
+    plan_callback: PlanUpdateCallback,
+    stop_requested: Callable[[], bool] | None,
+    sleep: Callable[[float], None],
+    **kwargs: Any,
+) -> CycleSession:
+    from cyclopsctl.parallel_schedule import run_loop_setting_sources
+
+    project_root = kwargs.pop("project_root", config.project_root)
+    budget = kwargs.pop("budget", config.budget)
+    setting_sources = kwargs.pop("setting_sources", run_loop_setting_sources())
+    shared: dict[str, Any] = {
+        "project_root": project_root,
+        "api_key": api_key,
+        "on_activity": activity_callback,
+        "on_plan_update": plan_callback,
+        "budget": budget,
+        "stop_requested": stop_requested,
+        "instant_failure_backoff_seconds": (
+            INSTANT_FAILURE_BACKOFF_SECONDS
+            if config.retry_transient_enabled
+            else ()
+        ),
+        "sleep_fn": sleep,
+        **kwargs,
+    }
+    if setting_sources is None:
+        return CycleSession(**shared)
+    return RunLoopCycleSession(
+        agent_setting_sources=setting_sources,
+        **shared,
+    )
+
+
+def _outcome_had_update_step(outcome: CycleOutcome) -> bool:
+    if outcome.model_id == CLOUD_CYCLE_MODEL_ID:
+        return False
+    if outcome.verification_result == _ITERATION_ATTEMPT_VERIFICATION_LABEL:
+        return False
+    return bool(outcome.update_run_id.strip())
+
+
+def _topics_for_completed_task(config: CyclopsctlConfig, task_id: int) -> list[str]:
+    tag = _topic_tag(config)
+    from cyclopsctl.tasks.models import load_task_record
+    from cyclopsctl.tasks.store import TaskStore, TaskStoreError
+
+    try:
+        records = TaskStore(config.project_root).get_tasks_for_tag(tag)
+    except TaskStoreError:
+        return []
+    for record in records:
+        raw_id = record.get("id")
+        if raw_id is None or str(raw_id) != str(task_id):
+            continue
+        try:
+            return list(load_task_record(record).topics or [])
+        except ValueError:
+            return []
+    return []
+
+
+def _completed_task_records_for_review(
+    config: CyclopsctlConfig,
+    result: RunLoopResult,
+) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for outcome in result.outcomes:
+        if outcome.verification_result == "reopened":
+            continue
+        records.append(
+            {
+                "task_id": outcome.task_id,
+                "topics": _topics_for_completed_task(config, outcome.task_id),
+                "had_update_step": _outcome_had_update_step(outcome),
+            }
+        )
+    return records
+
+
+def _is_git_worktree(project_root: Path) -> bool:
+    try:
+        git_dir = run_text(
+            ["git", "-C", str(project_root), "rev-parse", "--git-dir"],
+            timeout=30.0,
+        )
+        common_dir = run_text(
+            ["git", "-C", str(project_root), "rev-parse", "--git-common-dir"],
+            timeout=30.0,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return False
+    if git_dir.returncode != 0 or common_dir.returncode != 0:
+        return False
+    gd_raw = git_dir.stdout.strip()
+    gc_raw = common_dir.stdout.strip()
+    if not gd_raw or not gc_raw:
+        return False
+    gd = Path(gd_raw)
+    gc = Path(gc_raw)
+    if not gd.is_absolute():
+        gd = (project_root / gd).resolve()
+    else:
+        gd = gd.resolve()
+    if not gc.is_absolute():
+        gc = (project_root / gc).resolve()
+    else:
+        gc = gc.resolve()
+    return gd != gc
+
+
+def _format_context_review_summary(findings: Sequence[Any]) -> str:
+    kinds = list(dict.fromkeys(str(getattr(item, "kind", "")) for item in findings if getattr(item, "kind", "")))
+    if not kinds:
+        return f"{len(findings)} finding(s)"
+    return f"{len(findings)} finding(s): {', '.join(kinds)}"
+
+
+def _run_end_context_review(
+    config: CyclopsctlConfig,
+    result: RunLoopResult,
+    *,
+    log: CycleLogger | None = None,
+    tracker: RunStateTracker | None = None,
+    interrupt: RunInterruptController | None = None,
+) -> None:
+    if config.dry_run:
+        return
+    completed_task_records = _completed_task_records_for_review(config, result)
+    if not completed_task_records:
+        print("context review: no completed tasks")
+        return
+    from cyclopsctl.context_review import (
+        print_review_line,
+        run_mechanical_check,
+        run_review_agent,
+    )
+    from cyclopsctl.models import COMPOSER_MODEL_ID
+
+    topics_dir = _topics_dir(config)
+    findings = run_mechanical_check(
+        config.project_root,
+        topics_dir,
+        config.ai_context,
+        config.memory,
+        completed_task_records,
+    )
+    print_review_line(findings)
+    review_mode = config.memory.review
+    if not findings or review_mode not in {"auto", "always"}:
+        return
+
+    findings_summary = _format_context_review_summary(findings)
+    completed_cycles = int(getattr(result, "completed_cycles", 0))
+    cycle_number = completed_cycles or config.cycles
+    model_label = str(COMPOSER_MODEL_ID)
+    if log is not None:
+        log.log_warning(
+            f"Starting end-of-run context review ({findings_summary})",
+            findings_count=len(findings),
+            findings_summary=findings_summary,
+        )
+        begin_dashboard = getattr(log, "begin_context_review_dashboard", None)
+        if begin_dashboard is not None:
+            begin_dashboard(
+                cycle_number,
+                config.cycles,
+                completed_cycles,
+                findings_summary,
+                model_id=model_label,
+            )
+    if tracker is not None and tracker.enabled:
+        tracker.persist(
+            cycle_number=cycle_number,
+            total_cycles=config.cycles,
+            phase="context-review",
+            last_event=f"context review starting ({findings_summary})",
+        )
+
+    on_activity = activity_callback_for_logger(log) if log is not None else None
+    on_plan_update = plan_callback_for_logger(log) if log is not None else None
+    stop_requested = (
+        (lambda: interrupt.stop_requested) if interrupt is not None else None
+    )
+    set_agent = getattr(log, "set_context_review_agent", None) if log is not None else None
+    review_ok = False
+    try:
+        review_ok = bool(
+            run_review_agent(
+                findings,
+                config.project_root,
+                topics_dir,
+                config,
+                _is_git_worktree(config.project_root),
+                on_activity=on_activity,
+                on_plan_update=on_plan_update,
+                stop_requested=stop_requested,
+                on_agent_created=set_agent,
+            )
+        )
+    except Exception as exc:
+        logger.error("context review failed: %s", exc)
+    finally:
+        if log is not None:
+            end_dashboard = getattr(log, "end_context_review_dashboard", None)
+            if end_dashboard is not None:
+                end_dashboard(ok=review_ok)
+
+
+@dataclass
+class _RecoveryRun:
+    """Per-``run_cycles`` loop guard and recovery attempt counters."""
+
+    config: CyclopsctlConfig
+    guard: LoopGuard
+    incident_attempts: dict[str, int]
+    run_recovery_attempts: int
+    api_key: str | None
+    run_recovery_fn: Callable[..., Any] | None
+    stop_requested: Callable[[], bool] | None
+    result: RunLoopResult
+
+
+def _recovery_should_invoke(state: _RecoveryRun) -> bool:
+    """True when this run may call ``run_recovery``.
+
+    A missing API key with no injected runner keeps today's exception path so
+    unit tests do not start a recovery agent. Production ``run`` passes the key.
+    """
+    if not state.config.recovery.enabled:
+        return False
+    if state.run_recovery_fn is not None:
+        return True
+    return bool(state.api_key)
+
+
+def _maintenance_should_invoke(
+    config: CyclopsctlConfig,
+    *,
+    api_key: str | None,
+    run_maintenance_fn: Callable[..., Any] | None,
+) -> bool:
+    if not config.maintenance.enabled:
+        return False
+    if config.dry_run:
+        return False
+    if run_maintenance_fn is not None:
+        return True
+    return bool(api_key)
+
+
+def _apply_maintenance_baseline_refresh(
+    verification_baseline: dict[str, str | None],
+    known_baseline_failures: set[str],
+    outcome: Any,
+) -> None:
+    if getattr(outcome, "status", None) != "applied":
+        return
+    after_metrics = getattr(outcome, "after_metrics", None)
+    if after_metrics is None:
+        verification_baseline["prior_red_signature"] = None
+        known_baseline_failures.clear()
+        return
+    failed = getattr(after_metrics, "failed", None)
+    if failed in (0, None) and getattr(after_metrics, "failed_tests", ()):
+        failed = len(after_metrics.failed_tests)
+    if failed in (0, None):
+        verification_baseline["prior_red_signature"] = None
+        known_baseline_failures.clear()
+        return
+    known_baseline_failures.clear()
+    known_baseline_failures.update(getattr(after_metrics, "failed_tests", ()) or ())
+    verification_baseline["prior_red_signature"] = getattr(
+        after_metrics, "failure_signature", None
+    )
+
+
+def _maybe_run_between_cycle_maintenance(
+    config: CyclopsctlConfig,
+    *,
+    outcome: CycleOutcome,
+    monitor: Any,
+    result: RunLoopResult,
+    verification_baseline: dict[str, str | None],
+    known_baseline_failures: set[str],
+    api_key: str | None,
+    run_maintenance_fn: Callable[..., Any] | None,
+    tracker: RunStateTracker,
+    log: CycleLogger,
+    interrupt: RunInterruptController | None,
+) -> None:
+    if not _should_record_cycle_health_sample(config, outcome):
+        return
+    sample = outcome.health_sample
+    assert sample is not None
+    anomaly = monitor.record(sample)
+    if anomaly is None or not _maintenance_should_invoke(
+        config,
+        api_key=api_key,
+        run_maintenance_fn=run_maintenance_fn,
+    ):
+        return
+
+    from cyclopsctl.maintenance import run_maintenance
+
+    tag = _resolve_active_tag(config) or "master"
+    log.log_warning(
+        f"Starting maintenance agent ({anomaly.kind}, trigger={anomaly.trigger_key})",
+        cycle_number=outcome.cycle_number,
+        task_id=outcome.task_id,
+        anomaly_kind=anomaly.kind,
+        trigger_key=anomaly.trigger_key,
+    )
+    begin_dashboard = getattr(log, "begin_maintenance_dashboard", None)
+    if begin_dashboard is not None:
+        begin_dashboard(
+            outcome.cycle_number,
+            config.cycles,
+            result.maintenance_runs + 1,
+            anomaly.kind,
+        )
+    if tracker.enabled:
+        tracker.persist(
+            cycle_number=outcome.cycle_number,
+            total_cycles=config.cycles,
+            phase="maintenance",
+            last_event="maintenance agent starting",
+            task_id=outcome.task_id,
+            task_title=outcome.task_title,
+        )
+    stop_requested = (
+        (lambda: interrupt.stop_requested) if interrupt is not None else None
+    )
+    fn = run_maintenance_fn or run_maintenance
+    try:
+        maintenance_outcome = fn(
+            config.project_root,
+            config,
+            tag=tag,
+            anomaly=anomaly,
+            before_metrics=sample.metrics,
+            before_duration_seconds=sample.initial_duration_seconds,
+            verification_command=_resolve_verification_command(config),
+            before_timed_out=sample.timed_out,
+            maintenance_run_number=result.maintenance_runs + 1,
+            log_path=sample.log_path,
+            api_key=api_key,
+            source_task=sample.task_id,
+            stop_requested=stop_requested,
+        )
+    except RunInterruptedError:
+        raise
+    monitor.mark_attempted(
+        anomaly.trigger_key,
+        resolved=(maintenance_outcome.status == "applied"),
+    )
+    result.maintenance_runs += 1
+    _apply_maintenance_baseline_refresh(
+        verification_baseline,
+        known_baseline_failures,
+        maintenance_outcome,
+    )
+    log.log_warning(
+        f"Maintenance finished ({maintenance_outcome.status}): {maintenance_outcome.diagnosis}",
+        cycle_number=outcome.cycle_number,
+        task_id=outcome.task_id,
+        status=maintenance_outcome.status,
+        anomaly_kind=maintenance_outcome.anomaly_kind,
+        trigger_key=maintenance_outcome.trigger_key,
+        rejection_reason=maintenance_outcome.rejection_reason,
+    )
+
+
+def _loop_incident_for_task(guard: LoopGuard, task_id: int) -> tuple[str, tuple[int, ...]] | None:
+    """Return the pair incident when a reopen loop is already at the threshold."""
+    best: tuple[int, str, tuple[int, ...]] | None = None
+    for (caller_id, owner_id), count in guard.pair_reopens.items():
+        if count < guard.loop_threshold or task_id not in (caller_id, owner_id):
+            continue
+        key = f"loop:{caller_id}:{owner_id}"
+        affected = (caller_id, owner_id)
+        if best is None or count > best[0]:
+            best = (count, key, affected)
+    if best is not None:
+        return best[1], best[2]
+    if guard.non_advance_count(task_id) >= guard.loop_threshold:
+        return f"loop:task:{task_id}", (task_id,)
+    return None
+
+
+def _note_reopen_pairs(caller_id: int, owner_ids: Sequence[int]) -> None:
+    state = _recovery_run.get()
+    if state is None:
+        return
+    for owner_id in owner_ids:
+        state.guard.record_reopen(int(caller_id), int(owner_id))
+
+
 def run_cycles(
     config: CyclopsctlConfig,
     *,
@@ -4743,6 +6106,8 @@ def run_cycles(
     cloud_sdk: Any = None,
     cloud_clock: Callable[[], float] | None = None,
     cloud_sleep: SleepFn | None = None,
+    run_recovery_fn: Callable[..., Any] | None = None,
+    run_maintenance_fn: Callable[..., Any] | None = None,
 ) -> RunLoopResult:
     """
     Execute ``config.cycles`` verified implement → update cycles.
@@ -4782,19 +6147,13 @@ def run_cycles(
     )
     sleep = sleep_fn or _default_sleep
     make_session = session_factory or (
-        lambda **kwargs: CycleSession(
-            project_root=kwargs.pop("project_root", config.project_root),
+        lambda **kwargs: _make_default_cycle_session(
+            config,
             api_key=api_key,
-            on_activity=activity_callback,
-            on_plan_update=plan_callback,
-            budget=kwargs.pop("budget", config.budget),
+            activity_callback=activity_callback,
+            plan_callback=plan_callback,
             stop_requested=stop_requested,
-            # In-place resends after instant backend rejections follow the
-            # operator's transient-retry switch.
-            instant_failure_backoff_seconds=(
-                INSTANT_FAILURE_BACKOFF_SECONDS if config.retry_transient_enabled else ()
-            ),
-            sleep_fn=sleep,
+            sleep=sleep,
             **kwargs,
         )
     )
@@ -4877,9 +6236,12 @@ def run_cycles(
             completed_task_ids=sorted(completed_task_ids),
         )
 
+    run_start_porcelain = capture_run_start_porcelain(
+        config.project_root, dry_run=config.dry_run
+    )
     result = RunLoopResult(completed_cycles=0, dry_run=config.dry_run)
     try:
-        return _run_cycle_loop(
+        result = _run_cycle_loop(
             config,
             result=result,
             startup=startup,
@@ -4900,6 +6262,9 @@ def run_cycles(
             cloud_sdk=cloud_sdk,
             cloud_clock=cloud_clock,
             cloud_sleep=cloud_sleep,
+            run_recovery_fn=run_recovery_fn,
+            run_maintenance_fn=run_maintenance_fn,
+            run_start_porcelain=run_start_porcelain,
         )
     except RunInterruptedError as exc:
         _persist_run_history_after_failure(
@@ -4922,6 +6287,21 @@ def run_cycles(
             log=log,
         )
         raise
+    _run_end_context_review(
+        config,
+        result,
+        log=log,
+        tracker=tracker,
+        interrupt=interrupt,
+    )
+    return result
+
+
+def _max_total_loop_attempts(config: CyclopsctlConfig) -> int:
+    return max(
+        config.cycles * config.recovery.max_total_attempts_factor,
+        config.cycles + 20,
+    )
 
 
 def _run_cycle_loop(
@@ -4946,301 +6326,675 @@ def _run_cycle_loop(
     cloud_sdk: Any = None,
     cloud_clock: Callable[[], float] | None = None,
     cloud_sleep: SleepFn | None = None,
+    run_recovery_fn: Callable[..., Any] | None = None,
+    run_maintenance_fn: Callable[..., Any] | None = None,
+    run_start_porcelain: str = "",
 ) -> RunLoopResult:
+    from cyclopsctl.maintenance import RunHealthMonitor
+
     resume_exclude: set[int] = set()
     session_completed_ids: list[int] = []
-    cycles_remaining = config.cycles
+    tasks_remaining = config.cycles
+    completed_task_ids_this_run: set[int] = set()
+    reopen_attempts = 0
+    recovery_attempts = 0
+    total_attempts = 0
+    max_total_attempts = _max_total_loop_attempts(config)
     cycle_index = 0
     attempt_number = 0
     phase_steps = 0
+    iteration_state: dict[str, Any] = {
+        "barren": False,
+        "finished": False,
+        "api_key": api_key,
+        "stop_requested": (
+            (lambda: interrupt.stop_requested) if interrupt is not None else None
+        ),
+    }
+    iteration_free = False
+    iteration_spins = 0
+    uncommitted_completions: set[int] = set()
+    consecutive_restored_paths: dict[str, int] = {}
+    excluded_models_by_task: dict[int, set[str]] = {}
+    fallback_notes_by_task: dict[int, str] = {}
+    escalated_tier_by_task: dict[int, ModelTier] = {}
+    restart_context = load_and_consume_restart_context(
+        config.project_root,
+        os.environ.get("CYCLOPSCTL_DESK_RUN_ID"),
+    )
+    if restart_context is not None:
+        apply_restart_context_tier(
+            restart_context,
+            config=config,
+            model_router=model_router,
+            escalated_tiers=escalated_tier_by_task,
+            log=log,
+            cycle_number=0,
+        )
+    verification_baseline: dict[str, str | None] = {"prior_red_signature": None}
+    known_baseline_failures: set[str] = set()
+    verification_tier_state: dict[str, int] = {"completed_since_full": 0}
+    health_monitor = RunHealthMonitor(config.maintenance)
+    recovery_state = _RecoveryRun(
+        config=config,
+        guard=LoopGuard(config.recovery.loop_threshold),
+        incident_attempts={},
+        run_recovery_attempts=0,
+        api_key=api_key,
+        run_recovery_fn=run_recovery_fn,
+        stop_requested=(
+            (lambda: interrupt.stop_requested) if interrupt is not None else None
+        ),
+        result=result,
+    )
+    recovery_token = _recovery_run.set(recovery_state)
 
-    while cycles_remaining > 0:
-        attempt_number += 1
-        cycle_number = attempt_number
-        _raise_if_interrupted(interrupt, cycle_number=cycle_number, phase="idle")
-        if tracker.enabled:
-            tracker.persist(
-                cycle_number=cycle_number,
-                total_cycles=config.cycles,
-                phase="idle",
-                last_event="waiting to start cycle",
-            )
-
-        lookup, skipped, dropped = _resolve_runnable_task(
-            config,
-            resolve_selected=resolve_selected,
-            completed_task_ids=completed_task_ids,
+    def _resume_after_recovery(
+        *,
+        kind: str,
+        exit_code: int,
+        incident_key: str,
+        error_text: str,
+        affected_task_ids: Sequence[int] = (),
+        failure_log_path: Path | None = None,
+        failed_model_id: str | None = None,
+        bridge_error_code: str | None = None,
+        exc: BaseException | None = None,
+    ) -> bool:
+        return _invoke_run_recovery(
+            recovery_state,
+            kind=kind,
+            exit_code=exit_code,
+            incident_key=incident_key,
+            error_text=error_text,
+            affected_task_ids=affected_task_ids,
+            failure_log_path=failure_log_path,
+            raw_get_next_task=raw_get_next_task,
             resume_exclude=resume_exclude,
-            task_is_done=task_is_done,
+            log=log,
+            failed_model_id=failed_model_id,
+            bridge_error_code=bridge_error_code,
+            model_router=model_router,
+            excluded_models_by_task=excluded_models_by_task,
+            fallback_notes_by_task=fallback_notes_by_task,
+            exc=exc,
+            cycle_number=cycle_number,
+            escalated_tier_by_task=escalated_tier_by_task,
+        )
+
+    def _offer_exception_recovery(
+        exc: BaseException,
+        *,
+        fallback_task_id: int | None = None,
+        failed_model_id: str | None = None,
+    ) -> bool:
+        from cyclopsctl.cycle_recovery import (
+            _offer_exception_recovery as offer_exception_recovery,
+        )
+
+        return offer_exception_recovery(
+            exc,
+            fallback_task_id=fallback_task_id,
+            failed_model_id=failed_model_id,
+            model_router=model_router,
+            escalated_tier_by_task=escalated_tier_by_task,
+            config=config,
             log=log,
             cycle_number=cycle_number,
+            resume=_resume_after_recovery,
         )
-        if skipped:
-            result.skipped_tasks.extend(skipped)
-            resume_exclude.update(task.task_id for task in skipped)
-        if dropped and prior_completed_task_ids is not None:
-            # A stale id must not be merged back in by a later history write.
-            for task_id in dropped:
-                while task_id in prior_completed_task_ids:
-                    prior_completed_task_ids.remove(task_id)
 
-        _raise_if_interrupted(
-            interrupt,
-            cycle_number=cycle_number,
-            phase="resolve",
+    def _consume_task_budget() -> None:
+        nonlocal tasks_remaining, iteration_free, iteration_spins
+        iteration_spins = 0
+        if not iteration_free:
+            tasks_remaining -= 1
+        was_free = iteration_free
+        iteration_free = tasks_remaining <= 0 and _scored_loop_continues(
+            config, iteration_state
         )
-        if tracker.enabled:
-            tracker.persist(
-                cycle_number=cycle_number,
-                total_cycles=config.cycles,
-                phase="resolve",
-                last_event="resolving next task",
+        if iteration_free and not was_free:
+            log.log_warning(
+                "Scaffold budget is spent and the scored loop is still open; "
+                "continuing until a stop rule",
+                completed_cycles=result.completed_cycles,
+                requested_cycles=config.cycles,
             )
-        if not lookup.found:
-            if config.dry_run:
-                return _finish_dry_run_idle(
-                    config,
-                    result=result,
-                    lookup=lookup,
-                    resume_exclude=resume_exclude,
-                    raw_list_pending=raw_list_pending,
-                    tracker=tracker,
-                    prior_completed_task_ids=prior_completed_task_ids,
-                    log=log,
-                    cycle_number=cycle_number,
+
+    def _after_task_turn(
+        task_id: int,
+        *,
+        verification_result: str | None = None,
+        cloud_finished: bool = False,
+        is_recovery_run: bool = False,
+    ) -> None:
+        nonlocal reopen_attempts, recovery_attempts
+        if is_recovery_run:
+            recovery_attempts += 1
+            result.recovery_attempts = recovery_attempts
+            return
+        if verification_result == "reopened":
+            reopen_attempts += 1
+            result.reopen_attempts = reopen_attempts
+            recovery_state.guard.record_non_advance(task_id)
+            return
+        if cloud_finished:
+            counts_as_done = True
+        elif verification_result in {"passed", "dry-run"}:
+            # Verified local and dry-run turns count toward the task budget.
+            counts_as_done = True
+        elif verification_result is not None:
+            counts_as_done = task_is_done(task_id) is True
+        else:
+            counts_as_done = task_is_done(task_id) is True
+        if not counts_as_done or task_id in completed_task_ids_this_run:
+            if not counts_as_done:
+                recovery_state.guard.record_non_advance(task_id)
+            return
+        recovery_state.guard.reset_non_advance(task_id)
+        completed_task_ids_this_run.add(task_id)
+        excluded_models_by_task.pop(task_id, None)
+        escalated_tier_by_task.pop(task_id, None)
+        result.completed_tasks += 1
+        result.completed_cycles = result.completed_tasks
+        update_desk_run_result_context(cycles_finished=result.completed_cycles)
+        _consume_task_budget()
+
+    try:
+        while tasks_remaining > 0 or iteration_free:
+            attempt_number += 1
+            total_attempts += 1
+            cycle_number = attempt_number
+            if total_attempts >= max_total_attempts:
+                result.phase_stop = "attempt_limit"
+                result.phase_stop_exit = 2
+                print(
+                    "Run stopped: total loop attempts "
+                    f"({total_attempts}) reached the safety limit ({max_total_attempts})",
+                    file=sys.stderr,
                 )
-            action = _advance_when_no_eligible_task(
+                tracker.mark_completed()
+                return result
+            _raise_if_interrupted(interrupt, cycle_number=cycle_number, phase="idle")
+            if tracker.enabled:
+                tracker.persist(
+                    cycle_number=cycle_number,
+                    total_cycles=config.cycles,
+                    phase="idle",
+                    last_event="waiting to start cycle",
+                )
+
+            lookup, skipped, dropped = _resolve_runnable_task(
                 config,
-                result=result,
-                lookup=lookup,
+                resolve_selected=resolve_selected,
+                completed_task_ids=completed_task_ids,
                 resume_exclude=resume_exclude,
-                raw_get_next_task=raw_get_next_task,
-                raw_list_pending=raw_list_pending,
+                task_is_done=task_is_done,
                 log=log,
-                tracker=tracker,
-                prior_completed_task_ids=prior_completed_task_ids,
-                api_key=api_key,
-                stop_requested=(
-                    (lambda: interrupt.stop_requested) if interrupt is not None else None
-                ),
                 cycle_number=cycle_number,
             )
-            if action == "retry":
-                phase_steps += 1
-                if phase_steps > _MAX_PHASE_STEPS_PER_RUN:
-                    result.phase_stop = "error"
-                    result.phase_stop_exit = 2
-                    result.phase_run_stop = phase_run_stop_from_step_limit()
-                    return _finish_idle_run(
+            if skipped:
+                result.skipped_tasks.extend(skipped)
+                resume_exclude.update(task.task_id for task in skipped)
+            if dropped and prior_completed_task_ids is not None:
+                # A stale id must not be merged back in by a later history write.
+                for task_id in dropped:
+                    while task_id in prior_completed_task_ids:
+                        prior_completed_task_ids.remove(task_id)
+
+            _raise_if_interrupted(
+                interrupt,
+                cycle_number=cycle_number,
+                phase="resolve",
+            )
+            if tracker.enabled:
+                tracker.persist(
+                    cycle_number=cycle_number,
+                    total_cycles=config.cycles,
+                    phase="resolve",
+                    last_event="resolving next task",
+                )
+            if not lookup.found:
+                if config.dry_run:
+                    return _finish_dry_run_idle(
                         config,
                         result=result,
                         lookup=lookup,
+                        resume_exclude=resume_exclude,
+                        raw_list_pending=raw_list_pending,
                         tracker=tracker,
                         prior_completed_task_ids=prior_completed_task_ids,
                         log=log,
-                        message=(
-                            "Phase steps exceeded the per-run limit; "
-                            "stopping without treating the queue as finished"
-                        ),
-                        empty_queue=False,
                         cycle_number=cycle_number,
                     )
-                # Gate checks and replans are not task cycles.
-                attempt_number -= 1
-                continue
-            return result
+                try:
+                    action = _advance_when_no_eligible_task(
+                        config,
+                        result=result,
+                        lookup=lookup,
+                        resume_exclude=resume_exclude,
+                        raw_get_next_task=raw_get_next_task,
+                        raw_list_pending=raw_list_pending,
+                        log=log,
+                        tracker=tracker,
+                        prior_completed_task_ids=prior_completed_task_ids,
+                        api_key=api_key,
+                        stop_requested=(
+                            (lambda: interrupt.stop_requested) if interrupt is not None else None
+                        ),
+                        cycle_number=cycle_number,
+                        iteration_state=iteration_state,
+                        verification_tier_state=verification_tier_state,
+                        interrupt=interrupt,
+                    )
+                except Exception as exc:
+                    if _offer_exception_recovery(exc):
+                        continue
+                    raise
+                if action in {"retry", "retry-iteration"}:
+                    if action == "retry-iteration":
+                        iteration_spins += 1
+                        if iteration_spins > _MAX_ITERATION_SPINS:
+                            result.phase_stop = "error"
+                            result.phase_stop_exit = 2
+                            result.phase_run_stop = PhaseRunStop(
+                                outcome="error",
+                                exit_code=2,
+                                reason="iteration kept promoting without a task to run",
+                            )
+                            return _finish_idle_run(
+                                config,
+                                result=result,
+                                lookup=lookup,
+                                tracker=tracker,
+                                prior_completed_task_ids=prior_completed_task_ids,
+                                log=log,
+                                message=(
+                                    "Iteration kept promoting without a task to run; "
+                                    "stopping without treating the queue as finished"
+                                ),
+                                empty_queue=False,
+                                cycle_number=cycle_number,
+                            )
+                    else:
+                        phase_steps += 1
+                        if phase_steps > _MAX_PHASE_STEPS_PER_RUN:
+                            result.phase_stop = "error"
+                            result.phase_stop_exit = 2
+                            result.phase_run_stop = phase_run_stop_from_step_limit()
+                            if _resume_after_recovery(
+                                kind="phase_step_limit",
+                                exit_code=2,
+                                incident_key="phase_step_limit",
+                                error_text="Phase steps exceeded the per-run limit",
+                            ):
+                                phase_steps = 0
+                                result.phase_stop = None
+                                result.phase_stop_exit = None
+                                result.phase_run_stop = None
+                                attempt_number -= 1
+                                total_attempts -= 1
+                                continue
+                            return _finish_idle_run(
+                                config,
+                                result=result,
+                                lookup=lookup,
+                                tracker=tracker,
+                                prior_completed_task_ids=prior_completed_task_ids,
+                                log=log,
+                                message=(
+                                    "Phase steps exceeded the per-run limit; "
+                                    "stopping without treating the queue as finished"
+                                ),
+                                empty_queue=False,
+                                cycle_number=cycle_number,
+                            )
+                    # Gate checks, replans, and iteration promotions are not task cycles.
+                    attempt_number -= 1
+                    total_attempts -= 1
+                    continue
+                if result.phase_stop == "stuck" and result.phase_stop_exit == 5:
+                    stuck_reason = "stuck phase"
+                    if result.phase_run_stop is not None and result.phase_run_stop.reason:
+                        stuck_reason = result.phase_run_stop.reason
+                    if _resume_after_recovery(
+                        kind="stuck_phase",
+                        exit_code=5,
+                        incident_key="stuck_phase",
+                        error_text=stuck_reason,
+                    ):
+                        result.phase_stop = None
+                        result.phase_stop_exit = None
+                        result.phase_run_stop = None
+                        attempt_number -= 1
+                        total_attempts -= 1
+                        continue
+                return result
 
-        if lookup.found and lookup.task is not None and tracker.enabled:
-            tracker.persist(
-                cycle_number=cycle_number,
-                total_cycles=config.cycles,
-                phase="resolve",
-                last_event="task selected",
-                task_id=lookup.task.numeric_id,
-                task_title=lookup.task.title,
-            )
-
-        assert lookup.task is not None
-        resumed = _resume_one_parallel_record(
-            config,
-            task_id=lookup.task.numeric_id,
-            status=lookup.task.status,
-            cycle_number=cycle_number,
-            model_router=model_router,
-            make_session=make_session,
-            interrupt=interrupt,
-        )
-        if resumed not in {"none", "main"}:
-            # One resumed record consumes one cycle. The next iteration still
-            # runs phase gates when nothing is eligible, including after a park.
-            result.completed_cycles += 1
-            cycles_remaining -= 1
-            cycle_index += 1
-            continue
-        batch_plan = _plan_and_mark_local_batch(
-            config,
-            anchor_id=lookup.task.numeric_id,
-            cycles_remaining=cycles_remaining,
-            log=log,
-            cycle_number=cycle_number,
-            recover_fn=lambda task_ids, paths: _recover_dirty_main_checkout(
-                config,
-                task_ids=task_ids,
-                paths=paths,
-                model_router=model_router,
-                make_session=make_session,
-                log=log,
-                cycle_number=cycle_number,
-            ),
-        )
-        if (
-            batch_plan is not None
-            and len(batch_plan.task_ids) >= 2
-            and not config.dry_run
-        ):
-            _run_parallel_worktree_batch(
-                config,
-                task_ids=batch_plan.task_ids,
-                cycle_number=cycle_number,
-                model_router=model_router,
-                make_session=make_session,
-                log=log,
-                interrupt=interrupt,
-            )
-            if tracker.enabled:
-                tracker.mark_completed()
-            return result
-        if not config.dry_run and _task_is_cloud(config, lookup.task):
-            cloud_result = run_cloud_cycle(
-                CloudCycleContext(
-                    config=config,
-                    cloud_sdk=cloud_sdk,
-                    api_key=api_key,
-                    log=log,
+            if lookup.found and lookup.task is not None and tracker.enabled:
+                tracker.persist(
                     cycle_number=cycle_number,
-                    get_next_task_fn=raw_get_next_task,
-                    exclude_task_ids=set(resume_exclude),
-                    clock=cloud_clock,
-                    sleep_fn=cloud_sleep,
-                    state_tracker=tracker if tracker.enabled else None,
-                    interrupt=interrupt,
-                ),
-                lookup.task,
-            )
-            finished = getattr(cloud_result.outcome, "kind", None) == "finished"
-            if finished:
-                result.cloud_outcome = None
-            else:
-                result.cloud_outcome = cloud_result.outcome
-                _hold_failed_cloud_task(
-                    config,
-                    task=lookup.task,
-                    outcome=cloud_result.outcome,
-                    held=result.held,
-                    resume_exclude=resume_exclude,
-                    log=log,
-                    cycle_number=cycle_number,
+                    total_cycles=config.cycles,
+                    phase="resolve",
+                    last_event="task selected",
+                    task_id=lookup.task.numeric_id,
+                    task_title=lookup.task.title,
                 )
-            result.outcomes.append(cloud_result.cycle)
-            if finished:
-                session_completed_ids.append(cloud_result.cycle.task_id)
+
+            assert lookup.task is not None
+            routed_model_id = _route_for_task(
+                model_router,
+                lookup.task.numeric_id,
+                escalated_tier_by_task,
+            ).model.id
+            loop_incident = _loop_incident_for_task(
+                recovery_state.guard,
+                lookup.task.numeric_id,
+            )
+            if loop_incident is not None and _recovery_should_invoke(recovery_state):
+                incident_key, affected_ids = loop_incident
+                if _resume_after_recovery(
+                    kind="loop_detected",
+                    exit_code=2,
+                    incident_key=incident_key,
+                    error_text=incident_key,
+                    affected_task_ids=affected_ids,
+                ):
+                    attempt_number -= 1
+                    total_attempts -= 1
+                    continue
+                result.phase_stop = "loop_detected"
+                result.phase_stop_exit = 2
+                tracker.mark_completed()
+                return result
+            try:
+                resumed = _resume_one_parallel_record(
+                    config,
+                    task_id=lookup.task.numeric_id,
+                    status=lookup.task.status,
+                    cycle_number=cycle_number,
+                    model_router=model_router,
+                    make_session=make_session,
+                    interrupt=interrupt,
+                    log=log,
+                    escalated_tier_by_task=escalated_tier_by_task,
+                )
+            except Exception as exc:
+                if _offer_exception_recovery(
+                    exc,
+                    fallback_task_id=lookup.task.numeric_id,
+                    failed_model_id=routed_model_id,
+                ):
+                    continue
+                raise
+            if resumed not in {"none", "main"}:
+                # Parallel resume turns count against the attempt cap only until the
+                # task lands as done. The next iteration still runs phase gates when
+                # nothing is eligible, including after a park.
+                _after_task_turn(lookup.task.numeric_id)
+                cycle_index += 1
+                continue
+            try:
+                batch_plan = _plan_and_mark_local_batch(
+                    config,
+                    anchor_id=lookup.task.numeric_id,
+                    cycles_remaining=tasks_remaining,
+                    log=log,
+                    cycle_number=cycle_number,
+                    recover_fn=lambda task_ids, paths: _recover_dirty_main_checkout(
+                        config,
+                        task_ids=task_ids,
+                        paths=paths,
+                        model_router=model_router,
+                        make_session=make_session,
+                        log=log,
+                        cycle_number=cycle_number,
+                        completed_cycles=result.completed_cycles,
+                        escalated_tier_by_task=escalated_tier_by_task,
+                    ),
+                )
+            except Exception as exc:
+                if _offer_exception_recovery(
+                    exc,
+                    fallback_task_id=lookup.task.numeric_id,
+                    failed_model_id=routed_model_id,
+                ):
+                    continue
+                raise
+            if (
+                batch_plan is not None
+                and len(batch_plan.task_ids) >= 2
+                and not config.dry_run
+            ):
+                batch_queue_snapshot = _capture_queue_snapshot(
+                    config,
+                    list_pending_fn=raw_list_pending,
+                    current_task_id=lookup.task.numeric_id,
+                    session_completed_ids=session_completed_ids,
+                )
+                try:
+                    _run_parallel_worktree_batch(
+                        config,
+                        task_ids=batch_plan.task_ids,
+                        cycle_number=cycle_number,
+                        completed_cycles=result.completed_cycles,
+                        queue_snapshot=batch_queue_snapshot,
+                        model_router=model_router,
+                        make_session=make_session,
+                        log=log,
+                        interrupt=interrupt,
+                        escalated_tier_by_task=escalated_tier_by_task,
+                    )
+                except Exception as exc:
+                    if _offer_exception_recovery(
+                        exc,
+                        fallback_task_id=lookup.task.numeric_id,
+                        failed_model_id=routed_model_id,
+                    ):
+                        continue
+                    raise
+                if tracker.enabled:
+                    tracker.mark_completed()
+                return result
+            if not config.dry_run and _task_is_cloud(config, lookup.task):
+                cloud_result = run_cloud_cycle(
+                    CloudCycleContext(
+                        config=config,
+                        cloud_sdk=cloud_sdk,
+                        api_key=api_key,
+                        log=log,
+                        cycle_number=cycle_number,
+                        get_next_task_fn=raw_get_next_task,
+                        exclude_task_ids=set(resume_exclude),
+                        clock=cloud_clock,
+                        sleep_fn=cloud_sleep,
+                        state_tracker=tracker if tracker.enabled else None,
+                        interrupt=interrupt,
+                    ),
+                    lookup.task,
+                )
+                finished = getattr(cloud_result.outcome, "kind", None) == "finished"
+                if finished:
+                    result.cloud_outcome = None
+                else:
+                    result.cloud_outcome = cloud_result.outcome
+                    _hold_failed_cloud_task(
+                        config,
+                        task=lookup.task,
+                        outcome=cloud_result.outcome,
+                        held=result.held,
+                        resume_exclude=resume_exclude,
+                        log=log,
+                        cycle_number=cycle_number,
+                    )
+                result.outcomes.append(cloud_result.cycle)
+                if finished:
+                    session_completed_ids.append(cloud_result.cycle.task_id)
+                    _persist_run_history(
+                        config,
+                        completed_task_ids=[
+                            item.task_id
+                            for item in result.outcomes
+                            if item.verification_result not in {"remote_failure", "PreconditionFailure"}
+                        ],
+                        prior_completed_task_ids=prior_completed_task_ids,
+                    )
+                _after_task_turn(
+                    cloud_result.cycle.task_id,
+                    verification_result=cloud_result.cycle.verification_result,
+                    cloud_finished=finished,
+                )
+                cycle_index += 1
+                continue
+
+            queue_snapshot = _capture_queue_snapshot(
+                config,
+                list_pending_fn=raw_list_pending,
+                current_task_id=lookup.task.numeric_id,
+                session_completed_ids=session_completed_ids,
+            )
+
+            cycle_restored_paths: set[str] = set()
+            try:
+                active_task_id = lookup.task.numeric_id
+                outcome = _run_cycle_with_retry(
+                    config,
+                    cycle_index=cycle_index,
+                    cycle_number=cycle_number,
+                    use_first_prompt_for_cycle_one=startup.use_first_prompt_for_cycle_one
+                    and cycle_index == 0,
+                    lookup=lookup,
+                    raw_get_next_task=raw_get_next_task,
+                    get_task_by_id_fn=get_task_by_id_fn,
+                    model_router=model_router,
+                    make_session=make_session,
+                    log=log,
+                    interrupt=interrupt,
+                    state_tracker=tracker if tracker.enabled else None,
+                    sleep_fn=sleep,
+                    queue_snapshot=queue_snapshot,
+                    exclude_task_ids=set(resume_exclude),
+                    list_pending_fn=raw_list_pending,
+                    iteration_state=iteration_state,
+                    uncommitted_completions=uncommitted_completions,
+                    excluded_models=excluded_models_by_task.get(active_task_id),
+                    fallback_resume_note=fallback_notes_by_task.pop(active_task_id, None),
+                    verification_baseline=verification_baseline,
+                    known_baseline_failures=known_baseline_failures,
+                    escalated_tier_by_task=escalated_tier_by_task,
+                    verification_tier_state=verification_tier_state,
+                    run_start_porcelain=run_start_porcelain,
+                    consecutive_restored_paths=consecutive_restored_paths,
+                    cycle_restored_paths=cycle_restored_paths,
+                )
+            except Exception as exc:
+                if escalate_repeated_path_breach(
+                    exc,
+                    consecutive_restored_paths=consecutive_restored_paths,
+                    task_id=lookup.task.numeric_id,
+                    resume=_resume_after_recovery,
+                ):
+                    continue
+                if _offer_exception_recovery(
+                    exc,
+                    fallback_task_id=lookup.task.numeric_id,
+                    failed_model_id=routed_model_id,
+                ):
+                    continue
+                raise
+            finally:
+                reset_unrestored_paths(consecutive_restored_paths, cycle_restored_paths)
+            result.outcomes.append(outcome)
+            if outcome.verification_result != "reopened":
+                session_completed_ids.append(outcome.task_id)
+            _after_task_turn(
+                outcome.task_id,
+                verification_result=outcome.verification_result,
+            )
+            if not config.dry_run and outcome.model_id != CLOUD_CYCLE_MODEL_ID:
+                _maybe_run_between_cycle_maintenance(
+                    config,
+                    outcome=outcome,
+                    monitor=health_monitor,
+                    result=result,
+                    verification_baseline=verification_baseline,
+                    known_baseline_failures=known_baseline_failures,
+                    api_key=api_key,
+                    run_maintenance_fn=run_maintenance_fn,
+                    tracker=tracker,
+                    log=log,
+                    interrupt=interrupt,
+                )
+            cycle_index += 1
+            if config.dry_run:
+                resume_exclude.add(outcome.task_id)
+            # Persist right after the store says ``done`` (reconciled inside the
+            # cycle) so a later hard kill cannot lose or invent completed ids.
+            # A reopen leaves the current task in progress, so it is not history.
+            if not config.dry_run:
                 _persist_run_history(
                     config,
                     completed_task_ids=[
                         item.task_id
                         for item in result.outcomes
-                        if item.verification_result not in {"remote_failure", "PreconditionFailure"}
+                        if item.verification_result != "reopened"
                     ],
                     prior_completed_task_ids=prior_completed_task_ids,
                 )
-            result.completed_cycles += 1
-            cycles_remaining -= 1
-            cycle_index += 1
-            continue
+            if iteration_state.get("finished"):
+                active_tag = _resolve_active_tag(config)
+                _run_tag_final_verification(
+                    config,
+                    tag=active_tag,
+                    cycle_number=cycle_number,
+                    verification_tier_state=verification_tier_state,
+                    log=log,
+                    interrupt=interrupt,
+                )
+                result.empty_queue = True
+                result.empty_queue_tag = active_tag
+                tracker.mark_completed()
+                return result
 
-        queue_snapshot = _capture_queue_snapshot(
-            config,
-            list_pending_fn=raw_list_pending,
-            current_task_id=lookup.task.numeric_id,
-            session_completed_ids=session_completed_ids,
-        )
+        _raise_if_iteration_objective_missing(config)
 
-        outcome = _run_cycle_with_retry(
-            config,
-            cycle_index=cycle_index,
-            cycle_number=cycle_number,
-            use_first_prompt_for_cycle_one=startup.use_first_prompt_for_cycle_one
-            and cycle_index == 0,
-            lookup=lookup,
-            raw_get_next_task=raw_get_next_task,
-            get_task_by_id_fn=get_task_by_id_fn,
-            model_router=model_router,
-            make_session=make_session,
-            log=log,
-            interrupt=interrupt,
-            state_tracker=tracker if tracker.enabled else None,
-            sleep_fn=sleep,
-            queue_snapshot=queue_snapshot,
-            exclude_task_ids=set(resume_exclude),
-            list_pending_fn=raw_list_pending,
-        )
-        result.outcomes.append(outcome)
-        if outcome.verification_result != "reopened":
-            session_completed_ids.append(outcome.task_id)
-        result.completed_cycles += 1
-        cycles_remaining -= 1
-        cycle_index += 1
-        if config.dry_run:
-            resume_exclude.add(outcome.task_id)
-        # Persist right after the store says ``done`` (reconciled inside the
-        # cycle) so a later hard kill cannot lose or invent completed ids.
-        # A reopen leaves the current task in progress, so it is not history.
-        if not config.dry_run:
-            _persist_run_history(
+        if result.held:
+            lookup, _skipped, _dropped = _resolve_runnable_task(
                 config,
-                completed_task_ids=[
-                    item.task_id
-                    for item in result.outcomes
-                    if item.verification_result != "reopened"
-                ],
-                prior_completed_task_ids=prior_completed_task_ids,
-            )
-
-    if result.held:
-        lookup, _skipped, _dropped = _resolve_runnable_task(
-            config,
-            resolve_selected=resolve_selected,
-            completed_task_ids=completed_task_ids,
-            resume_exclude=resume_exclude,
-            task_is_done=task_is_done,
-            log=log,
-            cycle_number=max(cycle_index, 1),
-        )
-        if not lookup.found:
-            held_stop = _finish_if_held_cloud_tasks(
-                config,
-                result=result,
-                lookup=lookup,
+                resolve_selected=resolve_selected,
+                completed_task_ids=completed_task_ids,
                 resume_exclude=resume_exclude,
-                raw_get_next_task=raw_get_next_task,
-                tracker=tracker,
-                prior_completed_task_ids=prior_completed_task_ids,
+                task_is_done=task_is_done,
                 log=log,
                 cycle_number=max(cycle_index, 1),
             )
-            if held_stop == "stop":
-                return result
+            if not lookup.found:
+                held_stop = _finish_if_held_cloud_tasks(
+                    config,
+                    result=result,
+                    lookup=lookup,
+                    resume_exclude=resume_exclude,
+                    raw_get_next_task=raw_get_next_task,
+                    tracker=tracker,
+                    prior_completed_task_ids=prior_completed_task_ids,
+                    log=log,
+                    cycle_number=max(cycle_index, 1),
+                )
+                if held_stop == "stop":
+                    return result
 
-    tracker.mark_completed()
-    if result.completed_cycles > 0 and not config.dry_run:
-        completed_task_ids_run = [
-            outcome.task_id
-            for outcome in result.outcomes
-            if outcome.verification_result != "reopened"
-        ]
-        _persist_run_history(
-            config,
-            completed_task_ids=completed_task_ids_run,
-            prior_completed_task_ids=prior_completed_task_ids,
-        )
-    return result
+        tracker.mark_completed()
+        if result.completed_cycles > 0 and not config.dry_run:
+            completed_task_ids_run = [
+                outcome.task_id
+                for outcome in result.outcomes
+                if outcome.verification_result != "reopened"
+            ]
+            _persist_run_history(
+                config,
+                completed_task_ids=completed_task_ids_run,
+                prior_completed_task_ids=prior_completed_task_ids,
+            )
+        return result
+    finally:
+        _recovery_run.reset(recovery_token)

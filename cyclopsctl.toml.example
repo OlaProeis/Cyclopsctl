@@ -21,6 +21,7 @@
 project_root = "/path/to/your/project"
 
 # Number of implement → update cycles to run (required).
+# Top-level tasks = N is an alias for cycles (scalar only; not alongside [tasks]).
 cycles = 5
 
 # First-run implementation prompt file (required for greenfield bootstrap only).
@@ -57,7 +58,13 @@ default_model = "composer-2.5"
 # advanced_model = "neon"      # neon | opus | fable | grok
 # fable_enabled = true         # false forces Grok when advanced_model is fable or unset
 # opus_enabled = true          # false forces Grok when advanced_model is opus
+# escalate_on_failure = true   # on reopen/retry, bump task tier for the rest of the run
 # rules_file = "routing.json"  # optional JSON file with rules/fallback keys
+#
+# [routing.tiers]
+# low = "composer"
+# medium = "grok"
+# high = "neon"
 #
 # [[routing.rules]]
 # min_score = 1
@@ -78,6 +85,7 @@ default_model = "composer-2.5"
 # [routing.fallback]
 # model = "composer-2.5"
 # missing_score = "composer-2.5"
+# missing_tier = "composer-2.5"
 
 # Disable the Rich live dashboard and emit plain text logs (optional).
 # Useful for CI and log capture. Default: false
@@ -158,7 +166,12 @@ strict_handover = false
 #   run_by:            "orchestrator" (default) | "agent" (legacy: agent runs
 #                      the suite once itself) | "off"
 #   command:           the command; default = the handover's ## Verification block
-#   every_n_cycles:    run only every Nth cycle (default 1)
+#   every_n_cycles:    run only every Nth cycle (default 1; still honored when mode = "full")
+#   mode:              "targeted" (default) | "full" — two-tier scheduling (see full_* keys)
+#   targeted_command:  command for targeted cycles (default "" = use command / handover block)
+#   full_every_n_cycles: run the full command every N cycles in targeted mode (default 5; >= 0)
+#   full_on_tag_complete: when mode = "targeted", run full verification when the tag queue empties
+#                         (default true)
 #   timeout_minutes:   kill the run after this long (0 disables; default 30)
 #   max_fix_attempts:  same-agent fix rounds after a red run (default 1)
 #   on_failure:        "continue" (default: task still marked done, a runtime
@@ -168,9 +181,30 @@ strict_handover = false
 # run_by = "orchestrator"
 # command = "cargo test"
 # every_n_cycles = 1
+# mode = "targeted"
+# targeted_command = ""
+# full_every_n_cycles = 5
+# full_on_tag_complete = true
 # timeout_minutes = 30
 # max_fix_attempts = 1
 # on_failure = "continue"
+# flake_retry = true
+# When true, repeat the suite once on failure before verify-fix (orchestrator only).
+# escalate_new_regressions = true
+# When true with [recovery] enabled, new task regressions may escalate to recovery once.
+
+# Bounded run-health maintenance between cycles (optional; outside tasks.json).
+# [maintenance]
+# enabled = true
+# max_runs_per_invocation = 2
+# cooldown_tasks = 5
+# persistent_red_threshold = 2
+# slowdown_ratio = 2.0
+# slowdown_min_delta_seconds = 120
+# slowdown_consecutive = 2
+# chronic_flake_count = 3
+# model = ""
+# timeout_seconds = 900
 
 # Iteration loop: measure, plan, and caps (optional).
 # Measurements before the loop stops. The PRD may set a higher number on the objective.
@@ -187,11 +221,29 @@ strict_handover = false
 # plan_timeout_seconds = 900
 # auto uses resolve_replan_model (the Composer preset parse-prd uses).
 # model = "auto"
+# Consecutive qualifying improvements before a best update commits.
+# confirm_runs = 1
+# Minimum score improvement to count as strict improvement (0 accepts any gain).
+# min_delta = 0.0
+# Optional spend cap for the iteration loop; omit for no budget limit.
+# max_cost = 100.0
+# Globs for verification assets the loop must not modify (relative POSIX, no ..).
+# protected_paths = ["tests/oracle/**", "benchmarks/**"]
+# Globs retained across tree restore/commit (must not overlap .git or .cyclopsctl).
+# preserve_paths = ["docs/experiments/**"]
+# Optional per-stage timeouts; omit to use measure_timeout_seconds for check/screen.
+# check_timeout_seconds = 120
+# screen_timeout_seconds = 60
+# Plateau streak before injecting a stagnation-pivot planner directive (should be < plateau).
+# pivot_after = 1
+# Planner prompt domain: default, research, or lean.
+# domain = "default"
 
 # Project memory automation (optional).
 #   nudge:                after the update phase, if no fact was appended and the
-#                         task complexity >= nudge_min_complexity, send one short
-#                         same-agent follow-up asking for 1-3 durable facts
+#                         task tier >= nudge_min_tier (or legacy complexity >=
+#                         nudge_min_complexity when no tier is recorded), send one
+#                         short same-agent follow-up asking for 1-3 durable facts
 #   auto_runtime_facts:   record budget breaches, run drops, model fallbacks and
 #                         handover-restore violations as facts automatically
 #   policy_max_chars:     allowlisted ai-context.md; over this, doctor warns (text
@@ -207,6 +259,7 @@ strict_handover = false
 # [memory]
 # nudge = true
 # nudge_min_complexity = 5
+# nudge_min_tier = "medium"      # minimum task tier (low/medium/high) for memory nudge follow-up
 # auto_runtime_facts = true
 # policy_max_chars = 8000
 # topic_max_chars = 4000
@@ -214,6 +267,23 @@ strict_handover = false
 # topics_max_chars = 8000
 # review = "auto"
 # review_timeout_seconds = 600
+
+# Bounded diagnostic/repair agent on loops and recoverable errors (optional).
+#   enabled:                  strict bool (default true)
+#   loop_threshold:             reopens / non-advancing attempts before recovery (1-10)
+#   max_attempts_per_incident:  recovery runs per incident (1-5)
+#   max_attempts_per_run:       recovery runs per cyclopsctl invocation (1-20)
+#   max_total_attempts_factor:  hard cap multiplier on total loop iterations (2-20)
+#   model:                      blank uses the Grok standard preset; explicit id like [audit]
+#   timeout_seconds:            wall clock for one recovery agent run (>= 30)
+# [recovery]
+# enabled = true
+# loop_threshold = 3
+# max_attempts_per_incident = 2
+# max_attempts_per_run = 6
+# max_total_attempts_factor = 4
+# model = ""
+# timeout_seconds = 900
 
 # Durable logs (optional). Everything under .cyclopsctl/logs/ by default:
 #   cycles.jsonl     one JSON record per cycle start/completion/warning/error
@@ -268,12 +338,16 @@ strict_handover = false
 # the pipeline desk is running. Default: true. See docs/archive/prd-pipeline-desk.md.
 # [desk]
 # auto_start = true
+# max_restarts_without_progress = 3   # integer 1-10; desk native-crash restart budget
+# restart_backoff_seconds = [5, 15, 30]  # non-empty list of integers 0-600 (seconds)
+# plain_on_native_crash = true        # plain stderr when the desk subprocess dies
 
-# Per-task git commits on the main checkout (optional; commit behavior lands in a
-# later task). When true, cyclopsctl becomes the committer after a successful local
-# cycle; agents are still told not to commit.
+# Per-task git commits on the main checkout (optional). When true, cyclopsctl
+# becomes the committer after a successful local cycle; agents are still told
+# not to commit.
 # [git]
 # commit_per_task = true
+# require_clean_start = false         # refuse run launch when the worktree is dirty
 
 # Local parallel agents (optional). max_agents may be 1, 2, or 3; any other
 # integer fails config load. Default is 1.
@@ -301,6 +375,29 @@ enabled = false
 # model = ""
 # timeout_seconds = 3600
 # poll_seconds = 15
+
+# Read-only multi-agent audit of the target repository (see docs/archive/prd-audit.md).
+#   max_slices:              most worker agents started in one run
+#   files_per_slice:         most files named in one worker prompt
+#   max_file_bytes:          larger source files are listed as not reviewed
+#   max_parallel:            workers at once; only 1 is supported today
+#   worker_timeout_seconds:  wall clock for one worker, then cancel
+#   merge_timeout_seconds:   wall clock for the merge pass, then cancel
+#   scanner_timeout_seconds: wall clock for each scanner binary
+#   quote_max_lines:         longer quotes are discarded
+#   worker_model:            blank = Composer standard preset (ignores [routing])
+#   merge_model:             blank = Grok 4.7 standard preset (ignores [routing])
+[audit]
+# max_slices = 6
+# files_per_slice = 15
+# max_file_bytes = 100000
+# max_parallel = 1
+# worker_timeout_seconds = 900
+# merge_timeout_seconds = 600
+# scanner_timeout_seconds = 600
+# quote_max_lines = 8
+# worker_model = ""
+# merge_model = ""
 
 [tasks]
 backend = "native"

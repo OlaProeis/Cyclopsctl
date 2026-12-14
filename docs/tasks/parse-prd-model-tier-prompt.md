@@ -1,6 +1,6 @@
 # Parse-PRD prompt: model tier fields
 
-Model-facing rules in `src/cyclopsctl/templates/parse-prd-prompt.md` for capability-tier routing (`docs/prd-model-tier-routing.md`). Runtime validation and auto report persistence are in `docs/tasks/parse-prd-model-tier-validation.md`; store field allowlists are in `docs/tasks/task-tier-fields.md`.
+Model-facing rules in `src/cyclopsctl/templates/parse-prd-prompt.md` for capability-tier routing (`docs/archive/prd-model-tier-routing.md`). Runtime validation and auto report persistence are in `docs/tasks/parse-prd-model-tier-validation.md`; store field allowlists are in `docs/tasks/task-tier-fields.md`.
 
 ## What changed
 

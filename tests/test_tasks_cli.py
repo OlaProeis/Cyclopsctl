@@ -613,8 +613,42 @@ def test_cli_list_all_default_shows_table(project_root: Path, capsys):
     assert "Beta" in captured.out
     assert "done" in captured.out
     assert "pending" in captured.out
-    assert "Complexity" in captured.out
+    assert "Tier" in captured.out
     assert "1" in captured.out
+
+
+def test_cli_list_displays_model_tier_and_oversized(project_root: Path, capsys):
+    _seed_tasks(
+        project_root,
+        [
+            {**_sample_task(1, title="Low task", status="done"), "modelTier": "low"},
+            {**_sample_task(2, title="Medium task", status="pending"), "modelTier": "medium"},
+            {
+                **_sample_task(3, title="Big task", status="pending"),
+                "modelTier": "high",
+                "oversized": True,
+            },
+            _sample_task(4, title="Legacy score", status="pending", complexity=7),
+            _sample_task(5, title="Unscored", status="pending"),
+        ],
+    )
+
+    code = main(["tasks", "list", "--project-root", str(project_root)])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "Tier" in captured.out
+    assert "low" in captured.out
+    assert "medium" in captured.out
+    assert "high (oversized)" in captured.out
+    assert "7" in captured.out
+
+    code = main(["tasks", "list", "--plain-table", "--project-root", str(project_root)])
+    plain = capsys.readouterr().out
+    assert code == 0
+    assert "Tier" in plain
+    assert "low" in plain
+    assert "medium" in plain
+    assert "high (oversized)" in plain
 
 
 def test_cli_list_done_filter(project_root: Path, capsys):

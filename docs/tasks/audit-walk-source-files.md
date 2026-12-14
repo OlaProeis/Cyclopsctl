@@ -1,6 +1,6 @@
 # Audit source file walk
 
-`cyclopsctl.audit.walk_source_files` is the shared, pure-Python inventory pass for the read-only audit command and later factory phases. It does not call agents, rank files, or write `plan.json`.
+`cyclopsctl.audit.walk_source_files` is the shared, pure-Python inventory pass for the read-only audit command and later factory phases. The function does not call agents, rank files, or write `plan.json`. Ranking and `plan.json` live in `docs/tasks/audit-plan.md`.
 
 ## API
 
@@ -30,8 +30,9 @@ for rel in walk_source_files(Path("."), max_file_bytes=100_000):
 ## Related docs
 
 - `[audit]` size default: `docs/setup/audit-config.md` (`max_file_bytes`).
+- Ranking and `plan.json`: `docs/tasks/audit-plan.md`.
 - CLI entry (orchestration still lands in later tasks): `docs/cli/audit-cli.md`.
-- PRD: `docs/prd-audit.md`.
+- PRD: `docs/archive/prd-audit.md`.
 
 ## Tests
 

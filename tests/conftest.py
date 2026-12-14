@@ -149,6 +149,7 @@ def seed_native_tasks(
             "title": f"Task {task_id}",
             "status": "pending",
             "dependencies": [],
+            "modelTier": "low",
         }
         for task_id in task_ids
     ]

@@ -10,21 +10,23 @@
 | Current porcelain | Tree state when planning the commit. |
 | Task `paths` | Optional allowlist. Missing or empty means every non-denied change may be staged. |
 | `extra_allowed_paths` | Optional union with `task.paths` for allow checks only; denylist still applies first. See `verify-fix-extra-allowed-paths.md`. |
+| `run_start_porcelain` | Optional `git status --porcelain` captured when the current run started. Out-of-allowlist paths whose signature already matched `run_start_porcelain` are ignored (neither staged nor breaches) when reusing an older task baseline. |
 | Task id and title | Commit subject and trailer only. |
 
 Paths are compared with forward slashes the same way `cloud_executor._porcelain_path` reads a porcelain line (destination side of a rename). Gitignored files never appear in porcelain, so they are neither staged nor breaches.
 
 ## What counts as a change
 
-A path is a candidate when its porcelain signature `(XY status, forward-slash path)` differs from the baseline. That covers content changes, new files, deletions, and renames. A path that is already dirty with the same signature is not selected.
+A path is a candidate when its porcelain signature `(XY status, forward-slash path)` differs from the baseline. That covers content changes, new files, deletions, and renames. A path that is already dirty with the same signature is not selected. When `paths` is non-empty, an out-of-allowlist path whose signature already matched `run_start_porcelain` is also skipped so edits made by the operator between a cancelled run and a resumed run are neither staged nor flagged as breaches (partial edits *inside* `paths` are still staged).
 
 ## Denylist
 
-Denied paths are omitted from both the stage list and the breach list:
+Denied paths are omitted from both the stage list and the breach list (and ignored by `is_ignored_worktree_noise` / `worktree_path_breaches`):
 
 - `.cyclopsctl/**`, using `git_summary._is_orchestrator_state_line`
 - Secret paths from `cloud_executor._is_secret_path`: `.env`, `.env.*` except `.env.example`, `credentials.json`, `id_rsa`, `*.pem`, `*.key`
 - `current-handover-prompt.md` and `update-handover-prompt.md`
+- Standard toolchain build/cache outputs (`_is_build_artifact_path`): repo-root `target/` (not nested source paths like `src/target/...`), any path component in `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.nox`, `.hypothesis`, `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache`, `.gradle`, `.venv`, and `.pyc`/`.pyo` files
 
 ## Allowlist when `paths` is non-empty
 

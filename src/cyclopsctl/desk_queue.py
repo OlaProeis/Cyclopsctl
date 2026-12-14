@@ -20,6 +20,7 @@ RowStatus = Literal[
     "partial",
     "needs_operator",
     "stopped",
+    "skipped",
     "failed",
     "crashed",
 ]
@@ -34,6 +35,7 @@ _ROW_STATUSES = frozenset(
         "partial",
         "needs_operator",
         "stopped",
+        "skipped",
         "failed",
         "crashed",
     }
@@ -67,6 +69,12 @@ class Row:
     done_at_start: int | None = None
     restarts_used: int = 0
     last_event: str = ""
+    restart_done_seen: int | None = None
+    last_spawn_at: str | None = None
+    immediate_deaths: int = 0
+    last_error_type: str = ""
+    last_exit_code: int | None = None
+    last_failure_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +92,12 @@ class Row:
             "run_id": self.run_id,
             "done_at_start": self.done_at_start,
             "restarts_used": self.restarts_used,
+            "restart_done_seen": self.restart_done_seen,
+            "last_spawn_at": self.last_spawn_at,
+            "immediate_deaths": self.immediate_deaths,
+            "last_error_type": self.last_error_type,
+            "last_exit_code": self.last_exit_code,
+            "last_failure_fingerprint": self.last_failure_fingerprint,
             "last_event": self.last_event,
         }
 
@@ -112,6 +126,20 @@ class Row:
             done_at_start=_optional_int(data.get("done_at_start"), f"{label}.done_at_start"),
             restarts_used=_require_int(data.get("restarts_used", 0), f"{label}.restarts_used"),
             last_event=_require_str(data.get("last_event", ""), f"{label}.last_event"),
+            restart_done_seen=_optional_int(
+                data.get("restart_done_seen"), f"{label}.restart_done_seen"
+            ),
+            last_spawn_at=_optional_str(data.get("last_spawn_at")),
+            immediate_deaths=_require_int(
+                data.get("immediate_deaths", 0), f"{label}.immediate_deaths"
+            ),
+            last_error_type=_require_str(
+                data.get("last_error_type", ""), f"{label}.last_error_type"
+            ),
+            last_exit_code=_optional_int(data.get("last_exit_code"), f"{label}.last_exit_code"),
+            last_failure_fingerprint=_require_str(
+                data.get("last_failure_fingerprint", ""), f"{label}.last_failure_fingerprint"
+            ),
         )
 
 
@@ -126,6 +154,12 @@ class ManualRun:
     restarts_used: int
     status: RowStatus
     last_event: str = ""
+    restart_done_seen: int | None = None
+    last_spawn_at: str | None = None
+    immediate_deaths: int = 0
+    last_error_type: str = ""
+    last_exit_code: int | None = None
+    last_failure_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +170,12 @@ class ManualRun:
             "cycles_requested": self.cycles_requested,
             "done_at_start": self.done_at_start,
             "restarts_used": self.restarts_used,
+            "restart_done_seen": self.restart_done_seen,
+            "last_spawn_at": self.last_spawn_at,
+            "immediate_deaths": self.immediate_deaths,
+            "last_error_type": self.last_error_type,
+            "last_exit_code": self.last_exit_code,
+            "last_failure_fingerprint": self.last_failure_fingerprint,
             "status": self.status,
             "last_event": self.last_event,
         }
@@ -161,6 +201,20 @@ class ManualRun:
             ),
             status=status,
             last_event=_require_str(data.get("last_event", ""), f"{label}.last_event"),
+            restart_done_seen=_optional_int(
+                data.get("restart_done_seen"), f"{label}.restart_done_seen"
+            ),
+            last_spawn_at=_optional_str(data.get("last_spawn_at")),
+            immediate_deaths=_require_int(
+                data.get("immediate_deaths", 0), f"{label}.immediate_deaths"
+            ),
+            last_error_type=_require_str(
+                data.get("last_error_type", ""), f"{label}.last_error_type"
+            ),
+            last_exit_code=_optional_int(data.get("last_exit_code"), f"{label}.last_exit_code"),
+            last_failure_fingerprint=_require_str(
+                data.get("last_failure_fingerprint", ""), f"{label}.last_failure_fingerprint"
+            ),
         )
 
 

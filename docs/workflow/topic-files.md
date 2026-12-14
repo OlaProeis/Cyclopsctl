@@ -1,6 +1,6 @@
 # Topic file parser
 
-Topic bodies live under `ai-context/topics/<id>.md` (see `docs/prd-context.md` for the full injection contract). This module loads and validates those files on disk. Topic **selection** is `resolve_topics` in `docs/workflow/topic-selection.md`; **index block** read/write is `docs/workflow/topic-index.md`; prompt injection is a later task.
+Topic bodies live under `ai-context/topics/<id>.md` (see `docs/archive/prd-context.md` for the full injection contract). This module loads and validates those files on disk. Topic **selection** is `resolve_topics` in `docs/workflow/topic-selection.md`; **index block** read/write is `docs/workflow/topic-index.md`; prompt injection is a later task.
 
 ## Module
 

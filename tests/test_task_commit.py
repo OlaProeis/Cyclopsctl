@@ -7,7 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from cyclopsctl.task_commit import commit_baseline_path, ensure_commit_baseline, plan_task_commit
+from cyclopsctl.task_commit import (
+    _is_bookkeeping,
+    commit_baseline_path,
+    ensure_commit_baseline,
+    is_test_or_fixture_path,
+    plan_task_commit,
+)
 
 _PATHS = ["src/cyclopsctl/task_commit.py"]
 
@@ -38,6 +44,29 @@ def test_clean_change_under_paths_is_selected() -> None:
     assert plan.breaches == ()
 
 
+def test_is_bookkeeping_ai_context_topics() -> None:
+    assert _is_bookkeeping("ai-context/topics/desk.md") is True
+    assert _is_bookkeeping("ai-context/topics/desk-queue.md") is True
+    assert _is_bookkeeping("ai-context/notes.md") is False
+    assert _is_bookkeeping("ai-context/topics/INVALID.md") is False
+    assert _is_bookkeeping("ai-context/index.md") is False
+
+
+def test_ai_context_topic_staged_with_task_commit() -> None:
+    plan = plan_task_commit(
+        "",
+        "?? ai-context/topics/desk.md\n M src/cyclopsctl/task_commit.py\n",
+        _PATHS,
+        task_id=17,
+        title="topics bookkeeping",
+    )
+    assert plan.stage_paths == (
+        "ai-context/topics/desk.md",
+        "src/cyclopsctl/task_commit.py",
+    )
+    assert plan.breaches == ()
+
+
 def test_changelog_and_readme_selected_when_paths_nonempty() -> None:
     plan = plan_task_commit(
         "",
@@ -65,6 +94,85 @@ def test_change_outside_paths_and_bookkeeping_is_breach() -> None:
     )
     assert plan.stage_paths == ()
     assert plan.breaches == ("src/cyclopsctl/loop.py",)
+
+
+def test_extra_allowed_paths_stages_out_of_scope_test_file() -> None:
+    plan = plan_task_commit(
+        "",
+        " M src/cyclopsctl/task_commit.py\n M tests/test_loop.py\n",
+        _PATHS,
+        task_id=5,
+        title="verify-fix allowance",
+        extra_allowed_paths=["tests/test_loop.py"],
+    )
+    assert plan.stage_paths == ("src/cyclopsctl/task_commit.py", "tests/test_loop.py")
+    assert plan.breaches == ()
+
+
+def test_extra_allowed_paths_does_not_override_denylist() -> None:
+    current = "\n".join(
+        [
+            " M src/cyclopsctl/task_commit.py",
+            " M .env",
+            " M current-handover-prompt.md",
+            " M tests/test_loop.py",
+        ]
+    )
+    plan = plan_task_commit(
+        "",
+        current,
+        _PATHS,
+        task_id=5,
+        title="verify-fix allowance",
+        extra_allowed_paths=[".env", "current-handover-prompt.md", "tests/test_loop.py"],
+    )
+    assert plan.stage_paths == ("src/cyclopsctl/task_commit.py", "tests/test_loop.py")
+    assert plan.breaches == ()
+
+
+def test_extra_allowed_paths_still_breaches_non_listed_production_source() -> None:
+    plan = plan_task_commit(
+        "",
+        " M src/cyclopsctl/task_commit.py\n M src/cyclopsctl/loop.py\n",
+        _PATHS,
+        task_id=5,
+        title="verify-fix allowance",
+        extra_allowed_paths=["tests/test_loop.py"],
+    )
+    assert plan.stage_paths == ("src/cyclopsctl/task_commit.py",)
+    assert plan.breaches == ("src/cyclopsctl/loop.py",)
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("tests/test_loop.py", True),
+        ("tests/fixtures/foo.txt", True),
+        ("test/integration/a.py", True),
+        ("__tests__/widget.ts", True),
+        ("spec/models/user_spec.rb", True),
+        ("pkg/foo_test.py", True),
+        ("pkg/test_bar.py", True),
+        ("handler_test.go", True),
+        ("component.test.tsx", True),
+        ("auth.spec.js", True),
+        ("src/cyclopsctl/loop.py", False),
+        ("src/app.py", False),
+        (".env", False),
+        ("current-handover-prompt.md", False),
+        (".cyclopsctl/state/run.json", False),
+    ],
+)
+def test_is_test_or_fixture_path_classifies_paths(path: str, expected: bool) -> None:
+    assert is_test_or_fixture_path(path) is expected
+
+
+def test_is_test_or_fixture_path_honors_failing_test_files() -> None:
+    assert is_test_or_fixture_path("src/custom_check.py", failing_test_files=["src/custom_check.py"])
+    assert not is_test_or_fixture_path(
+        "src/other.py",
+        failing_test_files=["src/custom_check.py"],
+    )
 
 
 def test_denylist_paths_are_neither_staged_nor_breaches() -> None:
@@ -125,6 +233,152 @@ def test_rename_deletion_and_backslash_paths_differ_from_baseline() -> None:
     )
     assert "src/old.py" not in plan.stage_paths
     assert plan.subject == "task 10: short"
+
+
+def _paths_over_windows_command_limit() -> tuple[str, ...]:
+    """Paths whose one-shot ``git add --`` command line exceeds 32767 characters."""
+    paths: list[str] = []
+    total_len = len("git add --")
+    while total_len <= 32767:
+        path = f"pkg/module_{len(paths):05d}.py"
+        paths.append(path)
+        total_len += 1 + len(path)
+    assert len(subprocess.list2cmdline(["git", "add", "--", *paths])) > 32767
+    return tuple(paths)
+
+
+def test_large_stage_list_is_chunked_then_committed_once() -> None:
+    from cyclopsctl.task_commit import (
+        _MAX_GIT_COMMAND_CHARS,
+        TaskCommitPlan,
+        commit_staged_plan,
+    )
+
+    paths = _paths_over_windows_command_limit()
+    calls: list[list[str]] = []
+
+    def runner(args: list[str], *, cwd: Path, timeout: float) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    plan = TaskCommitPlan(
+        stage_paths=paths,
+        breaches=(),
+        subject="task 4: generate the corpus",
+        body="Cyclopsctl-Task: 4",
+    )
+    completed = commit_staged_plan(Path("."), plan, run_fn=runner)
+    assert completed.returncode == 0
+    adds = [args for args in calls if args[:2] == ["git", "add"]]
+    commits = [args for args in calls if args[:2] == ["git", "commit"]]
+    assert len(adds) > 1
+    assert _MAX_GIT_COMMAND_CHARS < 32767
+    staged: list[str] = []
+    for args in adds:
+        assert args[:3] == ["git", "add", "--"]
+        assert len(subprocess.list2cmdline(args)) <= _MAX_GIT_COMMAND_CHARS
+        staged.extend(args[3:])
+    assert tuple(staged) == paths
+    assert commits == [["git", "commit", "-m", plan.subject, "-m", plan.body]]
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "error"),
+    [
+        ("add", OSError(206, "The filename or extension is too long")),
+        ("commit", OSError(206, "The filename or extension is too long")),
+        ("add", FileNotFoundError(206, "The filename or extension is too long")),
+    ],
+)
+def test_oserror_206_from_git_add_or_commit_is_task_commit_error(
+    fail_at: str, error: OSError
+) -> None:
+    from cyclopsctl.task_commit import TaskCommitError, TaskCommitPlan, commit_staged_plan
+
+    def runner(args: list[str], *, cwd: Path, timeout: float) -> subprocess.CompletedProcess[str]:
+        if args[1] == fail_at:
+            raise error
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    plan = TaskCommitPlan(
+        stage_paths=("src/app.py",),
+        breaches=(),
+        subject="task 4: generate the corpus",
+        body="Cyclopsctl-Task: 4",
+    )
+    with pytest.raises(TaskCommitError) as caught:
+        commit_staged_plan(Path("."), plan, run_fn=runner)
+    assert caught.value.exit_code == 1
+    assert not isinstance(caught.value, FileNotFoundError)
+    assert "too long" in str(caught.value)
+    assert caught.value.__cause__ is error
+
+
+def test_cloud_publish_uses_the_same_chunked_add(tmp_path: Path) -> None:
+    from cyclopsctl.cloud_executor import RepoInfo, publish_repo_for_cloud
+    from cyclopsctl.task_commit import _MAX_GIT_COMMAND_CHARS
+
+    paths = _paths_over_windows_command_limit()
+    porcelain = "".join(f"?? {path}\n" for path in paths)
+    sha = "c" * 40
+    calls: list[list[str]] = []
+    status_calls = {"n": 0}
+
+    def run_git(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        command = args[1] if len(args) > 1 else ""
+        if command == "remote":
+            return subprocess.CompletedProcess(args, 0, "git@github.com:org/repo.git\n", "")
+        if command == "status":
+            status_calls["n"] += 1
+            text = porcelain if status_calls["n"] == 1 else ""
+            return subprocess.CompletedProcess(args, 0, text, "")
+        if command == "add":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if command == "commit":
+            assert "Publish local work for the cloud agent." in args
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if command == "push":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if command == "branch":
+            return subprocess.CompletedProcess(args, 0, "  origin/main\n", "")
+        if command == "rev-parse":
+            if "--abbrev-ref" in args:
+                return subprocess.CompletedProcess(args, 0, "main\n", "")
+            return subprocess.CompletedProcess(args, 0, sha + "\n", "")
+        raise AssertionError(args)
+
+    result = publish_repo_for_cloud(tmp_path, run_git=run_git)
+    assert isinstance(result, RepoInfo)
+    adds = [args for args in calls if args[:2] == ["git", "add"]]
+    commits = [args for args in calls if args[:2] == ["git", "commit"]]
+    assert len(adds) > 1
+    staged: list[str] = []
+    for args in adds:
+        assert len(subprocess.list2cmdline(args)) <= _MAX_GIT_COMMAND_CHARS
+        staged.extend(args[3:])
+    assert tuple(staged) == paths
+    assert len(commits) == 1
+
+
+def test_cloud_publish_oserror_206_is_a_precondition_failure(tmp_path: Path) -> None:
+    from cyclopsctl.cloud_executor import PreconditionFailure, publish_repo_for_cloud
+
+    def run_git(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        command = args[1] if len(args) > 1 else ""
+        if command == "remote":
+            return subprocess.CompletedProcess(args, 0, "git@github.com:org/repo.git\n", "")
+        if command == "status":
+            return subprocess.CompletedProcess(args, 0, "?? src/a.py\n", "")
+        if command == "branch":
+            return subprocess.CompletedProcess(args, 0, "  origin/main\n", "")
+        if command == "add":
+            raise OSError(206, "The filename or extension is too long")
+        raise AssertionError(args)
+
+    failure = publish_repo_for_cloud(tmp_path, run_git=run_git)
+    assert isinstance(failure, PreconditionFailure)
+    assert "too long" in failure.reason
 
 
 def _git_init(repo: Path) -> None:
@@ -406,37 +660,43 @@ def test_clean_change_under_paths_becomes_one_commit(tmp_path: Path) -> None:
     assert not commit_baseline_path(root, "master", 12).exists()
 
 
-def test_path_breach_exits_before_verification_and_keeps_baseline(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from cyclopsctl.errors import exit_code_for
-    from cyclopsctl.task_commit import PathBreachError, commit_baseline_path
+def test_introduced_path_breach_is_restored_and_the_task_commits(tmp_path: Path) -> None:
+    import json
 
     root = _commit_repo(tmp_path)
-    calls: list[int] = []
-    with pytest.raises(PathBreachError) as caught:
-        _run_commit_cycle(
-            root,
-            _commit_config(
-                root,
-                verification_run_by="orchestrator",
-                verification_command="python -c \"print('nope')\"",
-            ),
-            breach=True,
-            verify_calls=calls,
-        )
-    assert caught.value.exit_code == 1
-    assert exit_code_for(caught.value) == 1
-    assert calls == []
-    err = capsys.readouterr().err
-    assert "src/other.py" in err
-    assert err.count("path breach") == 1
-    assert _head_message(root).strip() == "init"
-    assert _task_status(root, 12) == "in-progress"
-    assert commit_baseline_path(root, "master", 12).is_file()
-    handover = (root / "current-handover-prompt.md").read_text(encoding="utf-8")
-    assert "# Task ID: 12" in handover
-    assert "# Task ID: 13" not in handover
+
+    def on_send(prompt: str, index: int) -> None:
+        if index == 0:
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "app.py").write_text("app\n", encoding="utf-8")
+            (root / "CHANGELOG.md").write_text("log\n", encoding="utf-8")
+            (root / "README.md").write_text("read\n", encoding="utf-8")
+            (root / "src" / "other.py").write_text("no\n", encoding="utf-8")
+        elif "Path breach repair" not in prompt:
+            (root / "src").mkdir(exist_ok=True)
+            (root / "src" / "other.py").write_text("again\n", encoding="utf-8")
+
+    result = _run_commit_cycle(
+        root,
+        _commit_config(root, verification_run_by="off"),
+        breach=False,
+        verify_calls=[],
+        on_send=on_send,
+    )
+    assert result.completed_cycles == 1
+    assert not (root / "src" / "other.py").exists()
+    names = _head_names(root)
+    assert "src/app.py" in names
+    assert "src/other.py" not in names
+    assert _task_status(root, 12) == "done"
+    record = json.loads(
+        (root / ".cyclopsctl" / "logs" / "failure-recovery.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()[-1]
+    )
+    assert record["action"] == "restored"
+    assert record["task_id"] == 12
+    assert "src/other.py" in record["restored"]
 
 
 def _assert_finished_without_commit(root: Path, task_id: int = 12) -> None:
@@ -1065,12 +1325,14 @@ def test_dependency_breach_reopens_the_owner_then_that_task_commits(
 
     result = _run_commit_cycle(
         root,
-        _commit_config(root, cycles=2, verification_run_by="off"),
+        _commit_config(root, cycles=1, verification_run_by="off"),
         breach=False,
         verify_calls=[],
         on_send=on_send,
     )
-    assert result.completed_cycles == 2
+    assert result.completed_cycles == 1
+    assert result.completed_tasks == 1
+    assert result.reopen_attempts == 1
     assert result.outcomes[0].verification_result == "reopened"
     assert _task_status(root, 3) == "done"
     assert _task_status(root, 4) == "pending"
@@ -1090,3 +1352,305 @@ def test_dependency_breach_reopens_the_owner_then_that_task_commits(
     assert record["task_id"] == 4
     assert record["reopened_task_ids"] == [3]
     assert "shared/radar-types/src/assemble.rs" in record["breach_paths"]
+
+
+def test_update_phase_dependency_breach_reopens_without_exiting(
+    tmp_path: Path,
+) -> None:
+    """A ledger edit during the update phase reopens the owner and continues."""
+    from cyclopsctl.tasks.store import save_tag_tasks
+
+    root = _commit_repo(tmp_path)
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 3,
+                "title": "Assemble tracks",
+                "status": "done",
+                "dependencies": [],
+                "paths": ["shared/radar-types/src/assemble.rs"],
+            },
+            {
+                "id": 4,
+                "title": "Publish tracks",
+                "status": "pending",
+                "dependencies": ["3"],
+                "paths": ["services/radar-collector/src/lib.rs"],
+            },
+            {
+                "id": 13,
+                "title": "Next task",
+                "status": "pending",
+                "dependencies": [],
+                "paths": ["src/next.py"],
+            },
+        ],
+        tag="master",
+        merge=False,
+    )
+    (root / "current-handover-prompt.md").write_text(
+        "# Task ID: 4\n\nImplement task 4.\n",
+        encoding="utf-8",
+    )
+
+    def on_send(prompt: str, index: int) -> None:
+        if index == 0 and "# Task ID: 4" in prompt:
+            lib = root / "services/radar-collector/src/lib.rs"
+            lib.parent.mkdir(parents=True, exist_ok=True)
+            lib.write_text("lib\n", encoding="utf-8")
+            return
+        if prompt.startswith("# Update") and index == 1:
+            assemble = root / "shared/radar-types/src/assemble.rs"
+            assemble.parent.mkdir(parents=True, exist_ok=True)
+            assemble.write_text("epoch\n", encoding="utf-8")
+
+    result = _run_commit_cycle(
+        root,
+        _commit_config(root, cycles=1, verification_run_by="off"),
+        breach=False,
+        verify_calls=[],
+        on_send=on_send,
+    )
+    assert result.completed_cycles == 1
+    assert result.completed_tasks == 1
+    assert result.reopen_attempts == 1
+    assert result.outcomes[0].verification_result == "reopened"
+    assert _task_status(root, 3) == "done"
+    assert _task_status(root, 4) == "pending"
+    assert _head_message(root).startswith("task 3:")
+    assert "shared/radar-types/src/assemble.rs" in _head_names(root)
+    assert "services/radar-collector/src/lib.rs" not in _head_names(root)
+    handover = (root / "current-handover-prompt.md").read_text(encoding="utf-8")
+    assert "# Task ID: 4" in handover
+
+
+def test_stage_git_paths_uses_nul_pathspec_stdin_in_real_repo(tmp_path: Path) -> None:
+    from cyclopsctl.task_commit import stage_git_paths
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    names = [f"dir/file_{i:04d}.txt" for i in range(60)]
+    names.append("dir with spaces/special 'file'.txt")
+    for rel in names:
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(rel + "\n", encoding="utf-8")
+
+    completed = stage_git_paths(repo, names)
+    assert completed.returncode == 0
+    assert completed.args == ["git", "add", "--pathspec-from-file=-", "--pathspec-file-nul"]
+
+    staged = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "-z"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    ).stdout.decode("utf-8")
+    staged_names = [item for item in staged.split("\0") if item]
+    assert sorted(staged_names) == sorted(names)
+
+
+def test_git_command_line_length_matches_list2cmdline_and_scales() -> None:
+    from cyclopsctl.task_commit import git_add_commands, git_command_line_length
+
+    samples = [
+        "git",
+        "add",
+        "--",
+        "",
+        "plain/path.rs",
+        "path with spaces/file.txt",
+        "has\ttab/file.txt",
+        'has"quote\\and\\slash',
+        "trailing\\",
+    ]
+    assert git_command_line_length(samples) == len(subprocess.list2cmdline(samples))
+
+    many = [f"crates/ps-runtime/tests/conformance/case_{i:05d}.rs" for i in range(3700)]
+    commands = git_add_commands(many)
+    assert len(commands) > 1
+    assert [p for cmd in commands for p in cmd[3:]] == many
+
+
+def test_plan_task_commit_ignores_preexisting_run_start_dirty_outside_task_paths() -> None:
+    # Stale baseline captured before the user added untracked PRD files between runs.
+    baseline = ""
+    run_start = (
+        "?? PRD-CertificateManager.md\n"
+        "?? PRD-DeviceManager.md\n"
+        " M Cargo.toml\n"
+    )
+    current = (
+        "?? PRD-CertificateManager.md\n"
+        "?? PRD-DeviceManager.md\n"
+        " M Cargo.toml\n"
+        "?? Cargo.lock\n"
+        "?? src/main.rs\n"
+    )
+    plan = plan_task_commit(
+        baseline,
+        current,
+        ["Cargo.toml", "Cargo.lock", "src/main.rs"],
+        task_id=1,
+        title="Scaffold crate",
+        run_start_porcelain=run_start,
+    )
+    assert plan.breaches == ()
+    assert plan.stage_paths == ("Cargo.toml", "Cargo.lock", "src/main.rs")
+
+
+def test_plan_task_commit_still_flags_breach_introduced_during_run() -> None:
+    baseline = ""
+    run_start = "?? PRD-DeviceManager.md\n"
+    current = (
+        "?? PRD-DeviceManager.md\n"
+        "?? Cargo.toml\n"
+        "?? unauthorized.rs\n"
+    )
+    plan = plan_task_commit(
+        baseline,
+        current,
+        ["Cargo.toml"],
+        task_id=1,
+        title="Scaffold crate",
+        run_start_porcelain=run_start,
+    )
+    assert plan.breaches == ("unauthorized.rs",)
+    assert plan.stage_paths == ("Cargo.toml",)
+
+
+def test_plan_task_commit_and_worktree_ignore_build_artifacts() -> None:
+    from cyclopsctl.task_commit import worktree_path_breaches
+
+    current = (
+        "?? Cargo.toml\n"
+        "?? src/main.rs\n"
+        "?? target/CACHEDIR.TAG\n"
+        "?? target/.rustc_info.json\n"
+        "?? target/debug/printmanager.exe\n"
+        "?? src/__pycache__/helper.cpython-312.pyc\n"
+        "?? .pytest_cache/v/cache/nodeids\n"
+        "?? web/node_modules/pkg/index.js\n"
+        "?? .venv/pyvenv.cfg\n"
+    )
+    plan = plan_task_commit(
+        "",
+        current,
+        ["Cargo.toml", "src/main.rs"],
+        task_id=1,
+        title="Scaffold crate",
+    )
+    assert plan.breaches == ()
+    assert plan.stage_paths == ("Cargo.toml", "src/main.rs")
+
+    # Real source code under src/target/ is not treated as a root target/ build dir.
+    plan_src_target = plan_task_commit(
+        "",
+        "?? src/target/mod.rs\n",
+        ["src/main.rs"],
+        task_id=1,
+        title="Scaffold crate",
+    )
+    assert plan_src_target.breaches == ("src/target/mod.rs",)
+
+    assert worktree_path_breaches(
+        [
+            "Cargo.toml",
+            "target/debug/app.exe",
+            "src/__pycache__/a.pyc",
+            "web/node_modules/a/index.js",
+        ],
+        ["Cargo.toml"],
+    ) == ()
+
+
+def test_cycle_commit_completes_with_stale_baseline_preexisting_files_and_target_dir(
+    tmp_path: Path,
+) -> None:
+    from cyclopsctl import cycle_commit
+    from cyclopsctl.logging import CycleLogger
+    from cyclopsctl.task_commit import write_commit_baseline
+    from cyclopsctl.tasks.store import save_tag_tasks
+    from cyclopsctl.tasks.types import NextTaskResult
+
+    root = _commit_repo(tmp_path)
+    save_tag_tasks(
+        root / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            {
+                "id": 1,
+                "title": "Scaffold Cargo binary crate",
+                "status": "in-progress",
+                "dependencies": [],
+                "paths": ["Cargo.toml", "Cargo.lock", "src/main.rs"],
+            }
+        ],
+        tag="master",
+        merge=False,
+    )
+    # Stale baseline from an earlier cancelled run (empty).
+    write_commit_baseline(root, "master", 1, "")
+
+    # User created untracked PRD files between runs.
+    prd = root / "PRD-DeviceManager.md"
+    prd.write_text("# DeviceManager\n", encoding="utf-8")
+    run_start = cycle_commit.capture_run_start_porcelain(root)
+    assert "PRD-DeviceManager.md" in run_start
+
+    # Task 1 writes its allowed files AND cargo creates unignored target/ artifacts.
+    (root / "Cargo.toml").write_text("[package]\nname = \"pm\"\n", encoding="utf-8")
+    (root / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (root / "target" / "debug").mkdir(parents=True, exist_ok=True)
+    (root / "target" / "debug" / "pm.exe").write_bytes(b"bin")
+
+    config = _commit_config(root, cycles=1, verification_run_by="off")
+    task = NextTaskResult(
+        task_id="1",
+        title="Scaffold Cargo binary crate",
+        status="in-progress",
+        priority="high",
+        complexity=None,
+        tag="master",
+    )
+    log = CycleLogger()
+
+    class _NoopSession:
+        def run_verify_fix(self, _prompt: str) -> None:
+            raise AssertionError("should not invoke path repair")
+
+    action = cycle_commit._repair_path_breach_or_abort(
+        config,
+        task=task,
+        session=_NoopSession(),  # type: ignore[arg-type]
+        log=log,
+        cycle_number=1,
+        get_task_by_id_fn=lambda *_args, **_kwargs: None,  # type: ignore[arg-type, return-value]
+        allow_repair=True,
+        raw_get_next_task=lambda *_args, **_kwargs: None,  # type: ignore[arg-type, return-value]
+        resume_exclude=set(),
+        run_start_porcelain=run_start,
+    )
+    assert action == "clear"
+
+    committed = cycle_commit._commit_verified_local_task(
+        config,
+        task=task,
+        verification_result=None,
+        get_task_by_id_fn=lambda *_args, **_kwargs: None,  # type: ignore[arg-type, return-value]
+        log=log,
+        cycle_number=1,
+        run_start_porcelain=run_start,
+    )
+    assert committed is True
+    assert prd.is_file()
+    assert (root / "target" / "debug" / "pm.exe").is_file()
+    committed_names = _head_names(root)
+    assert "Cargo.toml" in committed_names
+    assert "Cargo.lock" in committed_names
+    assert "src/main.rs" in committed_names
+    assert "PRD-DeviceManager.md" not in committed_names
+    assert not any(name.startswith("target/") for name in committed_names)

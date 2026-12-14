@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import threading
@@ -14,7 +15,11 @@ from typing import Any
 
 from cursor_sdk import Agent, CursorAgentError, LocalAgentOptions, ModelSelection, RunResult
 
-from cyclopsctl.bridge_store import is_backend_rejection_code, lookup_run_error_code
+from cyclopsctl.bridge_store import (
+    is_backend_rejection_code,
+    is_provider_content_refusal_code,
+    lookup_run_error_code,
+)
 from cyclopsctl.budget import RunBudget
 
 logger = logging.getLogger(__name__)
@@ -748,12 +753,53 @@ def consume_run_activity(
         logger.debug("activity stream consumption failed", exc_info=True)
 
 
+def sdk_supports_tools() -> bool:
+    """Whether the installed ``cursor-sdk`` exposes tool allowlists on ``AgentOptions``."""
+    from cursor_sdk import AgentOptions
+
+    return hasattr(AgentOptions, "tools")
+
+
+def apply_agent_tool_create_kwargs(
+    kwargs: dict[str, Any],
+    *,
+    tools: list[str] | None,
+    disallowed_tools: list[str] | None,
+) -> None:
+    """Attach ``tools`` / ``disallowed_tools`` to an ``Agent.create`` kwargs dict when supported."""
+    if tools is None and disallowed_tools is None:
+        return
+    if not sdk_supports_tools():
+        return
+
+    params = inspect.signature(Agent.create).parameters
+    if "tools" in params or "disallowed_tools" in params:
+        if tools is not None:
+            kwargs["tools"] = tools
+        if disallowed_tools is not None:
+            kwargs["disallowed_tools"] = disallowed_tools
+        return
+
+    options_extra: dict[str, Any] = {}
+    if tools is not None:
+        options_extra["tools"] = tools
+    if disallowed_tools is not None:
+        options_extra["disallowed_tools"] = disallowed_tools
+    existing = kwargs.get("options")
+    if existing is None:
+        kwargs["options"] = options_extra
+    elif isinstance(existing, Mapping):
+        kwargs["options"] = {**dict(existing), **options_extra}
+
+
 def create_local_agent(
     *,
     model: ModelSelection,
     project_root: Path,
     api_key: str | None = None,
     create_agent: CreateAgentFn | None = None,
+    tools: list[str] | None = None,
+    disallowed_tools: list[str] | None = None,
 ) -> Agent:
     """Create a fresh local Cursor agent scoped to ``project_root``."""
     create_fn = create_agent or Agent.create
@@ -763,6 +809,9 @@ def create_local_agent(
     }
     if api_key is not None:
         kwargs["api_key"] = api_key
+    apply_agent_tool_create_kwargs(
+        kwargs, tools=tools, disallowed_tools=disallowed_tools
+    )
 
     try:
         agent = create_fn(**kwargs)
@@ -1169,6 +1218,22 @@ def should_retry_with_composer_after_opus_failure(exc: AgentRunError) -> bool:
     return is_opus_billing_failure(detail)
 
 
+def should_retry_with_fallback_model(exc: AgentRunError) -> bool:
+    """Return whether a completed run failed due to provider content policy.
+
+    Same-agent continue must not repeat an identical request on a provider
+    that refused it; fallback selection is handled elsewhere.
+    """
+    if exc.kind != RunFailureKind.RUN:
+        return False
+    if exc.budget_exceeded or exc.interrupted:
+        return False
+    for text in (exc.bridge_error_code, exc.result_detail, str(exc)):
+        if is_provider_content_refusal_code(text):
+            return True
+    return False
+
+
 def is_transient_cursor_agent_error(exc: CursorAgentError) -> bool:
     """Return whether a ``CursorAgentError`` looks like a short-lived SDK/network blip."""
     if getattr(exc, "is_retryable", False):
@@ -1239,6 +1304,8 @@ def should_continue_same_agent(exc: BaseException) -> bool:
     if exc.kind != RunFailureKind.RUN:
         return False
     if exc.same_agent_continued:
+        return False
+    if should_retry_with_fallback_model(exc):
         return False
     return not (exc.result_detail or "").strip()
 

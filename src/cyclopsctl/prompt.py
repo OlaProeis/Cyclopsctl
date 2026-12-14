@@ -11,7 +11,12 @@ from pathlib import Path
 
 from cyclopsctl.budget import BudgetConfig
 from cyclopsctl.resources import ResourcesConfig, render_resource_lines
-from cyclopsctl.iteration_objectives import BestRecord, IterationObjective, Measurement
+from cyclopsctl.iteration_objectives import (
+    BestRecord,
+    IterationObjective,
+    Measurement,
+    total_cost,
+)
 from cyclopsctl.phases.predicates import PhaseQueueHold
 from cyclopsctl.tasks.types import TaskShowDetail
 from cyclopsctl.verification import VerificationConfig
@@ -34,9 +39,17 @@ EXTERNAL_AGENT_RESULTS_INTRO = (
 
 ITERATION_SECTION_HEADING = "## Iteration"
 
+_PACKAGE_ROOT = Path(__file__).resolve().parent
+_DOMAIN_RESEARCH_TEMPLATE = _PACKAGE_ROOT / "templates" / "iteration-domain-research.md"
+_DOMAIN_LEAN_TEMPLATE = _PACKAGE_ROOT / "templates" / "iteration-domain-lean.md"
+_PLANNER_META_REL = Path(".cyclopsctl/iteration-planner-meta.json")
+_PLANNER_STRATEGIES = frozenset({"exploit", "explore", "falsify", "formalize"})
+
 logger = logging.getLogger(__name__)
 
 AI_CONTEXT_SECTION_HEADER = "# AI Context"
+ATTACHED_TOPICS_SECTION_HEADER = "# Attached topics"
+PROJECT_FACTS_SECTION_HEADER = "# Project Facts"
 # Above this the composed prompt is logged as a warning: roughly 60k chars is
 # ~15k tokens of preamble before the task text.
 LARGE_PROMPT_WARN_CHARS = 60_000
@@ -46,6 +59,26 @@ PROMPT_SECTION_SEPARATOR = "---"
 TASK_ID_PATTERN = re.compile(
     r"^#\s*Task\s+ID\s*:\s*(\d+)\s*$",
     re.MULTILINE | re.IGNORECASE,
+)
+
+_H2_HEADING_RE = re.compile(r"^## .+$", re.MULTILINE)
+_POLICY_START_HERE_MARKER = "## Start here"
+_POLICY_START_HERE_MAX_BODY_LINES = 30
+_POLICY_ALLOWED_HEADINGS: frozenset[str] = frozenset(
+    {
+        "## Rules (DO NOT UPDATE)",
+        "## Cyclopsctl prompt selection (read this first)",
+        "## Implementation Phase Rules",
+        "## Update Phase Rules",
+        "## Handover Files",
+        "## Tech Stack",
+        "## Conventions",
+        _POLICY_START_HERE_MARKER,
+    }
+)
+_TOPIC_INDEX_BLOCK_RE = re.compile(
+    r"<!-- cyclopsctl:topic-index -->.*?<!-- /cyclopsctl:topic-index -->",
+    re.DOTALL,
 )
 
 
@@ -137,6 +170,122 @@ def reset_ai_context_warnings() -> None:
     _missing_ai_context_warned.clear()
 
 
+def is_policy_form(text: str) -> bool:
+    """True when ``text`` contains a line that is exactly ``## Start here``."""
+    if not text:
+        return False
+    for line in text.splitlines():
+        if line.rstrip() == _POLICY_START_HERE_MARKER:
+            return True
+    return False
+
+
+def _split_h2_sections(text: str) -> list[tuple[str | None, str]]:
+    """Split markdown into intro (``None`` heading) and ``##`` sections."""
+    matches = list(_H2_HEADING_RE.finditer(text))
+    if not matches:
+        return [(None, text)]
+    parts: list[tuple[str | None, str]] = []
+    if matches[0].start() > 0:
+        parts.append((None, text[: matches[0].start()]))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        heading = text[match.start() : match.end()].rstrip()
+        body = text[match.end() : end]
+        parts.append((heading, body))
+    return parts
+
+
+def _peel_topic_index_blocks(fragment: str) -> list[tuple[str, bool]]:
+    """
+    Split ``fragment`` into alternating plain-text and topic-index block pieces.
+
+    Each tuple is ``(text, is_topic_index_block)``.
+    """
+    if not fragment:
+        return []
+    pieces: list[tuple[str, bool]] = []
+    last_end = 0
+    for match in _TOPIC_INDEX_BLOCK_RE.finditer(fragment):
+        if match.start() > last_end:
+            pieces.append((fragment[last_end : match.start()], False))
+        pieces.append((match.group(0), True))
+        last_end = match.end()
+    if last_end < len(fragment):
+        pieces.append((fragment[last_end:], False))
+    if not pieces:
+        pieces.append((fragment, False))
+    return pieces
+
+
+def _truncate_start_here_body(body: str) -> str:
+    leading = len(body) - len(body.lstrip("\n"))
+    prefix = body[:leading]
+    rest = body[leading:]
+    lines = rest.splitlines(keepends=True)
+    if len(lines) <= _POLICY_START_HERE_MAX_BODY_LINES:
+        return body
+    return prefix + "".join(lines[:_POLICY_START_HERE_MAX_BODY_LINES])
+
+
+def _apply_ai_context_char_limit(text: str, ai_context_max_chars: int) -> str:
+    if ai_context_max_chars < 0:
+        return text
+    if len(text) <= ai_context_max_chars:
+        return text
+    return text[:ai_context_max_chars] + "\n\n[... ai-context truncated ...]"
+
+
+def _extract_policy_form(text: str) -> str:
+    out_chunks: list[str] = []
+    for heading, fragment in _split_h2_sections(text):
+        if heading is None:
+            for piece, _is_topic in _peel_topic_index_blocks(fragment):
+                out_chunks.append(piece)
+            continue
+        allowed = heading in _POLICY_ALLOWED_HEADINGS
+        if allowed:
+            out_chunks.append(heading)
+            if heading == _POLICY_START_HERE_MARKER:
+                out_chunks.append(_truncate_start_here_body(fragment))
+            else:
+                out_chunks.append(fragment)
+            continue
+        for piece, is_topic in _peel_topic_index_blocks(fragment):
+            if is_topic:
+                out_chunks.append(piece)
+    return "".join(out_chunks)
+
+
+def extract_policy(
+    text: str,
+    ai_context_max_chars: int,
+    *,
+    ai_context_path: Path | None = None,
+    project_facts_path: Path | None = None,
+) -> str:
+    """
+    Return ai-context text appropriate for prompt injection.
+
+    Policy-form files (``## Start here`` marker) keep only allowlisted ``##``
+    sections plus topic-index comment blocks. Legacy files drop ``## Project
+    Memory`` and may one-time-import bullets into facts when paths are given.
+    """
+    if not text:
+        return ""
+
+    from cyclopsctl.memory import import_project_memory_if_absent, strip_project_memory_section
+
+    if is_policy_form(text):
+        extracted = _extract_policy_form(text)
+    else:
+        if ai_context_path is not None and project_facts_path is not None:
+            import_project_memory_if_absent(ai_context_path, project_facts_path)
+        extracted = strip_project_memory_section(text)
+
+    return _apply_ai_context_char_limit(extracted, ai_context_max_chars)
+
+
 def load_ai_context(
     path: Path,
     *,
@@ -193,6 +342,43 @@ def load_ai_context(
     )
 
 
+def _topics_dir_for_ai_context(ai_context_path: Path) -> Path:
+    return ai_context_path.parent / "ai-context" / "topics"
+
+
+def render_attached_topics(ai_context_path: Path, topic_ids: list[str] | None) -> str:
+    """Load stored topic ids and render their bodies once, without frontmatter."""
+    if not topic_ids:
+        return ""
+    from cyclopsctl.topics import load_topic
+
+    topics_dir = _topics_dir_for_ai_context(ai_context_path)
+    chunks: list[str] = []
+    seen: set[str] = set()
+    for topic_id in topic_ids:
+        if topic_id in seen:
+            continue
+        seen.add(topic_id)
+        path = topics_dir / f"{topic_id}.md"
+        if not path.is_file():
+            logger.warning("topic file not found: %s", path)
+            continue
+        body = load_topic(path).body.strip()
+        chunks.append(f"## Topic: {topic_id}\n\n{body}\n")
+    if not chunks:
+        return ""
+    return ATTACHED_TOPICS_SECTION_HEADER + "\n\n" + "\n".join(chunks).rstrip() + "\n"
+
+
+def _facts_block(facts_section: str) -> str:
+    facts = facts_section.strip()
+    if not facts:
+        return ""
+    if facts.startswith(PROJECT_FACTS_SECTION_HEADER):
+        return facts + "\n"
+    return f"{PROJECT_FACTS_SECTION_HEADER}\n\n{facts}\n"
+
+
 def compose_agent_prompt(
     body: str,
     ai_context_path: Path,
@@ -201,15 +387,14 @@ def compose_agent_prompt(
     max_chars: int | None = None,
     attach_ai_context: bool = True,
     facts_section: str = "",
+    topic_ids: list[str] | None = None,
 ) -> tuple[str, AiContextAttachment]:
     """
-    Build the final agent prompt: optional AI Context section, separator, body.
+    Build the agent prompt: policy, attached topic bodies, facts, then handover.
 
-    When ``attach_ai_context`` is False, returns ``body`` unchanged (used for
-    the update phase in the same agent session, which already received
-    ai-context on the implementation send).
-
-    When ai-context is missing and not required, returns ``body`` unchanged.
+    When ``attach_ai_context`` is False, returns ``body`` unchanged. Same-session
+    follow-ups (update, verify-fix, fact nudge) use that path so policy, topic
+    bodies, and facts are injected only on the implementation send.
     """
     if not attach_ai_context:
         return body, AiContextAttachment(
@@ -219,46 +404,71 @@ def compose_agent_prompt(
             content_hash=sha256_content_hash(""),
         )
 
-    attachment = load_ai_context(
-        ai_context_path,
-        require=require_ai_context,
-        max_chars=max_chars,
-    )
-    if attachment.missing:
+    policy = ""
+    attachment: AiContextAttachment
+    if not ai_context_path.is_file():
+        attachment = load_ai_context(
+            ai_context_path,
+            require=require_ai_context,
+            max_chars=max_chars,
+        )
+    else:
+        raw = read_prompt_text(ai_context_path)
+        limit = max_chars if max_chars is not None else -1
+        unlimited = extract_policy(raw, -1)
+        limited = extract_policy(raw, limit)
+        truncated = max_chars is not None and len(unlimited) > max_chars
+        policy = limited.rstrip()
+        if truncated:
+            logger.warning(
+                "ai-context policy is %d characters (limit %d); truncating attachment from %s.",
+                len(unlimited),
+                max_chars,
+                ai_context_path,
+            )
+        attachment = AiContextAttachment(
+            path=ai_context_path,
+            missing=False,
+            content=limited,
+            content_hash=sha256_content_hash(normalize_whitespace(limited)),
+            truncated=truncated,
+        )
+
+    topics_block = render_attached_topics(ai_context_path, topic_ids).rstrip()
+    facts_block = _facts_block(facts_section).rstrip()
+    sections: list[str] = []
+    if policy:
+        sections.extend([AI_CONTEXT_SECTION_HEADER, "", policy, ""])
+    if topics_block:
+        sections.extend([topics_block, ""])
+    if facts_block:
+        sections.extend([facts_block, ""])
+    if not sections:
         return body, attachment
 
-    # Project Memory is already stripped by ``load_ai_context``.
-    context_body = attachment.content.rstrip()
-    facts = facts_section.strip()
-    sections = [
-        AI_CONTEXT_SECTION_HEADER,
-        "",
-        context_body,
-        "",
-    ]
-    if facts:
-        sections.extend([facts, ""])
     sections.extend([PROMPT_SECTION_SEPARATOR, "", body.lstrip()])
     composed = "\n".join(sections)
     logger.info(
         "Attached ai-context path=%s hash=%s truncated=%s prompt_chars=%d "
-        "(ai-context %d, facts %d, body %d)",
+        "(ai-context %d, topics %d, facts %d, body %d)",
         attachment.path,
         attachment.content_hash[:12],
         attachment.truncated,
         len(composed),
-        len(context_body),
-        len(facts),
+        len(policy),
+        len(topics_block),
+        len(facts_block),
         len(body),
     )
     if len(composed) > LARGE_PROMPT_WARN_CHARS:
         logger.warning(
-            "Composed agent prompt is %d characters (ai-context %d, facts %d, body %d); "
+            "Composed agent prompt is %d characters (ai-context %d, topics %d, facts %d, body %d); "
             "prompts this large slow every turn and crowd out the task. Shrink "
             "ai-context.md or reduce injected facts.",
             len(composed),
-            len(context_body),
-            len(facts),
+            len(policy),
+            len(topics_block),
+            len(facts_block),
             len(body),
         )
     return composed, attachment
@@ -322,32 +532,43 @@ def snapshot_handover(path: Path, *, allow_missing: bool = False) -> HandoverSna
     )
 
 
-def format_model_selection(complexity: int | None) -> str:
+def format_model_selection(
+    complexity: int | None, *, model_tier: str | None = None
+) -> str:
     """Informational model line for synced handover prompts."""
-    if complexity is None:
-        return (
-            "Complexity unknown — default to **Composer 2.5** (`composer-2.5`). "
-            "Informational only; the cyclopsctl selects the runtime model from "
-            "the complexity report when using automated runs."
-        )
-    if complexity >= 9:
-        return (
-            f"Complexity **{complexity}** → configured advanced model "
-            f"(complexity 9-10: neon, opus, fable, or grok). "
-            f"Informational only; the cyclopsctl selects the runtime model from "
-            f"the complexity report when using automated runs."
-        )
-    if complexity >= 6:
-        return (
-            f"Complexity **{complexity}** → **Grok** (`grok`). "
-            f"Informational only; the cyclopsctl selects the runtime model from "
-            f"the complexity report when using automated runs."
-        )
-    return (
-        f"Complexity **{complexity}** → **Composer 2.5** (`composer-2.5`). "
-        f"Informational only; the cyclopsctl selects the runtime model from "
-        f"the complexity report when using automated runs."
+    informational = (
+        "Informational only; the cyclopsctl selects the runtime model from "
+        "the complexity report when using automated runs."
     )
+    if model_tier == "high":
+        return (
+            f"Model tier **high** → configured advanced model "
+            f"(neon, opus, fable, or grok with 500k context). {informational}"
+        )
+    if model_tier == "medium":
+        return f"Model tier **medium** → **Grok** (`grok`). {informational}"
+    if model_tier == "low":
+        return (
+            f"Model tier **low** → **Composer 2.5** (`composer-2.5`). "
+            f"{informational}"
+        )
+    if model_tier is None and complexity is not None:
+        if complexity >= 9:
+            return (
+                f"Complexity **{complexity}** → configured advanced model "
+                f"(complexity 9-10: neon, opus, fable, or grok). "
+                f"{informational}"
+            )
+        if complexity >= 6:
+            return (
+                f"Complexity **{complexity}** → **Grok** (`grok`). "
+                f"{informational}"
+            )
+        return (
+            f"Complexity **{complexity}** → **Composer 2.5** (`composer-2.5`). "
+            f"{informational}"
+        )
+    return f"Model tier unknown. {informational}"
 
 
 TEST_BUDGET_HEADING = "## Test & Resource Budget"
@@ -465,10 +686,65 @@ def _format_winning_score(best: BestRecord | None) -> str:
     return str(best.score)
 
 
+def _format_iteration_path_list(paths: list[str]) -> str:
+    return ", ".join(paths)
+
+
+def _clean_planner_hypothesis(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 500:
+        return None
+    return text
+
+
+def _clean_planner_strategy(value: object) -> str | None:
+    if not isinstance(value, str) or value not in _PLANNER_STRATEGIES:
+        return None
+    return value
+
+
+def _load_iteration_planner_meta(
+    project_root: Path,
+    tag: str,
+) -> tuple[str | None, str | None]:
+    path = project_root / _PLANNER_META_REL
+    if not path.is_file():
+        return None, None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(payload, dict) or payload.get("tag") != tag:
+        return None, None
+    return (
+        _clean_planner_hypothesis(payload.get("hypothesis")),
+        _clean_planner_strategy(payload.get("strategy")),
+    )
+
+
+def _iteration_domain_guidance_text(domain: str) -> str:
+    if domain == "default":
+        return ""
+    path = (
+        _DOMAIN_RESEARCH_TEMPLATE
+        if domain == "research"
+        else _DOMAIN_LEAN_TEMPLATE
+    )
+    if not path.is_file():
+        raise FileNotFoundError(f"iteration domain template not found: {path}")
+    return path.read_text(encoding="utf-8").strip()
+
+
 def render_iteration_implementation_section(
     *,
     objective: IterationObjective,
     attempt: int,
+    hypothesis: str | None = None,
+    strategy: str | None = None,
+    project_root: Path | None = None,
+    tag: str | None = None,
 ) -> str:
     """Markdown block appended to attempt-task implementation prompts."""
     lines = [
@@ -478,12 +754,49 @@ def render_iteration_implementation_section(
     ]
     if objective.check is not None:
         lines.append(f"Check command: `{objective.check}`")
+    if objective.screen is not None:
+        lines.append(f"Screen command: `{objective.screen}`")
     lines.append(f"Direction: {_iteration_direction_phrase(objective.direction)}")
+    if objective.confirm_runs > 1:
+        lines.append(
+            f"Confirm runs: {objective.confirm_runs} (median score must beat best)"
+        )
+    if objective.min_delta > 0:
+        lines.append(f"Minimum improvement (min_delta): {objective.min_delta}")
+    if objective.max_cost is not None:
+        spent = total_cost(objective.measurements)
+        lines.append(f"Budget: {spent} / {objective.max_cost}")
+    if objective.protected_paths:
+        lines.append(
+            "Protected paths (DO NOT MODIFY): "
+            + _format_iteration_path_list(objective.protected_paths)
+        )
+    if objective.preserve_paths:
+        lines.append(
+            "Preserved artifact paths (persist across reverts): "
+            + _format_iteration_path_list(objective.preserve_paths)
+        )
+    resolved_hypothesis = (
+        _clean_planner_hypothesis(hypothesis) if hypothesis is not None else None
+    )
+    resolved_strategy = (
+        _clean_planner_strategy(strategy) if strategy is not None else None
+    )
+    if project_root is not None and tag:
+        meta_hypothesis, meta_strategy = _load_iteration_planner_meta(project_root, tag)
+        if resolved_hypothesis is None:
+            resolved_hypothesis = meta_hypothesis
+        if resolved_strategy is None:
+            resolved_strategy = meta_strategy
     lines.append(f"Attempt: {attempt}")
     lines.append(f"Winning score: {_format_winning_score(objective.best)}")
     lines.append(
         f"Latest measurement: {_format_latest_measurement_json(objective.measurements)}"
     )
+    if resolved_hypothesis is not None:
+        lines.append(f"Current hypothesis: {resolved_hypothesis}")
+    if resolved_strategy is not None:
+        lines.append(f"Strategy: {resolved_strategy}")
     lines.extend(
         [
             "",
@@ -496,6 +809,9 @@ def render_iteration_implementation_section(
             "Do not run `cyclopsctl tasks set-status`.",
         ]
     )
+    domain_text = _iteration_domain_guidance_text(objective.domain)
+    if domain_text:
+        lines.extend(["", domain_text])
     return "\n".join(lines)
 
 
@@ -504,9 +820,20 @@ def append_iteration_section_to_implementation_prompt(
     *,
     objective: IterationObjective,
     attempt: int,
+    project_root: Path | None = None,
+    tag: str | None = None,
+    hypothesis: str | None = None,
+    strategy: str | None = None,
 ) -> str:
     """Append ``## Iteration`` context to a handover implementation body."""
-    section = render_iteration_implementation_section(objective=objective, attempt=attempt)
+    section = render_iteration_implementation_section(
+        objective=objective,
+        attempt=attempt,
+        hypothesis=hypothesis,
+        strategy=strategy,
+        project_root=project_root,
+        tag=tag,
+    )
     return f"{body.rstrip()}\n\n{section}\n"
 
 
@@ -644,7 +971,15 @@ def render_synced_handover(
         )
 
     deps_display = ", ".join(task.dependencies) if task.dependencies else "none"
-    complexity_display = str(task.complexity) if task.complexity is not None else "unknown"
+    if task.model_tier is not None:
+        tier_value = task.model_tier
+        if task.oversized:
+            tier_value = f"{tier_value} (oversized)"
+        tier_or_complexity_row = f"| Model Tier | {tier_value} |"
+    elif task.complexity is not None:
+        tier_or_complexity_row = f"| Complexity | {task.complexity} |"
+    else:
+        tier_or_complexity_row = "| Model Tier | unknown |"
     lines = [
         "# Session Handover",
         "",
@@ -662,7 +997,7 @@ def render_synced_handover(
         "|-------|--------|",
         f"| ID | {task.numeric_id} |",
         f"| Title | {task.title} |",
-        f"| Complexity | {complexity_display} |",
+        tier_or_complexity_row,
         f"| Priority | {task.priority or 'unknown'} |",
         f"| Dependencies | {deps_display} |",
         f"| Status | {task.status or 'unknown'} |",
@@ -718,7 +1053,7 @@ def render_synced_handover(
             "",
             "## Model Selection",
             "",
-            format_model_selection(task.complexity),
+            format_model_selection(task.complexity, model_tier=task.model_tier),
             "",
         ]
     )

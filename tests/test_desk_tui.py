@@ -129,7 +129,9 @@ def test_footer_key_hints(tmp_path: Path) -> None:
         "d del",
         "s start-all",
         "g start-sel",
+        "k skip",
         "x stop",
+        "R reload",
         "q quit",
         "Ctrl+C in phase window",
         "close phase window",
@@ -232,7 +234,7 @@ def _tui_with_keys(
     )
 
 
-def test_key_navigation_up_down_and_k_j(tmp_path: Path) -> None:
+def test_key_navigation_up_down_and_j(tmp_path: Path) -> None:
     desk_dir = tmp_path / ".cyclopsctl" / "desk"
     desk_dir.mkdir(parents=True)
     save_queue(desk_dir, _two_row_queue())
@@ -249,11 +251,6 @@ def test_key_navigation_up_down_and_k_j(tmp_path: Path) -> None:
     tui = _tui_with_keys(desk_dir, tmp_path, ["j", None])
     tui.tick()
     assert tui.cursor_index == 1
-
-    tui = _tui_with_keys(desk_dir, tmp_path, ["k", None])
-    tui.cursor_index = 1
-    tui.tick()
-    assert tui.cursor_index == 0
 
 
 def test_cursor_clamps_at_bounds(tmp_path: Path) -> None:
@@ -312,6 +309,36 @@ def test_delete_deletable_vs_running_inline_error(tmp_path: Path) -> None:
     tui.tick()
     assert tui.inline_error is not None
     delete_row_running.assert_not_called()
+
+
+def test_start_all_asks_once_for_the_batch_model(tmp_path: Path) -> None:
+    from cyclopsctl.desk_tui import prompt_batch_advanced_model
+
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, _two_row_queue())
+    seen: list[str] = []
+    prompts: list[str] = []
+
+    def remember(model: str) -> None:
+        seen.append(model)
+
+    tui = DeskTUI(
+        desk_dir,
+        tmp_path,
+        DeskSupervisorCallbacks(
+            start_all_queued=MagicMock(),
+            set_advanced_model=remember,
+        ),
+        console=Console(record=True, width=120),
+        read_key=_SequenceReadKey(["s", None]),
+        input_fn=lambda prompt: prompts.append(prompt) or "4",
+    )
+    tui.tick()
+    assert prompts == ["Enter 1-4 [3]: "]
+    assert seen == ["grok"]
+    tui._callbacks.start_all_queued.assert_called_once()
+    assert prompt_batch_advanced_model(tmp_path, lambda _prompt: "") == "fable"
 
 
 def test_start_all_when_busy_vs_idle(tmp_path: Path) -> None:
@@ -622,7 +649,7 @@ def test_add_row_cycles_rejects_invalid_accepts_all_and_five(tmp_path: Path) -> 
     tui.tick()
     add_row.assert_called_once()
     assert add_row.call_args[0][0].cycles == "all"
-    cycle_prompts = [p for p in inputs_all.prompts if p.startswith("Cycles")]
+    cycle_prompts = [p for p in inputs_all.prompts if p.startswith("Tasks")]
     assert len(cycle_prompts) >= 3
 
     inputs_five = _SequenceInput(
@@ -737,3 +764,194 @@ def test_busy_message_names_the_live_run(tmp_path: Path) -> None:
     tui.tick()
     start_all.assert_not_called()
     assert tui.inline_error == "checkout is busy: phase-9 (abcd1234)"
+
+
+def test_k_skip_calls_toggle_skip_for_the_cursor_row(tmp_path: Path) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, _two_row_queue())
+    skipped: list[str] = []
+
+    def toggle_skip(row_id: str) -> str:
+        skipped.append(row_id)
+        return "cannot skip row while running"
+
+    tui = _tui_with_keys(
+        desk_dir,
+        tmp_path,
+        ["down", "k", None],
+        callbacks=DeskSupervisorCallbacks(toggle_skip=toggle_skip),
+    )
+    tui.tick()
+    assert tui.cursor_index == 1
+    assert skipped == ["row-b"]
+    assert tui.inline_error == "cannot skip row while running"
+
+
+def test_start_all_shows_hold_notice_without_starting(tmp_path: Path) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(
+        desk_dir,
+        QueueFile(
+            rows=[
+                _row(row_id="row-a", title="done-tag", status="completed"),
+                _row(row_id="row-b", title="hold-tag", status="stopped"),
+                _row(row_id="row-c", title="later-tag", status="queued"),
+            ]
+        ),
+    )
+    start_all = MagicMock()
+    prompts: list[str] = []
+    tui = DeskTUI(
+        desk_dir,
+        tmp_path,
+        DeskSupervisorCallbacks(start_all_queued=start_all),
+        console=Console(record=True, width=120),
+        read_key=_SequenceReadKey(["s", None]),
+        input_fn=lambda prompt: prompts.append(prompt) or "",
+    )
+    tui.tick()
+    start_all.assert_not_called()
+    assert prompts == []
+    assert tui.inline_error == (
+        "Row #2 (hold-tag) is stopped; press g on it to resume, or k to skip it."
+    )
+
+    save_queue(
+        desk_dir,
+        QueueFile(
+            rows=[
+                _row(row_id="row-a", title="ops", status="needs_operator"),
+                _row(row_id="row-b", title="next", status="queued"),
+            ]
+        ),
+    )
+    tui = _tui_with_keys(
+        desk_dir,
+        tmp_path,
+        ["s", None],
+        callbacks=DeskSupervisorCallbacks(start_all_queued=start_all),
+    )
+    tui.tick()
+    start_all.assert_not_called()
+    assert tui.inline_error == (
+        "Row #1 (ops) is needs_operator; press g on it to resume, or k to skip it."
+    )
+
+
+def _write_tasks_json(project_root: Path) -> None:
+    tasks = project_root / ".cyclopsctl" / "tasks" / "tasks.json"
+    tasks.parent.mkdir(parents=True, exist_ok=True)
+    tasks.write_text("{}\n", encoding="utf-8")
+
+
+def test_upgrade_notice_absent_without_project_files(tmp_path: Path) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, QueueFile())
+
+    tui, console = _desk_tui(desk_dir, tmp_path)
+    tui.redraw()
+    text = console.export_text()
+    assert "Upgrade available" not in text
+    assert "upgrade cyclopsctl" not in text
+
+
+def test_upgrade_notice_absent_when_project_is_current(tmp_path: Path) -> None:
+    from cyclopsctl.upgrade import stamp_project_metadata
+    from cyclopsctl.workflow_gen import sync_installed_reference_files
+
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, QueueFile())
+    _write_tasks_json(tmp_path)
+    stamp_project_metadata(tmp_path)
+    sync_installed_reference_files(tmp_path)
+
+    tui, console = _desk_tui(desk_dir, tmp_path)
+    tui.redraw()
+    assert "Upgrade available" not in console.export_text()
+    assert "needs stamp" not in console.export_text()
+
+
+def test_upgrade_notice_on_legacy_layout(tmp_path: Path) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, QueueFile())
+    _write_tasks_json(tmp_path)
+
+    tui, console = _desk_tui(desk_dir, tmp_path)
+    renderable = tui.redraw()
+    text = console.export_text()
+    assert "Upgrade available" in text
+    notice = renderable.renderables[1]
+    assert "Upgrade available" in notice.plain
+    assert notice.style == "yellow"
+
+
+def test_stale_code_banner_when_desk_sources_changed(tmp_path: Path) -> None:
+    from cyclopsctl.desk_tui import STALE_CODE_NOTICE
+
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, QueueFile())
+
+    tui, console = _desk_tui(desk_dir, tmp_path)
+    tui.redraw()
+    assert STALE_CODE_NOTICE not in console.export_text()
+
+    tui = DeskTUI(
+        desk_dir,
+        tmp_path,
+        DeskSupervisorCallbacks(code_changed_on_disk=lambda: True),
+        console=console,
+    )
+    renderable = tui.redraw()
+    assert STALE_CODE_NOTICE in console.export_text()
+    notice = renderable.renderables[1]
+    assert notice.plain == STALE_CODE_NOTICE
+    assert notice.style == "yellow"
+
+
+def test_reload_key_refuses_when_busy_and_reloads_when_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    desk_dir.mkdir(parents=True)
+    save_queue(desk_dir, QueueFile(rows=[_row(row_id="row-a", title="alpha")]))
+    called: list[str] = []
+    released: list[Path] = []
+
+    def release_lock(path: Path) -> None:
+        released.append(path)
+
+    monkeypatch.setattr("cyclopsctl.tasks.lock.release_lock", release_lock)
+    monkeypatch.setattr(desk_tui_mod.os, "execv", lambda *_args: called.append("exec"))
+
+    tui = DeskTUI(
+        desk_dir,
+        tmp_path,
+        DeskSupervisorCallbacks(is_busy=lambda: True),
+        console=Console(record=True, width=120),
+        read_key=_SequenceReadKey(["R", None]),
+        reload_fn=lambda: called.append("reload"),
+    )
+    tui.tick()
+    assert tui.inline_error == "checkout is busy"
+    assert called == []
+    assert released == []
+
+    tui = DeskTUI(
+        desk_dir,
+        tmp_path,
+        DeskSupervisorCallbacks(is_busy=lambda: False),
+        console=Console(record=True, width=120),
+        read_key=_SequenceReadKey(["R", None]),
+        reload_fn=lambda: called.append("reload"),
+    )
+    tui.tick()
+    assert tui.inline_error is None
+    assert called == ["reload"]
+    assert released == [desk_dir / "desk"]
+    assert tui._stop_after_quit is True

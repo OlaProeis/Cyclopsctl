@@ -46,6 +46,16 @@ When `update-handover-prompt.md` is provided (after implementation in the same a
 - **Documentation:** Feature-based names in `docs/` (e.g., `auth-layer.md`), not `task-1.md`. Update `docs/index.md` in the update phase only. Append `CHANGELOG.md` after every task. Update `README.md` only for user-facing or README-worthy changes.
 - **Tasks:** `cyclopsctl tasks` CLI only from agents.
 
+<!-- cyclopsctl:topic-index -->
+<!-- /cyclopsctl:topic-index -->
+
+## Start here
+- Current implementation handover: `current-handover-prompt.md`
+- Documentation map: `docs/index.md`
+- Topic files: `ai-context/topics/`
+- Project facts: `.cyclopsctl/memory/facts.jsonl`
+- **Memory system:** Orchestrated runs attach matching topic files and project facts automatically. In ad-hoc chats, read relevant `ai-context/topics/<id>.md` files from the topic index above and check `cyclopsctl memory list` (or `cyclopsctl memory topics`) before editing; record new durable facts with `cyclopsctl memory add` rather than editing `ai-context.md`.
+
 ## Handover Files
 | File | Who may edit | When |
 |------|----------------|------|
@@ -55,16 +65,3 @@ When `update-handover-prompt.md` is provided (after implementation in the same a
 
 ## Tech Stack
 {{TECH_STACK}}
-
-## Architecture & Data Model
-See `prd.md` for product architecture. This file captures agent workflow rules and where project artifacts live.
-
-## Where Things Live
-| Want to... | Look in... |
-|------------|------------|
-| Product requirements | `prd.md` |
-| Current implementation handover | `current-handover-prompt.md` |
-| Post-task update rules | `update-handover-prompt.md` |
-| Documentation map | `docs/index.md` |
-| Tasks and complexity | `.cyclopsctl/tasks/tasks.json`, `.cyclopsctl/reports/complexity-report.json` |
-| Cyclopsctl config | `cyclopsctl.toml` |

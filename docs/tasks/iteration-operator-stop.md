@@ -1,6 +1,6 @@
 # Iteration operator stop
 
-`cyclopsctl iterate stop` halts a scored loop from outside the run: marks the objective `stopped` with `reason=operator`, defers pending or in-progress **attempt** tasks, and restores project files from `best.tree` when set. Scaffold tasks (no `attempt` field) are unchanged. See `docs/prd-iteration.md` for product rules.
+`cyclopsctl iterate stop` halts a scored loop from outside the run: marks the objective `stopped` with `reason=operator`, defers pending or in-progress **attempt** tasks, and restores project files from `best.tree` when set. Scaffold tasks (no `attempt` field) are unchanged. See `docs/archive/prd-iteration.md` for product rules.
 
 ## Command
 

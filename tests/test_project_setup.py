@@ -23,6 +23,7 @@ from cyclopsctl.project_setup import (
     resolve_project_setup_config,
     run_new_tag_pipeline,
     run_project_setup,
+    scaffold_project_for_desk,
     sha256_file,
     tasks_exist_in_tag,
     write_last_parsed_prd,
@@ -945,3 +946,37 @@ def test_run_project_setup_dry_run_skips_project_metadata_stamp(greenfield_root:
     run_project_setup(config, env={})
 
     assert not (greenfield_root / PROJECT_METADATA_REL).exists()
+
+
+def test_scaffold_project_for_desk_writes_init_files_without_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "prd.md").write_text("# Demo product\n", encoding="utf-8")
+    queue = tmp_path / ".cyclopsctl" / "desk" / "queue.json"
+    queue.parent.mkdir(parents=True)
+    original = '{"rows":[{"id":"row-1"}]}\n'
+    queue.write_text(original, encoding="utf-8")
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+
+    def _input(prompt: str = "") -> str:
+        raise AssertionError(prompt)
+
+    monkeypatch.setattr("builtins.input", _input)
+
+    written = scaffold_project_for_desk(tmp_path)
+
+    assert "cyclopsctl.toml" in written
+    assert (tmp_path / "cyclopsctl.toml").is_file()
+    assert (tmp_path / "ai-context.md").is_file()
+    assert (tmp_path / "update-handover-prompt.md").is_file()
+    assert (tmp_path / "current-handover-prompt.md").is_file()
+    assert (tmp_path / "prd.example.md").is_file()
+    assert (tmp_path / "docs" / "index.md").is_file()
+    assert (tmp_path / ".gitignore").is_file()
+    assert (tmp_path / ".env").is_file()
+    assert (tmp_path / ".cursor" / "rules" / "cyclopsctl" / "agent-workflow.mdc").is_file()
+    assert (tmp_path / ".cursor" / "skills" / "cyclopsctl" / "SKILL.md").is_file()
+    assert (tmp_path / ".cyclopsctl" / "project.json").is_file()
+    assert not (tmp_path / ".cyclopsctl" / "tasks").exists()
+    assert "parse-prd" not in written
+    assert queue.read_text(encoding="utf-8") == original

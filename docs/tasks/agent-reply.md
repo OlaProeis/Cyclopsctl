@@ -11,21 +11,22 @@ Long parse and analyze runs sometimes split one assistant answer into multiple t
 
 `joined_assistant_text(run_result) -> str` assembles assistant prose in order:
 
-1. **`conversation_json()`** on the run handle — walks assistant `message.content` text blocks.
+1. **`conversation_json()`** on the run handle — walks assistant `message.content` text blocks. Read this **before** `agent.close()`. `conversation_json` is `GetRunConversation`; after `CloseAgent` the call fails, the exception is discarded, and the fallback is `Run.result`, which is only the last assistant segment.
 2. **`iter_text()`** when the stream API is available.
 3. **Fallback** — `run_result.result` when no conversation/stream is exposed (injected `send_fn` / `wait_fn` test doubles and simple `RunResult` mocks).
 
-`parse_prd._call_parse_agent_once` and `analyze._call_analyze_agent_once` capture the live run from `send` and read `joined_assistant_text` (conversation segments first, then `SendRunResult.result` when the joined string is empty). Repair prompts include that full joined text. Replan callers are unchanged.
+Adjacent segments that repeat a boundary token (for example `72","` at the end of one segment and the start of the next) are joined once. A punctuation-only overlap shorter than four characters is left as written.
+
+`parse_prd._call_parse_agent_once` and `analyze._call_analyze_agent_once` capture the live run from `send` and read `joined_assistant_text` before `agent.close()` (conversation segments first, then `Run.result` when the joined string is empty). Repair prompts include that full joined text. Replan and the iteration planner read the same way.
 
 ## `extract_json_text` preferences
 
 Shared implementation lives in `src/cyclopsctl/tasks/parse_prd.py` (imported by `tasks/analyze.py`).
 
-After optional markdown-fence extraction:
-
-- Scan for `{` and prefer the first decodable object that contains a **`tasks`** or **`complexityAnalysis`** array (so analyze keeps working).
-- When bracket-scanning, **skip bare string arrays** (e.g. `["99","66"]`) so a dependency list inside a split reply is not mistaken for the root payload.
-- Otherwise decode left-to-right at each `{` or `[`, still skipping bare string arrays.
+- If the reply, or the first markdown fence, starts with `{` or `[`, decode that value. On `JSONDecodeError`, raise `ParsePrdError` with the decoder message, line, column, and a short snippet. Do not scan inward.
+- A decoded fragment (dependency array, one task object, `[]`) with further text after it is not the document. Keep scanning for a real object.
+- Inward scan is for prose that has a complete object beside it. Prefer an object whose `tasks` or `complexityAnalysis` value is a list.
+- A warnings array, one task object, or `[]` is not the document. A dependency string array before the real object is still skipped.
 
 ## Testing
 

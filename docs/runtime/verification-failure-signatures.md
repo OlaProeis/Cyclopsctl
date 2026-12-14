@@ -1,13 +1,13 @@
 # Verification failure signatures and config flags
 
-Pure helpers and optional `[verification]` flags used by the verification-health work in `docs/prd-verification-health.md`. Parsing and extraction live in `verification.py`; `loop.py` consumption (skip redundant flake retries, recovery escalation, fix-prompt splitting) is wired in follow-up tasks.
+Pure helpers and optional `[verification]` flags used by the verification-health work in `docs/archive/prd-verification-health.md`. Parsing and extraction live in `verification.py`. Loop consumption is `verification-waste-cuts.md` and `in-cycle-regression.md`.
 
 ## `[verification]` flags
 
 | Key | Default | CLI | Meaning |
 |-----|---------|-----|---------|
 | `flake_retry` | `true` | `verification_flake_retry` in the merged CLI map | When `false`, orchestrator verification must not run the immediate flake repeat (today’s loop still always retries once until wired). |
-| `escalate_new_regressions` | `true` | `verification_escalate_new_regressions` | When `false`, suppress recovery escalation for new verification regressions under `on_failure = "continue"` (loop wiring pending). |
+| `escalate_new_regressions` | `true` | `verification_escalate_new_regressions` | When `false`, skip the `new_verification_regression` recovery call under `on_failure = "continue"` (`in-cycle-regression.md`). |
 
 Both keys are strict TOML booleans: only `true` / `false` are accepted (not `1`, `"yes"`, and so on). Unknown `[verification]` keys still raise `VerificationConfigError`.
 
@@ -48,7 +48,7 @@ Optional keyword arguments (backward compatible when both default empty):
 
 | Parameter | When used |
 |-----------|-----------|
-| `new_failures` | Failing test IDs or paths introduced relative to a known baseline (loop wiring computes the set in a follow-up task). |
+| `new_failures` | Failing test IDs or paths introduced relative to a known baseline (`loop.py` computes the set; see `in-cycle-regression.md`). |
 | `preexisting_failures` | Baseline failures the agent must not spend this round fixing. |
 
 When `new_failures` is non-empty, the prompt inserts **before** the log tail:
@@ -66,4 +66,4 @@ When `new_failures` is empty, the prompt matches the legacy shape (rules block, 
 ## See also
 
 - `runtime/orchestrator-verification.md` — orchestrator run flow and flake log naming.
-- `prd-verification-health.md` — how signatures drive skip logic and recovery.
+- `docs/archive/prd-verification-health.md` — how signatures drive skip logic and recovery.

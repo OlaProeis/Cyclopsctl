@@ -14,6 +14,8 @@ from cyclopsctl.workflow_gen import (
     generate_workflow_files,
     merge_ai_context_rules,
     refresh_stale_workflow_files,
+    update_prompt_missing_topics_guidance,
+    update_prompt_tells_edit_ai_context_additively,
     workflow_file_staleness_reasons,
 )
 
@@ -60,6 +62,68 @@ def python_project(tmp_path: Path) -> Path:
     shutil.copy(FIXTURES / "python-api-prd.md", root / "prd.md")
     (root / "pyproject.toml").write_text("[project]\nname='api'\n", encoding="utf-8")
     return root.resolve()
+
+
+def _minimal_non_stale_update_body() -> str:
+    return (
+        "# Custom Update\n\n## Cyclopsctl owns status and commits\n"
+        "- **Do not** run `cyclopsctl tasks set-status`.\n"
+        "- **Do not** run `git commit`.\n\n"
+        "Use cyclopsctl tasks list when needed.\n"
+        "Append one entry to `CHANGELOG.md`.\n"
+        "Update `README.md` only when user-facing behavior changed.\n"
+        "Edit `ai-context/topics/<id>.md` when needed.\n"
+    )
+
+
+def test_update_handover_stale_when_edit_ai_context_additively_phrase_present():
+    content = _minimal_non_stale_update_body() + "\n- Edit `ai-context.md` additively when conventions change.\n"
+    reasons = workflow_file_staleness_reasons(content, "update-handover-prompt.md")
+    assert update_prompt_tells_edit_ai_context_additively(content)
+    assert any("edit `ai-context.md` additively" in reason for reason in reasons)
+
+
+def test_update_handover_stale_when_topics_path_missing():
+    content = _minimal_non_stale_update_body().replace("Edit `ai-context/topics/<id>.md` when needed.\n", "")
+    reasons = workflow_file_staleness_reasons(content, "update-handover-prompt.md")
+    assert update_prompt_missing_topics_guidance(content)
+    assert any("ai-context/topics/" in reason for reason in reasons)
+
+
+def test_current_update_template_not_stale_for_topics_or_additive_reasons(
+    python_project: Path,
+):
+    generate_workflow_files(WorkflowGenConfig(project_root=python_project))
+    content = (python_project / "update-handover-prompt.md").read_text(encoding="utf-8")
+    reasons = workflow_file_staleness_reasons(content, "update-handover-prompt.md")
+    joined = " | ".join(reasons)
+    assert "edit `ai-context.md` additively" not in joined
+    assert "does not mention ai-context/topics/" not in joined
+
+
+def test_refresh_stale_update_handover_for_additive_phrase_writes_backup(
+    python_project: Path,
+):
+    generate_workflow_files(WorkflowGenConfig(project_root=python_project))
+    update = python_project / "update-handover-prompt.md"
+    stale = update.read_text(encoding="utf-8") + "\n- Edit `ai-context.md` additively.\n"
+    update.write_text(stale, encoding="utf-8")
+
+    result = refresh_stale_workflow_files(WorkflowGenConfig(project_root=python_project))
+
+    assert "update-handover-prompt.md" in result.updated_paths
+    assert "update-handover-prompt.md.bak" in result.backup_paths
+    assert (python_project / "update-handover-prompt.md.bak").read_text(encoding="utf-8") == stale
+    refreshed = update.read_text(encoding="utf-8")
+    assert "ai-context/topics/" in refreshed
+    assert "edit `ai-context.md` additively" not in refreshed.lower()
+
+
+def test_ai_context_staleness_has_no_new_update_handover_topic_rules():
+    reasons = workflow_file_staleness_reasons(LEGACY_AI_CONTEXT, "ai-context.md")
+    joined = " | ".join(reasons)
+    assert "does not mention ai-context/topics/" not in joined
+    assert "edit `ai-context.md` additively" not in joined
 
 
 def test_legacy_ai_context_is_stale_for_the_right_reasons():

@@ -46,15 +46,18 @@ from cyclopsctl.tasks.backend import (
     resolve_task_backend,
 )
 from cyclopsctl.tasks.cli import TasksCliError
+from cyclopsctl.upgrade import stamp_project_metadata
 from cyclopsctl.tasks.types import NextTaskLookup
 from cyclopsctl.tasks.store import NATIVE_COMPLEXITY_REPORT_REL
 from cyclopsctl.workflow_gen import (
     WorkflowGenConfig,
+    WorkflowGenError,
     detect_stale_workflow_files,
     generate_workflow_files,
     normalize_force_paths,
     refresh_stale_workflow_files,
     resolve_workflow_inputs,
+    sync_installed_reference_files,
 )
 
 DEFAULT_PRD = Path("prd.md")
@@ -176,6 +179,7 @@ class ProjectSetupConfig:
     refresh_workflow: bool = False
     attach: bool = False
     assume_yes: bool = False
+    confirm_parse: bool = True
     bootstrap_model: str | None = None
     parse_model: str | None = None
     analyze_model: str | None = None
@@ -233,6 +237,7 @@ def resolve_project_setup_config(
     refresh_workflow: bool = False,
     attach: bool = False,
     assume_yes: bool = False,
+    confirm_parse: bool = True,
     bootstrap_model: str | None = None,
     parse_model: str | None = None,
     analyze_model: str | None = None,
@@ -285,6 +290,7 @@ def resolve_project_setup_config(
         refresh_workflow=refresh_workflow,
         attach=attach,
         assume_yes=assume_yes,
+        confirm_parse=confirm_parse,
         bootstrap_model=bootstrap_model,
         parse_model=parse_model,
         analyze_model=analyze_model,
@@ -919,8 +925,6 @@ def run_new_tag_pipeline(
         allow_iteration=config.allow_iteration,
         stdin_is_tty=is_tty,
     )
-    from cyclopsctl.tasks.parse_prd import ParseCancelled
-
     try:
         parse_result = resolved_backend.parse_prd(
             root,
@@ -930,9 +934,13 @@ def run_new_tag_pipeline(
             max_tasks=bootstrap_settings.max_tasks,
             allow_phases=capability.allow_phases,
             mark_tasks=capability.mark_cloud,
+            allow_iteration=bool(getattr(capability, "allow_iteration", False)),
             assume_yes=config.assume_yes,
         )
-    except ParseCancelled:
+    except BaseException:
+        # add_tag copies the previous tag's tasks into a new key. A failed
+        # parse used to leave that copy behind, and the desk then treated
+        # those already-done tasks as this PRD.
         restore_task_store_after_parse_cancel(
             root,
             previous_tag=previous_tag,
@@ -1515,6 +1523,37 @@ def _ensure_advanced_model(
     _print_setup_progress(f"Advanced tasks (complexity 9-10): {chosen}")
 
 
+def scaffold_project_for_desk(project_root: Path) -> tuple[str, ...]:
+    """Write init files so the pipeline desk can open in a new folder.
+
+    Same config, workflow, rule, and skill files as ``cyclopsctl init``.
+    The task queue stays absent until a desk row parses a PRD.
+    """
+    from cyclopsctl.env import EnvLoadError
+
+    root = project_root.expanduser().resolve()
+    try:
+        load_project_env(root)
+        config = resolve_project_setup_config(project_root=root, fix_env=True)
+        repairs: list[str] = []
+        repairs.extend(_ensure_env(config.project_root, fix=True))
+        repairs.extend(_ensure_scaffold(config))
+        workflow_result = generate_workflow_files(
+            WorkflowGenConfig(project_root=config.project_root)
+        )
+        repairs.extend(workflow_result.generated_paths)
+        if workflow_result.installed_rule_paths:
+            repairs.append("cyclopsctl rules")
+        if workflow_result.installed_skill_paths:
+            repairs.append("cyclopsctl skill")
+        repairs.extend(sync_installed_reference_files(config.project_root))
+        stamp_project_metadata(config.project_root)
+        repairs.append(".cyclopsctl/project.json")
+    except (InitScaffoldError, WorkflowGenError, EnvLoadError, OSError) as exc:
+        raise ProjectSetupError(str(exc)) from exc
+    return tuple(dict.fromkeys(repairs))
+
+
 def _announce_generations(project_root: Path) -> None:
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return
@@ -1593,12 +1632,15 @@ def run_project_setup(
             raise ProjectSetupError(PRD_CHANGED_MESSAGE)
         if not has_tasks:
             continue_mode = has_existing_content
-            parse_requested = _confirm_parse_prd(
-                config,
-                prd_path,
-                default_yes=not has_existing_content,
-                stdin_is_tty=stdin_is_tty,
-            )
+            if not config.confirm_parse:
+                parse_requested = True
+            else:
+                parse_requested = _confirm_parse_prd(
+                    config,
+                    prd_path,
+                    default_yes=not has_existing_content,
+                    stdin_is_tty=stdin_is_tty,
+                )
             if parse_requested and continue_mode:
                 _print_setup_progress(
                     "PRD continue mode: parsing PRD into tasks for existing repository"
@@ -1803,6 +1845,7 @@ def run_project_setup(
                 ),
                 allow_phases=capability.allow_phases,
                 mark_tasks=capability.mark_cloud,
+                allow_iteration=bool(getattr(capability, "allow_iteration", False)),
                 assume_yes=config.assume_yes,
             )
             from cyclopsctl.bootstrap import report_after_successful_parse
@@ -1861,6 +1904,10 @@ def run_project_setup(
             stdin_is_tty=stdin_is_tty,
         )
         _announce_generations(config.project_root)
+        from cyclopsctl.workflow_gen import sync_installed_reference_files
+
+        sync_installed_reference_files(config.project_root)
+        stamp_project_metadata(config.project_root)
 
     return _finalize_project_setup(
         config,

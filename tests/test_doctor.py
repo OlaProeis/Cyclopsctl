@@ -13,7 +13,7 @@ import pytest
 from rich.console import Console
 
 from cyclopsctl.cli import main
-from cyclopsctl.config import CloudConfig, DoctorConfig, load_doctor_config
+from cyclopsctl.config import CloudConfig, DoctorConfig, MemoryConfig, load_doctor_config
 from cyclopsctl.doctor import (
     DiagnosticCheck,
     apply_safe_fixes,
@@ -21,11 +21,14 @@ from cyclopsctl.doctor import (
     check_api_key,
     check_cloud_queue,
     check_complexity_report_readable,
+    check_context,
     check_handover_drift,
     check_handover_in_queue,
     check_handover_task_id,
     check_handover_task_status,
+    check_lean_toolchain,
     check_native_tasks_directory,
+    check_project_version,
     check_sdk_bridge,
     check_stale_workflow_files,
     check_tasks_next,
@@ -221,6 +224,21 @@ def test_check_complexity_report_readable_pass(project_tree: Path):
     result = check_complexity_report_readable(report)
     assert result.passed is True
     assert "Readable JSON" in result.detail
+
+
+def test_check_complexity_report_readable_counts_model_tiers(project_tree: Path):
+    report = project_tree / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.write_text(
+        '{"complexityAnalysis": ['
+        '{"taskId": 1, "modelTier": "low"}, '
+        '{"taskId": 2, "modelTier": "medium"}, '
+        '{"taskId": 3, "modelTier": "high"}'
+        ']}',
+        encoding="utf-8",
+    )
+    result = check_complexity_report_readable(report)
+    assert result.passed is True
+    assert "3 complexity entries" in result.detail
 
 
 def test_check_complexity_report_missing(project_tree: Path):
@@ -1040,3 +1058,374 @@ def test_run_diagnostics_cloud_warn_in_full_output(
     assert exit_code_for_checks(checks) == 0
     plain = format_diagnostics_plain(checks)
     assert "[NOTE] Cloud" in plain
+
+
+def _context_memory_config(**overrides: int) -> MemoryConfig:
+    base = {"topic_max_chars": 4000, "policy_max_chars": 8000}
+    base.update(overrides)
+    return MemoryConfig(**base)
+
+
+def _context_topics_dir(root: Path) -> Path:
+    path = root / "ai-context" / "topics"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _write_context_topic(
+    topics_dir: Path,
+    topic_id: str,
+    body: str,
+    *,
+    description: str = "A topic",
+) -> None:
+    (topics_dir / f"{topic_id}.md").write_text(
+        f"""---
+id: {topic_id}
+description: {description}
+paths: src/cyclopsctl/{topic_id}.py
+---
+
+{body}
+""",
+        encoding="utf-8",
+    )
+
+
+def test_check_context_old_form_triggers_migrate_not_disallowed_headings(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "ai-context.md").write_text(
+        "# AI Context\n\n## Architecture & Data Model\n\nlegacy map\n",
+        encoding="utf-8",
+    )
+    result = check_context(root)
+    assert result is not None
+    assert "memory migrate" in result.detail
+    assert "move to a topic or delete" not in result.detail
+
+
+def test_check_context_topic_over_topic_max_chars_names_file(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    topics_dir = _context_topics_dir(root)
+    _write_context_topic(topics_dir, "routing", "x" * 50)
+    (root / "ai-context.md").write_text(
+        "# AI Context\n\n## Start here\n\nShort.\n",
+        encoding="utf-8",
+    )
+    result = check_context(root, memory=_context_memory_config(topic_max_chars=40))
+    assert result is not None
+    assert "ai-context/topics/routing.md" in result.detail
+    assert "(limit 40)" in result.detail
+
+
+def test_check_context_more_than_four_always_facts_lists_extra_ids(tmp_path: Path) -> None:
+    from cyclopsctl.memory import append_fact, facts_path
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    _context_topics_dir(root)
+    (root / "ai-context.md").write_text("# AI Context\n\n## Start here\n\nok.\n", encoding="utf-8")
+    path = facts_path(root)
+    for index in range(5):
+        append_fact(path, text=f"Always fact {index} unique text", tags=("always",))
+    result = check_context(root)
+    assert result is not None
+    assert "tagged always: 5" in result.detail
+
+
+def test_check_context_stale_topic_index(tmp_path: Path) -> None:
+    from cyclopsctl.topics import TOPIC_INDEX_END, TOPIC_INDEX_START
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    topics_dir = _context_topics_dir(root)
+    _write_context_topic(topics_dir, "routing", "Routing detail.")
+    (root / "ai-context.md").write_text(
+        f"# AI Context\n\n## Start here\n\nShort.\n\n{TOPIC_INDEX_START}\n"
+        f"- `stale` — wrong.\n{TOPIC_INDEX_END}\n",
+        encoding="utf-8",
+    )
+    result = check_context(root)
+    assert result is not None
+    assert "does not match topic files" in result.detail
+
+
+def test_check_context_policy_form_disallowed_heading(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _context_topics_dir(root)
+    (root / "ai-context.md").write_text(
+        "# AI Context\n\n## Start here\n\nok.\n\n## Architecture & Data Model\n\nmap\n",
+        encoding="utf-8",
+    )
+    result = check_context(root)
+    assert result is not None
+    assert "## Architecture & Data Model: move to a topic or delete" in result.detail
+    assert "memory migrate" not in result.detail
+
+
+def test_check_context_clean_setup_returns_none(tmp_path: Path) -> None:
+    from cyclopsctl.topics import generate_topic_index_block, load_all_topics
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    topics_dir = _context_topics_dir(root)
+    _write_context_topic(topics_dir, "routing", "Routing detail.")
+    index = generate_topic_index_block(load_all_topics(topics_dir))
+    (root / "ai-context.md").write_text(
+        f"# AI Context\n\n## Start here\n\nShort policy.\n\n{index}\n",
+        encoding="utf-8",
+    )
+    assert check_context(root) is None
+
+
+def _write_minimal_tasks(root: Path) -> None:
+    tasks_json = root / ".cyclopsctl" / "tasks" / "tasks.json"
+    tasks_json.parent.mkdir(parents=True, exist_ok=True)
+    tasks_json.write_text(
+        '{"master": {"tasks": [{"id": 1, "title": "T", "status": "pending"}]}}',
+        encoding="utf-8",
+    )
+
+
+def _stamp_current_project(root: Path) -> None:
+    from cyclopsctl.upgrade import stamp_project_metadata
+    from cyclopsctl.workflow_gen import sync_installed_reference_files
+
+    sync_installed_reference_files(root)
+    stamp_project_metadata(root)
+
+
+def test_check_project_version_up_to_date(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cyclopsctl.version import get_package_version
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_minimal_tasks(root)
+    _stamp_current_project(root)
+    result = check_project_version(root)
+    assert result is not None
+    assert result.passed is True
+    assert result.informational is False
+    assert f"Layout v2 matches installed cyclopsctl {get_package_version()}" == result.detail
+
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    with patch("cyclopsctl.doctor.needs_windows_bridge_bootstrap", return_value=False), patch(
+        "cyclopsctl.doctor.bridge_env_configured",
+        return_value=False,
+    ):
+        checks = run_diagnostics(_native_doctor_config(root))
+    names = [check.name for check in checks]
+    assert names.index("Project version") < names.index("Reference files")
+    version = next(check for check in checks if check.name == "Project version")
+    assert version.passed is True
+    assert version.informational is False
+    assert exit_code_for_checks(checks) == 0
+
+
+def test_check_project_version_legacy_v1_is_note(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_minimal_tasks(root)
+    result = check_project_version(root)
+    assert result is not None
+    assert result.passed is True
+    assert result.informational is True
+    assert "project.json missing (inferred legacy layout v1)" in result.detail
+    assert result.remediation is not None
+    assert "cyclopsctl upgrade" in result.remediation
+    text = format_diagnostics_plain([result])
+    assert "[NOTE] Project version" in text
+    assert exit_code_for_checks([result]) == 0
+
+
+def test_check_project_version_newer_than_installed(tmp_path: Path) -> None:
+    from cyclopsctl.upgrade import PROJECT_METADATA_REL, stamp_project_metadata
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    stamp_project_metadata(root)
+    path = root / PROJECT_METADATA_REL
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["layoutVersion"] = 99
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = check_project_version(root)
+    assert result is not None
+    assert result.passed is True
+    assert result.informational is True
+    assert "newer than installed cyclopsctl" in result.detail
+    assert result.remediation == (
+        "Upgrade your installed cyclopsctl package before running tasks on this project."
+    )
+    assert "[NOTE] Project version" in format_diagnostics_plain([result])
+
+
+def test_check_project_version_corrupt_project_json(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    meta = root / ".cyclopsctl" / "project.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text("{not json", encoding="utf-8")
+    result = check_project_version(root)
+    assert result is not None
+    assert result.name == "Project version"
+    assert result.passed is False
+    assert result.informational is False
+    assert result.detail.startswith("project.json:")
+    assert result.remediation is None
+    assert "[FAIL] Project version" in format_diagnostics_plain([result])
+    assert exit_code_for_checks([result]) == GENERAL_EXIT_CODE
+
+
+def test_check_project_version_pending_migrations_remediation(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _write_minimal_tasks(root)
+    (root / "ai-context.md").write_text("# Legacy context\n\nNot policy form.\n", encoding="utf-8")
+    result = check_project_version(root)
+    assert result is not None
+    assert result.passed is True
+    assert result.informational is True
+    assert "ai-context-policy-migrate" in result.detail
+    assert result.remediation is not None
+    assert "cyclopsctl upgrade" in result.remediation
+    assert "to apply pending project upgrades." in result.remediation
+
+
+def test_check_project_version_package_stamp_differs(tmp_path: Path) -> None:
+    from cyclopsctl.upgrade import CURRENT_LAYOUT_VERSION, PROJECT_METADATA_REL
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    _stamp_current_project(root)
+    path = root / PROJECT_METADATA_REL
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["cyclopsctlVersion"] = "0.0.0-other"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = check_project_version(root)
+    assert result is not None
+    assert result.passed is True
+    assert result.informational is True
+    assert f"Layout v{CURRENT_LAYOUT_VERSION} is current" in result.detail
+    assert "0.0.0-other" in result.detail
+    assert result.remediation is not None
+    assert "to refresh project metadata." in result.remediation
+
+
+def test_check_project_version_skips_uninitialized(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert check_project_version(root) is None
+
+
+def _lean_workspace(root: Path, *, subdir: str | None = None) -> Path:
+    ws = root if subdir is None else root / subdir
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "lakefile.lean").write_text('import Lake\nopen Lake DSL\n', encoding="utf-8")
+    return ws
+
+
+def test_check_lean_toolchain_skipped_without_lakefile(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert check_lean_toolchain(root) == []
+
+
+def test_check_lean_toolchain_passes_when_versions_match(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    ws = _lean_workspace(root)
+    (ws / "lean-toolchain").write_text("leanprover/lean4:v4.14.0\n", encoding="utf-8")
+
+    def fake_which(name: str) -> str | None:
+        if name in {"lake", "lean", "elan"}:
+            return f"/bin/{name}"
+        return None
+
+    def fake_runner(
+        args: list[str],
+        *,
+        cwd: str | None = None,
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["lake", "--version"]:
+            return subprocess.CompletedProcess(args, 0, "Lake version 5.0.0\n", "")
+        if args[:2] == ["lean", "--version"]:
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                "Lean (version 4.14.0, x86_64-unknown-linux-gnu, commit abc, Release)\n",
+                "",
+            )
+        raise AssertionError(f"unexpected argv: {args!r} cwd={cwd!r}")
+
+    checks = check_lean_toolchain(root, which=fake_which, runner=fake_runner)
+    assert len(checks) == 1
+    assert checks[0].name == "Lean toolchain"
+    assert checks[0].passed is True
+    assert "matches lean-toolchain" in checks[0].detail
+
+
+def test_check_lean_toolchain_fails_when_lake_missing(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _lean_workspace(root)
+
+    checks = check_lean_toolchain(root, which=lambda _name: None)
+    assert len(checks) == 1
+    assert checks[0].passed is False
+    assert "`lake` not found" in checks[0].detail
+    assert checks[0].remediation is not None
+    assert "elan" in checks[0].remediation.lower()
+
+
+def test_check_lean_toolchain_warns_mathlib_cache_missing(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    ws = _lean_workspace(root)
+    (ws / "lakefile.lean").write_text(
+        'import Lake\nopen Lake DSL\npackage myPkg where\nrequire mathlib from git\n',
+        encoding="utf-8",
+    )
+
+    def fake_which(name: str) -> str | None:
+        if name in {"lake", "lean", "elan"}:
+            return f"/bin/{name}"
+        return None
+
+    def fake_runner(
+        args: list[str],
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["lake", "--version"]:
+            return subprocess.CompletedProcess(args, 0, "Lake version 5.0.0\n", "")
+        if args[:2] == ["lean", "--version"]:
+            return subprocess.CompletedProcess(args, 0, "Lean (version 4.14.0, ...)\n", "")
+        raise AssertionError(args)
+
+    checks = check_lean_toolchain(root, which=fake_which, runner=fake_runner)
+    names = [c.name for c in checks]
+    assert "Lean Mathlib cache" in names
+    mathlib = next(c for c in checks if c.name == "Lean Mathlib cache")
+    assert mathlib.informational is True
+    assert mathlib.passed is True
+    assert mathlib.remediation is not None
+    assert "lake exe cache get" in mathlib.remediation
+
+
+def test_run_diagnostics_omits_lean_without_lakefile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    with patch("cyclopsctl.doctor.needs_windows_bridge_bootstrap", return_value=False), patch(
+        "cyclopsctl.doctor.bridge_env_configured",
+        return_value=False,
+    ):
+        checks = run_diagnostics(_native_doctor_config(root))
+    assert "Lean toolchain" not in [c.name for c in checks]

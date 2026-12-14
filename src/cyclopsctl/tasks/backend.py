@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
+from cyclopsctl.config import MemoryConfig
 from cyclopsctl.tasks.native_backend import NativeTaskBackend
 from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult, TaskShowDetail
 
@@ -130,6 +131,7 @@ class TaskBackend(Protocol):
         max_tasks: int | None = None,
         allow_phases: bool = False,
         mark_tasks: bool = False,
+        allow_iteration: bool = False,
         assume_yes: bool = False,
     ) -> "ParsePrdResult | None": ...
 
@@ -232,3 +234,120 @@ def resolve_run_task_hooks(
         return native_get_task_by_id(project_root, str(task_id), tag=tag)
 
     return native_get_next, list_pending, get_task_by_id
+
+
+CLOUD_BRIEF_DO_NOT_OPEN_FILES = (
+    "Do not open `ai-context.md` or the topic files; they are already included above."
+)
+
+
+@dataclass(frozen=True)
+class CloudBriefInjection:
+    """Inputs for policy, topics, and facts on a cloud agent brief."""
+
+    ai_context_path: Path
+    ai_context_max_chars: int | None = None
+    memory: MemoryConfig | None = None
+
+
+def _cloud_topics_dir(ai_context_path: Path) -> Path:
+    return ai_context_path.parent / "ai-context" / "topics"
+
+
+def _task_field_text(value: object) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return text
+
+
+def resolve_and_persist_cloud_task_topics(
+    project_root: Path,
+    task: Mapping[str, Any],
+    tag: str,
+    injection: CloudBriefInjection,
+) -> list[str]:
+    """Resolve topic ids for a cloud task, persist them, and return the id list."""
+    from cyclopsctl.tasks.store import assign_task_topics
+    from cyclopsctl.topics import resolve_topics
+
+    memory = injection.memory or MemoryConfig()
+    raw_paths = task.get("paths") or []
+    paths = [str(entry) for entry in raw_paths if isinstance(entry, str)]
+    selected, _dropped = resolve_topics(
+        paths,
+        _task_field_text(task.get("title")),
+        _task_field_text(task.get("description")),
+        _task_field_text(task.get("details")),
+        _cloud_topics_dir(injection.ai_context_path),
+        memory.topics_per_task,
+        memory.topic_max_chars,
+        memory.topics_max_chars,
+        task_id=str(task.get("id", "")),
+    )
+    task_id = task.get("id")
+    if task_id is not None:
+        assign_task_topics(project_root, task_id, selected, tag=tag)
+    return selected
+
+
+def _facts_section_for_cloud_task(
+    project_root: Path,
+    tag: str,
+    task: Mapping[str, Any],
+) -> str:
+    from cyclopsctl.memory import facts_section_for_task
+    from cyclopsctl.tasks.cli import get_task_show_detail
+    from cyclopsctl.tasks.types import NextTaskResult
+
+    task_id = task.get("id")
+    if task_id is None:
+        return ""
+    next_task = NextTaskResult(
+        task_id=str(task_id),
+        title=_task_field_text(task.get("title")) or "Untitled task",
+        status=_task_field_text(task.get("status")) or None,
+        priority=None,
+        complexity=None,
+        tag=tag or None,
+        description=_task_field_text(task.get("description")) or None,
+    )
+    return facts_section_for_task(
+        project_root,
+        tag=tag,
+        task=next_task,
+        show_task_fn=get_task_show_detail,
+    )
+
+
+def prepend_cloud_brief_context(
+    body: str,
+    *,
+    project_root: Path,
+    tag: str,
+    task: Mapping[str, Any],
+    injection: CloudBriefInjection,
+) -> str:
+    """Prepend policy, topic bodies, and facts to a cloud brief (new remote session)."""
+    from cyclopsctl.prompt import PROMPT_SECTION_SEPARATOR, compose_agent_prompt
+
+    topic_ids = resolve_and_persist_cloud_task_topics(
+        project_root, task, tag, injection
+    )
+    facts_section = _facts_section_for_cloud_task(project_root, tag, task)
+    composed, _attachment = compose_agent_prompt(
+        body,
+        injection.ai_context_path,
+        max_chars=injection.ai_context_max_chars,
+        attach_ai_context=True,
+        facts_section=facts_section,
+        topic_ids=topic_ids,
+    )
+    if composed == body:
+        return body
+    marker = f"\n{PROMPT_SECTION_SEPARATOR}\n\n"
+    if marker not in composed:
+        return composed
+    prefix, suffix = composed.split(marker, 1)
+    prefix = f"{prefix.rstrip()}\n\n{CLOUD_BRIEF_DO_NOT_OPEN_FILES}\n"
+    return prefix + marker + suffix

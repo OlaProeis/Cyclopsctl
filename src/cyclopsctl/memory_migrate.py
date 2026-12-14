@@ -25,6 +25,7 @@ _FALLBACK_START_HERE = (
     "- Documentation map: `docs/index.md`\n"
     "- Topic files: `ai-context/topics/`\n"
     "- Project facts: `.cyclopsctl/memory/facts.jsonl`\n"
+    "- **Memory system:** Orchestrated runs attach matching topic files and project facts automatically. In ad-hoc chats, read relevant `ai-context/topics/<id>.md` files from the topic index above and check `cyclopsctl memory list` (or `cyclopsctl memory topics`) before editing; record new durable facts with `cyclopsctl memory add` rather than editing `ai-context.md`.\n"
 )
 
 

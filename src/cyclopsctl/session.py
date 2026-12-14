@@ -126,6 +126,11 @@ class CycleSession:
     def agent_id(self) -> str | None:
         return self._agent.agent_id if self._agent is not None else None
 
+    def emit_activity_line(self, line: str) -> None:
+        """Deliver one formatted activity line to this session's sink."""
+        if self.on_activity is not None:
+            self.on_activity(line)
+
     def cancel_active_run(self) -> bool:
         """Best-effort cancel of the in-flight run (used by the interrupt path)."""
         run = self._active_run
@@ -176,6 +181,23 @@ class CycleSession:
 
         self.update = self._send_and_wait_phase(prompt, phase="update")
         return self.update
+
+    def start_verify_fix(self, prompt: str) -> SendRunResult:
+        """Create a new agent and run a verification-fix prompt.
+
+        A resumed worktree verifies without replaying implementation, so the
+        fix round has no agent yet.
+        """
+        if self._agent is not None:
+            self.close()
+
+        self._agent = create_local_agent(
+            model=self.model,
+            project_root=self.project_root,
+            api_key=self.api_key,
+            create_agent=self.create_agent,
+        )
+        return self._send_and_wait_phase(prompt, phase="verify-fix")
 
     def run_verify_fix(self, prompt: str) -> SendRunResult:
         """Send a verification-fix prompt on the same agent handle.

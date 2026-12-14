@@ -272,13 +272,13 @@ def resolve_prd_capabilities(
         from cyclopsctl.config import DEFAULT_CONFIG_FILENAME, persist_cloud_enabled
 
         persist_cloud_enabled(project_root / DEFAULT_CONFIG_FILENAME, enabled=True)
-    marking = "on" if cloud_on else "off"
-    execution = ", execution on" if cloud_on else ""
     emit(
-        "PRD capabilities: "
-        f"phases {'on' if phases_on else 'off'}, "
-        f"cloud marking {marking}{execution}, "
-        f"iteration {'on' if iteration_on else 'off'}."
+        _capability_scan_line(
+            scan,
+            phases_on=phases_on,
+            cloud_on=cloud_on,
+            iteration_on=iteration_on,
+        )
     )
     if cloud_on:
         from cyclopsctl.cloud_executor import CLOUD_PUBLISH_WARNING
@@ -371,6 +371,31 @@ def _noninteractive_message(kind: str, evidence: str) -> str:
         f"This PRD has checks that fit a cloud agent ({evidence}). "
         f"{CLOUD_PUBLISH_WARNING} "
         "Re-run with --mark-cloud to mark them, or --no-mark-cloud to parse without cloud tasks."
+    )
+
+
+def _capability_scan_line(
+    scan: PrdCapabilityScan,
+    *,
+    phases_on: bool,
+    cloud_on: bool,
+    iteration_on: bool,
+) -> str:
+    """One line for the desk add prompt. This scan does not call a model."""
+
+    def clause(label: str, *, on: bool, detected: bool, extra: str = "") -> str:
+        if not detected and not on:
+            return f"{label} not in the file"
+        state = "on" if on else "off"
+        return f"{label} {state}{extra}"
+
+    execution = ", execution on" if cloud_on else ""
+    return (
+        "PRD text scan (no model): "
+        f"{clause('phases', on=phases_on, detected=scan.phases)}, "
+        f"{clause('cloud marking', on=cloud_on, detected=scan.cloud, extra=execution)}, "
+        f"{clause('iteration', on=iteration_on, detected=scan.iteration)}. "
+        "The model parses the PRD when the row starts."
     )
 
 

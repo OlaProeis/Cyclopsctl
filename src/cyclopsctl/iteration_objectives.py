@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,11 +18,14 @@ OBJECTIVES_REL = Path(".cyclopsctl/tasks/objectives.json")
 OBJECTIVES_VERSION = 1
 
 ObjectiveDirection = Literal["max", "min"]
+ObjectiveDomain = Literal["default", "research", "lean"]
+MeasurementStrategy = Literal["exploit", "explore", "falsify", "formalize"]
 ObjectiveStatus = Literal["pending", "running", "done", "stopped"]
 ObjectiveReason = Literal[
     "attempts",
     "failures",
     "target",
+    "budget",
     "plateau",
     "deadline",
     "planner",
@@ -28,18 +33,33 @@ ObjectiveReason = Literal[
 ]
 
 _DIRECTIONS = frozenset({"max", "min"})
+_DOMAINS = frozenset({"default", "research", "lean"})
+_STRATEGIES = frozenset({"exploit", "explore", "falsify", "formalize"})
 _STATUSES = frozenset({"pending", "running", "done", "stopped"})
 _TERMINAL_STATUSES = frozenset({"done", "stopped"})
 _REASONS = frozenset(
-    {"attempts", "failures", "target", "plateau", "deadline", "planner", "operator"}
+    {
+        "attempts",
+        "failures",
+        "target",
+        "budget",
+        "plateau",
+        "deadline",
+        "planner",
+        "operator",
+    }
 )
 _DOCUMENT_KEYS = frozenset({"version", "tags"})
 _OBJECTIVE_KEYS = frozenset(
     {
         "measure",
         "check",
+        "screen",
         "direction",
         "target",
+        "confirmRuns",
+        "minDelta",
+        "maxCost",
         "maxAttempts",
         "plateau",
         "maxFailures",
@@ -49,13 +69,59 @@ _OBJECTIVE_KEYS = frozenset(
         "barrenPlans",
         "measurements",
         "best",
+        "protectedPaths",
+        "preservePaths",
+        "checkTimeoutSeconds",
+        "screenTimeoutSeconds",
+        "pivotAfter",
+        "domain",
+        "baselineTree",
     }
 )
-_MEASUREMENT_OK_KEYS = frozenset({"n", "ok", "score", "parts", "log", "at", "tree"})
-_MEASUREMENT_FAIL_KEYS = frozenset({"n", "ok", "error", "parts", "log", "at", "tree"})
+_OPTIONAL_OBJECTIVE_KEYS = frozenset(
+    {
+        "check",
+        "target",
+        "screen",
+        "confirmRuns",
+        "minDelta",
+        "maxCost",
+        "protectedPaths",
+        "preservePaths",
+        "checkTimeoutSeconds",
+        "screenTimeoutSeconds",
+        "pivotAfter",
+        "domain",
+        "baselineTree",
+    }
+)
+_MEASUREMENT_RESEARCH_KEYS = frozenset({"valid", "constraints", "hypothesis", "strategy"})
+_MEASUREMENT_OK_REQUIRED_KEYS = frozenset({"n", "ok", "score", "parts", "log", "at", "tree"})
+_MEASUREMENT_OK_KEYS = (
+    _MEASUREMENT_OK_REQUIRED_KEYS | frozenset({"samples", "cost"}) | _MEASUREMENT_RESEARCH_KEYS
+)
+_MEASUREMENT_FAIL_REQUIRED_KEYS = frozenset({"n", "ok", "error", "parts", "log", "at", "tree"})
+_MEASUREMENT_FAIL_KEYS = (
+    _MEASUREMENT_FAIL_REQUIRED_KEYS | frozenset({"cost"}) | _MEASUREMENT_RESEARCH_KEYS
+)
 _BEST_KEYS = frozenset({"n", "score", "tree", "at"})
 _MAX_COMMAND_LEN = 400
-_MAX_PARTS = 20
+_MAX_PARTS = 100
+_MAX_PATH_GLOBS = 50
+_MAX_CONSTRAINTS = 50
+_MAX_HYPOTHESIS_LEN = 500
+_DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
+_FORBIDDEN_PRESERVE_ROOTS = frozenset({".git", ".cyclopsctl"})
+_STOP_REASONS: tuple[ObjectiveReason, ...] = (
+    "attempts",
+    "failures",
+    "target",
+    "budget",
+    "plateau",
+    "deadline",
+)
+
+Clock = Callable[[], datetime]
 
 
 class ObjectivesError(Exception):
@@ -78,6 +144,12 @@ class Measurement:
     tree: str | None = None
     score: int | float | None = None
     error: str | None = None
+    samples: list[int | float] | None = None
+    cost: float | None = None
+    valid: bool = True
+    constraints: dict[str, bool] | None = None
+    hypothesis: str | None = None
+    strategy: MeasurementStrategy | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -92,6 +164,18 @@ class Measurement:
             payload["score"] = self.score
         else:
             payload["error"] = self.error
+        if self.samples is not None:
+            payload["samples"] = list(self.samples)
+        if self.cost is not None:
+            payload["cost"] = self.cost
+        if not self.valid:
+            payload["valid"] = False
+        if self.constraints is not None:
+            payload["constraints"] = dict(self.constraints)
+        if self.hypothesis is not None:
+            payload["hypothesis"] = self.hypothesis
+        if self.strategy is not None:
+            payload["strategy"] = self.strategy
         return payload
 
 
@@ -130,6 +214,17 @@ class IterationObjective:
     best: BestRecord | None = None
     check: str | None = None
     target: int | float | None = None
+    screen: str | None = None
+    confirm_runs: int = 1
+    min_delta: float = 0.0
+    max_cost: float | None = None
+    protected_paths: list[str] = field(default_factory=list)
+    preserve_paths: list[str] = field(default_factory=list)
+    check_timeout_seconds: int | None = None
+    screen_timeout_seconds: int | None = None
+    pivot_after: int | None = None
+    domain: ObjectiveDomain = "default"
+    baseline_tree: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -149,6 +244,28 @@ class IterationObjective:
             payload["check"] = self.check
         if self.target is not None:
             payload["target"] = self.target
+        if self.screen is not None:
+            payload["screen"] = self.screen
+        if self.confirm_runs != 1:
+            payload["confirmRuns"] = self.confirm_runs
+        if self.min_delta != 0.0:
+            payload["minDelta"] = self.min_delta
+        if self.max_cost is not None:
+            payload["maxCost"] = self.max_cost
+        if self.protected_paths:
+            payload["protectedPaths"] = list(self.protected_paths)
+        if self.preserve_paths:
+            payload["preservePaths"] = list(self.preserve_paths)
+        if self.check_timeout_seconds is not None:
+            payload["checkTimeoutSeconds"] = self.check_timeout_seconds
+        if self.screen_timeout_seconds is not None:
+            payload["screenTimeoutSeconds"] = self.screen_timeout_seconds
+        if self.pivot_after is not None:
+            payload["pivotAfter"] = self.pivot_after
+        if self.domain != "default":
+            payload["domain"] = self.domain
+        if self.baseline_tree is not None:
+            payload["baselineTree"] = self.baseline_tree
         return payload
 
     @classmethod
@@ -181,11 +298,226 @@ def save_objective(path: Path, tag: str, objective: IterationObjective) -> None:
     normalized = _require_tag(tag)
     validated = IterationObjective.from_dict(objective.to_dict(), tag=normalized)
     with task_store_lock(path):
-        document = _load_document(path)
-        if document is None:
-            document = {}
-        document[normalized] = validated
-        write_atomic(path, _serialize_document(document))
+        _save_objective_unlocked(path, normalized, validated)
+
+
+def begin_iteration_measurement(objective: IterationObjective) -> None:
+    """Mark the objective running when the first measurement starts."""
+    if objective.status == "pending":
+        objective.status = "running"
+
+
+def is_strict_improvement(
+    direction: ObjectiveDirection,
+    score: int | float,
+    best: BestRecord | None,
+    *,
+    min_delta: float = 0.0,
+    valid: bool = True,
+) -> bool:
+    """True when ``valid`` is True and ``score`` strictly beats ``best`` by more than ``min_delta``."""
+    if not valid:
+        return False
+    if best is None:
+        return True
+    if direction == "max":
+        return score > best.score + min_delta
+    return score < best.score - min_delta
+
+
+def total_cost(measurements: list[Measurement]) -> float:
+    """Sum recorded ``cost`` values across all measurements."""
+    return float(sum(item.cost for item in measurements if item.cost is not None))
+
+
+def plateau_streak(measurements: list[Measurement], best: BestRecord | None) -> int:
+    """Count ``ok: true`` records after ``best.n``.
+
+    With no ``best``, every successful measurement counts. Failures are skipped
+    and do not reset the count.
+    """
+    if best is None:
+        return sum(1 for item in measurements if item.ok)
+    return sum(1 for item in measurements if item.ok and item.n > best.n)
+
+
+def failure_streak(measurements: list[Measurement]) -> int:
+    """Count trailing ``ok: false`` records."""
+    count = 0
+    for item in reversed(measurements):
+        if item.ok:
+            break
+        count += 1
+    return count
+
+
+def target_met(objective: IterationObjective) -> bool:
+    """True when ``best`` meets ``target`` after a strict improvement."""
+    if objective.target is None or objective.best is None:
+        return False
+    if objective.direction == "max":
+        return objective.best.score >= objective.target
+    return objective.best.score <= objective.target
+
+
+def deadline_reached(deadline: str | None, now: datetime) -> bool:
+    """True when ``now`` is at or past an aware ISO-8601 ``deadline``."""
+    if deadline is None:
+        return False
+    instant = datetime.fromisoformat(deadline)
+    if instant.tzinfo is None or now.tzinfo is None:
+        raise ObjectivesError("deadline comparison requires timezone-aware instants")
+    return now >= instant
+
+
+def matching_stop_reason(
+    objective: IterationObjective,
+    *,
+    now: datetime | None = None,
+    clock: Clock | None = None,
+    best_improved: bool | None = None,
+) -> ObjectiveReason | None:
+    """First matching stop reason, or ``None`` when the loop should continue.
+
+    Order is attempts, failures, target, budget, plateau, deadline. The attempt cap
+    wins when the same measurement also matches a later rule. ``target`` uses
+    ``best`` as already updated. ``clock`` supplies ``now`` for deadline tests.
+    """
+    if len(objective.measurements) >= objective.max_attempts:
+        return "attempts"
+    if failure_streak(objective.measurements) >= objective.max_failures:
+        return "failures"
+    if best_improved and target_met(objective):
+        return "target"
+    if objective.max_cost is not None and total_cost(objective.measurements) >= objective.max_cost:
+        return "budget"
+    if plateau_streak(objective.measurements, objective.best) >= objective.plateau:
+        return "plateau"
+    if objective.deadline is None:
+        return None
+    moment = now if now is not None else (clock or _utc_now)()
+    if deadline_reached(objective.deadline, moment):
+        return "deadline"
+    return None
+
+
+def apply_iteration_stop(
+    objective: IterationObjective,
+    *,
+    now: datetime | None = None,
+    clock: Clock | None = None,
+    best_improved: bool | None = None,
+) -> ObjectiveReason | None:
+    """Set ``status=done`` and ``reason`` when a stop rule matches.
+
+    Does not call the planner or restore a worktree. A terminal objective is
+    left unchanged.
+    """
+    if objective.status in _TERMINAL_STATUSES:
+        return objective.reason
+    reason = matching_stop_reason(
+        objective,
+        now=now,
+        clock=clock,
+        best_improved=best_improved,
+    )
+    if reason is None:
+        return None
+    if reason not in _STOP_REASONS:
+        raise ObjectivesError(f"unsupported stop reason: {reason}")
+    objective.status = "done"
+    objective.reason = reason
+    return reason
+
+
+def apply_iteration_measurement(
+    objective: IterationObjective,
+    measurement: Measurement,
+    *,
+    tree: str | None = None,
+    now: datetime | None = None,
+    clock: Clock | None = None,
+) -> bool:
+    """Append ``measurement``, update ``best`` on a strict improvement, then stop.
+
+    Returns whether ``best`` was updated. Ties and regressions leave ``best``
+    unchanged. For ``ok: true`` improvements, ``tree`` (when given) is stored on
+    the measurement and on ``best``; otherwise an existing ``measurement.tree`` or
+    prior ``best.tree`` is reused. An improvement with no tree keeps the
+    measurement and leaves ``best`` unchanged. Git ref updates and the planner
+    are the caller's job. Stop rules run after the record is saved.
+    """
+    objective.measurements.append(measurement)
+    improved = False
+    if (
+        measurement.ok
+        and measurement.valid
+        and measurement.score is not None
+        and is_strict_improvement(
+            objective.direction,
+            measurement.score,
+            objective.best,
+            min_delta=objective.min_delta,
+            valid=measurement.valid,
+        )
+    ):
+        if tree is not None:
+            measurement.tree = tree
+        commit_tree = tree
+        if commit_tree is None:
+            commit_tree = measurement.tree
+        if commit_tree is None and objective.best is not None:
+            commit_tree = objective.best.tree
+        if commit_tree is None:
+            apply_iteration_stop(objective, now=now, clock=clock, best_improved=False)
+            return False
+        objective.best = BestRecord(
+            n=measurement.n,
+            score=measurement.score,
+            tree=commit_tree,
+            at=measurement.at,
+        )
+        improved = True
+    apply_iteration_stop(objective, now=now, clock=clock, best_improved=improved)
+    return improved
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def delete_objective(path: Path, tag: str) -> None:
+    """Remove ``tag`` from the objectives file under the task-store lock.
+
+    A missing file, or a tag with no entry, is left unchanged. When the tag
+    was the only entry, the file is removed.
+    """
+    normalized = _require_tag(tag)
+    with task_store_lock(path):
+        _delete_objective_unlocked(path, normalized)
+
+
+def _save_objective_unlocked(
+    path: Path,
+    tag: str,
+    objective: IterationObjective,
+) -> None:
+    document = _load_document(path)
+    if document is None:
+        document = {}
+    document[tag] = objective
+    write_atomic(path, _serialize_document(document))
+
+
+def _delete_objective_unlocked(path: Path, tag: str) -> None:
+    document = _load_document(path)
+    if not document or tag not in document:
+        return
+    del document[tag]
+    if not document:
+        path.unlink(missing_ok=True)
+        return
+    write_atomic(path, _serialize_document(document))
 
 
 def _load_document(path: Path) -> dict[str, IterationObjective] | None:
@@ -268,6 +600,26 @@ def _finite_number(value: Any, *, label: str) -> int | float:
     return value
 
 
+def _non_negative_finite_number(value: Any, *, label: str) -> float:
+    number = _finite_number(value, label=label)
+    if number < 0:
+        raise ObjectivesCorruptError(f"{label} must be a finite number >= 0")
+    return float(number)
+
+
+def _positive_finite_number(value: Any, *, label: str) -> float:
+    number = _finite_number(value, label=label)
+    if number <= 0:
+        raise ObjectivesCorruptError(f"{label} must be a finite number > 0")
+    return float(number)
+
+
+def _samples(value: Any, *, label: str) -> list[int | float]:
+    if not isinstance(value, list) or not value:
+        raise ObjectivesCorruptError(f"{label} must be a non-empty list of finite numbers")
+    return [_finite_number(item, label=f"{label}[{idx}]") for idx, item in enumerate(value)]
+
+
 def _command(value: Any, *, label: str, required: bool) -> str | None:
     if value is None:
         if required:
@@ -329,6 +681,86 @@ def _parts(value: Any, *, label: str) -> dict[str, int | float | str]:
     return out
 
 
+def _glob_entry(value: Any, *, label: str) -> str:
+    if not isinstance(value, str):
+        raise ObjectivesCorruptError(f"{label} must be a non-empty relative POSIX glob string")
+    stripped = value.strip()
+    if not stripped:
+        raise ObjectivesCorruptError(f"{label} must be a non-empty relative POSIX glob string")
+    if "\\" in stripped:
+        raise ObjectivesCorruptError(f"{label} must use forward slashes, not backslashes")
+    if stripped.startswith("/"):
+        raise ObjectivesCorruptError(f"{label} must be a relative path (no leading /)")
+    if _DRIVE_LETTER_RE.match(stripped):
+        raise ObjectivesCorruptError(f"{label} must not include a drive letter")
+    if any(part == ".." for part in stripped.split("/")):
+        raise ObjectivesCorruptError(f"{label} must not contain '..' segments")
+    return stripped
+
+
+def _preserve_glob_overlaps_forbidden_root(pattern: str) -> bool:
+    lowered = pattern.lower()
+    for root in _FORBIDDEN_PRESERVE_ROOTS:
+        if lowered == root or lowered.startswith(f"{root}/"):
+            return True
+        if f"/{root}/" in f"/{lowered}/":
+            return True
+    return False
+
+
+def _path_glob_list(value: Any, *, label: str, forbid_internal_roots: bool = False) -> list[str]:
+    if not isinstance(value, list):
+        raise ObjectivesCorruptError(f"{label} must be a list of relative POSIX glob strings")
+    if len(value) > _MAX_PATH_GLOBS:
+        raise ObjectivesCorruptError(f"{label} has more than {_MAX_PATH_GLOBS} entries")
+    result: list[str] = []
+    for index, entry in enumerate(value):
+        parsed = _glob_entry(entry, label=f"{label}[{index}]")
+        if forbid_internal_roots and _preserve_glob_overlaps_forbidden_root(parsed):
+            raise ObjectivesCorruptError(
+                f"{label}[{index}] must not overlap .git or .cyclopsctl"
+            )
+        result.append(parsed)
+    return result
+
+
+def _constraints(value: Any, *, label: str) -> dict[str, bool]:
+    if not isinstance(value, dict) or not value:
+        raise ObjectivesCorruptError(f"{label} must be a non-empty object of boolean values")
+    if len(value) > _MAX_CONSTRAINTS:
+        raise ObjectivesCorruptError(f"{label} has more than {_MAX_CONSTRAINTS} keys")
+    out: dict[str, bool] = {}
+    for key, raw in value.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ObjectivesCorruptError(f"{label} keys must be non-empty strings")
+        if not isinstance(raw, bool):
+            raise ObjectivesCorruptError(f"{label}[{key!r}] must be a boolean")
+        out[key] = raw
+    return out
+
+
+def _hypothesis(value: Any, *, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > _MAX_HYPOTHESIS_LEN:
+        raise ObjectivesCorruptError(
+            f"{label} must be a non-empty string of at most {_MAX_HYPOTHESIS_LEN} characters"
+        )
+    return value
+
+
+def _domain(value: Any, *, label: str) -> ObjectiveDomain:
+    if not isinstance(value, str) or value not in _DOMAINS:
+        raise ObjectivesCorruptError(f"{label} must be one of: default, research, lean")
+    return value  # type: ignore[return-value]
+
+
+def _strategy(value: Any, *, label: str) -> MeasurementStrategy:
+    if not isinstance(value, str) or value not in _STRATEGIES:
+        raise ObjectivesCorruptError(
+            f"{label} must be one of: exploit, explore, falsify, formalize"
+        )
+    return value  # type: ignore[return-value]
+
+
 def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
     label = f"tag {tag!r} measurements[{index}]"
     if not isinstance(data, dict):
@@ -337,11 +769,12 @@ def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
     if not isinstance(ok, bool):
         raise ObjectivesCorruptError(f"{label}.ok must be a boolean")
     allowed = _MEASUREMENT_OK_KEYS if ok else _MEASUREMENT_FAIL_KEYS
+    required = _MEASUREMENT_OK_REQUIRED_KEYS if ok else _MEASUREMENT_FAIL_REQUIRED_KEYS
     unknown = set(data) - allowed
     if unknown:
         names = ", ".join(sorted(unknown))
         raise ObjectivesCorruptError(f"{label} has unknown keys: {names}")
-    missing = allowed - set(data)
+    missing = required - set(data)
     if missing:
         names = ", ".join(sorted(missing))
         raise ObjectivesCorruptError(f"{label} is missing keys: {names}")
@@ -350,13 +783,34 @@ def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
         raise ObjectivesCorruptError(f"{label}.n must be {index}")
     score: int | float | None = None
     error: str | None = None
+    samples: list[int | float] | None = None
+    cost: float | None = None
+    valid = True
+    constraints: dict[str, bool] | None = None
+    hypothesis: str | None = None
+    strategy: MeasurementStrategy | None = None
     if ok:
         score = _finite_number(data.get("score"), label=f"{label}.score")
+        if "samples" in data:
+            samples = _samples(data.get("samples"), label=f"{label}.samples")
     else:
         error_raw = data.get("error")
         if not isinstance(error_raw, str) or not error_raw.strip() or "\n" in error_raw:
             raise ObjectivesCorruptError(f"{label}.error must be a non-empty string")
         error = error_raw
+    if "cost" in data:
+        cost = _non_negative_finite_number(data.get("cost"), label=f"{label}.cost")
+    if "valid" in data:
+        raw_valid = data.get("valid")
+        if not isinstance(raw_valid, bool):
+            raise ObjectivesCorruptError(f"{label}.valid must be a boolean")
+        valid = raw_valid
+    if "constraints" in data:
+        constraints = _constraints(data.get("constraints"), label=f"{label}.constraints")
+    if "hypothesis" in data:
+        hypothesis = _hypothesis(data.get("hypothesis"), label=f"{label}.hypothesis")
+    if "strategy" in data:
+        strategy = _strategy(data.get("strategy"), label=f"{label}.strategy")
     return Measurement(
         n=n,
         ok=ok,
@@ -366,6 +820,12 @@ def _parse_measurement(data: Any, *, index: int, tag: str) -> Measurement:
         log=_optional_relative_path(data.get("log"), label=f"{label}.log"),
         at=_aware_instant(data.get("at"), label=f"{label}.at", allow_null=False) or "",
         tree=_optional_commit(data.get("tree"), label=f"{label}.tree", allow_null=True),
+        samples=samples,
+        cost=cost,
+        valid=valid,
+        constraints=constraints,
+        hypothesis=hypothesis,
+        strategy=strategy,
     )
 
 
@@ -404,7 +864,7 @@ def _objective_from_dict(data: dict[str, Any], *, tag: str) -> IterationObjectiv
     if unknown:
         names = ", ".join(sorted(unknown))
         raise ObjectivesCorruptError(f"tag {tag!r}: unknown keys: {names}")
-    required = _OBJECTIVE_KEYS - {"check", "target"}
+    required = _OBJECTIVE_KEYS - _OPTIONAL_OBJECTIVE_KEYS
     missing = required - set(data)
     if missing:
         names = ", ".join(sorted(missing))
@@ -434,6 +894,59 @@ def _objective_from_dict(data: dict[str, Any], *, tag: str) -> IterationObjectiv
     target: int | float | None = None
     if "target" in data:
         target = _finite_number(data.get("target"), label=f"tag {tag!r} target")
+    screen: str | None = None
+    if "screen" in data:
+        screen = _command(data.get("screen"), label=f"tag {tag!r} screen", required=False)
+    confirm_runs = 1
+    if "confirmRuns" in data:
+        confirm_runs = _positive_int(data.get("confirmRuns"), label=f"tag {tag!r} confirmRuns")
+    min_delta = 0.0
+    if "minDelta" in data:
+        min_delta = _non_negative_finite_number(
+            data.get("minDelta"), label=f"tag {tag!r} minDelta"
+        )
+    max_cost: float | None = None
+    if "maxCost" in data:
+        max_cost = _positive_finite_number(data.get("maxCost"), label=f"tag {tag!r} maxCost")
+    protected_paths: list[str] = []
+    if "protectedPaths" in data:
+        protected_paths = _path_glob_list(
+            data.get("protectedPaths"), label=f"tag {tag!r} protectedPaths"
+        )
+    preserve_paths: list[str] = []
+    if "preservePaths" in data:
+        preserve_paths = _path_glob_list(
+            data.get("preservePaths"),
+            label=f"tag {tag!r} preservePaths",
+            forbid_internal_roots=True,
+        )
+    overlap = set(protected_paths) & set(preserve_paths)
+    if overlap:
+        joined = ", ".join(sorted(overlap))
+        raise ObjectivesCorruptError(
+            f"tag {tag!r}: protectedPaths and preservePaths share identical pattern(s): {joined}"
+        )
+    check_timeout_seconds: int | None = None
+    if "checkTimeoutSeconds" in data:
+        check_timeout_seconds = _positive_int(
+            data.get("checkTimeoutSeconds"), label=f"tag {tag!r} checkTimeoutSeconds"
+        )
+    screen_timeout_seconds: int | None = None
+    if "screenTimeoutSeconds" in data:
+        screen_timeout_seconds = _positive_int(
+            data.get("screenTimeoutSeconds"), label=f"tag {tag!r} screenTimeoutSeconds"
+        )
+    pivot_after: int | None = None
+    if "pivotAfter" in data:
+        pivot_after = _positive_int(data.get("pivotAfter"), label=f"tag {tag!r} pivotAfter")
+    domain: ObjectiveDomain = "default"
+    if "domain" in data:
+        domain = _domain(data.get("domain"), label=f"tag {tag!r} domain")
+    baseline_tree: str | None = None
+    if "baselineTree" in data:
+        baseline_tree = _optional_commit(
+            data.get("baselineTree"), label=f"tag {tag!r} baselineTree", allow_null=False
+        )
     raw_measurements = data.get("measurements")
     if not isinstance(raw_measurements, list):
         raise ObjectivesCorruptError(f"tag {tag!r}: measurements must be a list")
@@ -455,5 +968,16 @@ def _objective_from_dict(data: dict[str, Any], *, tag: str) -> IterationObjectiv
         best=_parse_best(data.get("best"), tag=tag),
         check=check,
         target=target,
+        screen=screen,
+        confirm_runs=confirm_runs,
+        min_delta=min_delta,
+        max_cost=max_cost,
+        protected_paths=protected_paths,
+        preserve_paths=preserve_paths,
+        check_timeout_seconds=check_timeout_seconds,
+        screen_timeout_seconds=screen_timeout_seconds,
+        pivot_after=pivot_after,
+        domain=domain,
+        baseline_tree=baseline_tree,
     )
 

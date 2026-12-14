@@ -29,7 +29,7 @@ When `retry_on = "transient"`, each cycle retries up to `retry_max_attempts` tim
 
 **Instant rejections are resent in place first:** a run that reaches `status == "error"` within `INSTANT_RUN_FAILURE_SECONDS` (15 s) of `send` with no streamed activity and no agent output in the conversation - or whose bridge `error_code` is an up-front backend refusal (`bridge_store.is_backend_rejection_code`: "Authentication error …", `resource_exhausted`, rate limit) - never reached the model. `CycleSession._send_with_instant_failure_backoff` resends the **identical prompt** after `INSTANT_FAILURE_BACKOFF_SECONDS` (30 s, 120 s, 300 s), checking `stop_requested` every second of the pause. A "continue where you left off" nudge 0.2 s later cannot outlast such a blip, and a fresh agent would redo the task. Transport-drop codes ("Connection stalled", "Stream closed …") are deliberately not treated as rejections: after those the agent may be mid-work. `--retry-on off` disables the resends (`CycleSession.instant_failure_backoff_seconds = ()`). `AgentRunError.run_duration_seconds`, `.activity_seen`, `.bridge_error_code` and `.instant_retries` carry the evidence into the failure report.
 
-**Same-agent continue next:** `CycleSession` sends one continue nudge on the live agent before the loop considers a fresh-agent retry (see `docs/runtime/agent-session.md`). That recovers the common case where `wait()` returned `error` with no detail but the handle is still usable.
+**Same-agent continue next:** `CycleSession` sends one continue nudge on the live agent before the loop considers a fresh-agent retry (see `docs/runtime/agent-session.md`). That recovers the common case where `wait()` returned `error` with no detail but the handle is still usable. Provider content-policy refusals skip same-agent continue (`should_retry_with_fallback_model` / `is_provider_content_refusal_code` — see `docs/runtime/provider-content-refusal.md`).
 
 **Update phase degrades to bookkeeping:** when the *update* run fails with an empty-detail error after the resends and the continue (or exceeds its budget), `loop._should_degrade_update_breach` lets cyclopsctl mark the task done and write the next handover itself instead of ending the run - the implementation is already verified and on disk, and the update is bookkeeping. A runtime fact (`infrastructure`, `update` tags) records that docs/facts for the task may be missing. Failures the SDK explains (`result_detail`) and interrupts still propagate.
 
@@ -51,8 +51,8 @@ The SDK `RunResult` carries no error message, but the Windows bridge records one
 
 | Module | Role |
 |--------|------|
-| `runner.py` | `is_transient_cursor_agent_error`, `is_transient_agent_failure`, `should_continue_same_agent`, `is_instant_infrastructure_failure`, `looks_like_productive_run_drop`, `extract_run_error_detail`, backoff helpers |
-| `bridge_store.py` | Read-only `runs.error_code` lookup in the bridge SQLite store, `is_backend_rejection_code` |
+| `runner.py` | `is_transient_cursor_agent_error`, `is_transient_agent_failure`, `should_continue_same_agent`, `should_retry_with_fallback_model`, `is_instant_infrastructure_failure`, `looks_like_productive_run_drop`, `extract_run_error_detail`, backoff helpers |
+| `bridge_store.py` | Read-only `runs.error_code` lookup, `is_backend_rejection_code`, `is_provider_content_refusal_code` |
 | `session.py` | Instant-rejection resend with backoff, then same-agent continue after empty-detail run errors (`start_implementation`, `run_update`, `run_verify_fix`) |
 | `loop.py` | `_run_cycle_with_retry` wraps single-cycle execution; `_should_degrade_update_breach` finishes update bookkeeping after a failed update run; `_run_orchestrator_verification` absorbs a failed verify-fix run |
 | `config.py` | `retry_on`, `retry_max_attempts`, `retry_backoff_seconds` on `CyclopsctlConfig` |

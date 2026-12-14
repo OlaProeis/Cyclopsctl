@@ -6,7 +6,7 @@ Non-dry-run `run_project_setup()` records the current cyclopsctl layout generati
 
 | Condition | Action |
 |-----------|--------|
-| `config.dry_run is False` | After scaffold, workflow generation, optional parse/analyze, advanced-model prompt, and model-generation announcement, call `stamp_project_metadata(config.project_root)` from `upgrade.py`. |
+| `config.dry_run is False` | After scaffold, workflow generation, optional parse/analyze, advanced-model prompt, and model-generation announcement, call `sync_installed_reference_files(config.project_root)` (ensuring installed reference copies match the running install) and then `stamp_project_metadata(config.project_root)` from `upgrade.py`. |
 | `config.dry_run is True` | Early return with a planned repair list only; **no** `project.json` write. |
 
 `applied_migrations` is left empty: setup does not run individual layout migrations—it stamps the tree at `CURRENT_LAYOUT_VERSION` with `cyclopsctlVersion = get_package_version()`.
@@ -27,4 +27,4 @@ Schema and I/O details: `docs/tasks/upgrade-metadata.md`. Doctor and launch upgr
 - `test_run_project_setup_stamps_project_metadata` — full setup writes `layoutVersion == CURRENT_LAYOUT_VERSION`.
 - `test_run_project_setup_dry_run_skips_project_metadata_stamp` — dry-run plans repairs without creating `project.json`.
 
-Related: `docs/setup/project-setup.md`, `docs/prd-project-upgrade.md`.
+Related: `docs/setup/project-setup.md`, `docs/archive/prd-project-upgrade.md`.

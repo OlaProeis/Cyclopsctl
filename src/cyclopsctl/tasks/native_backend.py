@@ -53,6 +53,7 @@ class NativeTaskBackend:
         max_tasks: int | None = None,
         allow_phases: bool = False,
         mark_tasks: bool = False,
+        allow_iteration: bool = False,
         assume_yes: bool = False,
     ) -> object | None:
         from cyclopsctl.config import (
@@ -80,6 +81,7 @@ class NativeTaskBackend:
                 max_tasks=max_tasks,
                 mark_tasks=mark_tasks,
                 allow_phases=allow_phases,
+                allow_iteration=allow_iteration,
                 cloud_max_tasks=cloud.max_tasks,
                 assume_yes=assume_yes,
             ),

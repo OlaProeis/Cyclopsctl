@@ -31,6 +31,11 @@ from cyclopsctl.phases.state import resolve_phase_state_path
 from cyclopsctl.tasks.lock import task_store_lock
 from cyclopsctl.tasks.parse_prd import ParsePrdError, extract_json_text
 from cyclopsctl.tasks.cloud_fields import CLOUD_EXECUTOR, normalize_cloud_fields
+from cyclopsctl.routing import (
+    ModelTier,
+    legacy_score_to_tier,
+    normalize_model_tier,
+)
 from cyclopsctl.tasks.store import (
     CircularDependencyError,
     TaskStore,
@@ -49,7 +54,7 @@ _CLOUD_FIELDS = frozenset({"executor", "executorReason", "needsRepo", "resultPat
 _EDIT_FIELDS = frozenset(
     {"title", "description", "details", "testStrategy", "priority", "dependencies"}
 )
-_ADD_TASK_FIELDS = _EDIT_FIELDS | {"complexity"} | _CLOUD_FIELDS
+_ADD_TASK_FIELDS = _EDIT_FIELDS | {"complexity", "modelTier"} | _CLOUD_FIELDS
 
 
 class ReplanPatchError(Exception):
@@ -117,6 +122,7 @@ def apply_replan_patch(
     max_new_tasks: int,
     snapshot: ReplanSnapshot | None = None,
     cloud_config: CloudConfig | None = None,
+    default_tier: ModelTier | None = None,
 ) -> AppliedReplan:
     """Validate ``patch`` and persist it under the task-store lock.
 
@@ -171,6 +177,7 @@ def apply_replan_patch(
             target_phase=target_phase,
             target_index=target_index,
             max_new_tasks=max_new_tasks,
+            default_tier=default_tier,
         )
         if not parsed["ops"]:
             return AppliedReplan(
@@ -223,6 +230,16 @@ def _watched_paths(project_root: Path) -> dict[str, Path]:
         "phases": resolve_phases_json_path(project_root),
         "phase_state": resolve_phase_state_path(project_root),
     }
+
+
+def read_snapshot_bytes(path: Path) -> bytes | None:
+    """Return file bytes, or ``None`` when ``path`` is missing."""
+    return _read_bytes(path)
+
+
+def restore_snapshot_bytes(path: Path, content: bytes | None) -> None:
+    """Write ``content`` back, or remove ``path`` when the snapshot was absent."""
+    _restore_bytes(path, content)
 
 
 def _read_bytes(path: Path) -> bytes | None:
@@ -284,6 +301,7 @@ def _apply_ops(
     target_phase: str,
     target_index: int,
     max_new_tasks: int,
+    default_tier: ModelTier | None = None,
 ) -> tuple[list[int], list[int], list[int], list[dict[str, Any]]]:
     add_count = sum(1 for op in ops if isinstance(op, dict) and op.get("op") == "add")
     if add_count > max_new_tasks:
@@ -325,6 +343,7 @@ def _apply_ops(
                 target_phase=target_phase,
                 target_index=target_index,
                 reason=reason.strip(),
+                default_tier=default_tier,
             )
             next_id += 1
             added.append(new_id)
@@ -374,6 +393,7 @@ def _apply_add(
     target_phase: str,
     target_index: int,
     reason: str,
+    default_tier: ModelTier | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     ref = op.get("ref")
     if not isinstance(ref, str) or not ref.strip():
@@ -416,15 +436,35 @@ def _apply_add(
         "phase": target_phase,
     }
     row: dict[str, Any] | None = None
+    score: int | None = None
     if "complexity" in body and body.get("complexity") is not None:
         score = _complexity_score(body.get("complexity"), index=index)
         record["complexity"] = score
+
+    model_tier: ModelTier | None = None
+    if "modelTier" in body and body.get("modelTier") is not None:
+        try:
+            model_tier = normalize_model_tier(body.get("modelTier"))
+        except ValueError as exc:
+            raise ReplanPatchError(f"op {index} (add) {exc}") from exc
+    elif score is not None:
+        model_tier = legacy_score_to_tier(score)
+    elif default_tier is not None:
+        model_tier = default_tier
+
+    if model_tier is not None:
+        record["modelTier"] = model_tier
+
+    if score is not None or model_tier is not None:
         row = {
             "taskId": new_id,
             "taskTitle": record["title"],
-            "complexityScore": score,
             "reasoning": reason,
         }
+        if score is not None:
+            row["complexityScore"] = score
+        if model_tier is not None:
+            row["modelTier"] = model_tier
 
     for key in _CLOUD_FIELDS:
         if key in body:

@@ -15,12 +15,16 @@ from cyclopsctl.state import write_atomic
 from cyclopsctl.tasks.cli import TasksCliError
 from cyclopsctl.tasks.store import TaskStoreError
 from cyclopsctl.tasks.types import NextTaskResult, TaskShowDetail
+from cyclopsctl.topics import TOPIC_STOPWORDS
 
 logger = logging.getLogger(__name__)
 
 FACTS_REL = Path(".cyclopsctl/memory/facts.jsonl")
 MAX_SELECTED_FACTS = 12
 MAX_SELECTED_FACT_CHARS = 6000
+MAX_ALWAYS_FACTS = 4
+# Same frozenset task 2 uses for topic fallback scoring.
+FACT_STOPWORDS = TOPIC_STOPWORDS
 PROJECT_MEMORY_HEADING = "## Project Memory"
 # Tags for facts cyclopsctl writes itself from runtime observations. They are
 # injected like any other fact; ``source_task`` ties them to the task that was
@@ -51,6 +55,8 @@ class ProjectFact:
     tags: tuple[str, ...]
     source_task: int | None
     created: str
+    supersedes: tuple[int, ...] = ()
+    source_tag: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -61,6 +67,10 @@ class ProjectFact:
         }
         if self.source_task is not None:
             payload["source_task"] = self.source_task
+        if self.source_tag is not None:
+            payload["source_tag"] = self.source_tag
+        if self.supersedes:
+            payload["supersedes"] = list(self.supersedes)
         return payload
 
 
@@ -73,6 +83,7 @@ class FactQuery:
     description: str = ""
     details: str = ""
     dependency_ids: tuple[int, ...] = ()
+    tag: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +142,8 @@ def append_fact_detailed(
     text: str,
     tags: tuple[str, ...] = (),
     source_task: int | None = None,
+    supersedes: tuple[int, ...] = (),
+    source_tag: str | None = None,
     dedup: bool = True,
 ) -> tuple[ProjectFact, bool]:
     """Append one fact; return ``(fact, created)``.
@@ -146,6 +159,16 @@ def append_fact_detailed(
         duplicate = find_duplicate_fact(existing, cleaned)
         if duplicate is not None:
             return duplicate, False
+    resolved_source_tag: str | None
+    if source_tag is not None:
+        resolved_source_tag = source_tag.strip() or None
+    elif source_task is not None:
+        inferred_root = _project_root_from_facts_path(path)
+        resolved_source_tag = (
+            _current_task_tag(inferred_root) if inferred_root is not None else None
+        )
+    else:
+        resolved_source_tag = None
     next_id = max((fact.id for fact in existing), default=0) + 1
     fact = ProjectFact(
         id=next_id,
@@ -153,6 +176,8 @@ def append_fact_detailed(
         tags=tuple(tag.strip() for tag in tags if tag.strip()),
         source_task=source_task,
         created=_now(),
+        supersedes=tuple(supersedes),
+        source_tag=resolved_source_tag,
     )
     _write_facts(path, [*existing, fact])
     return fact, True
@@ -164,6 +189,7 @@ def append_fact(
     text: str,
     tags: tuple[str, ...] = (),
     source_task: int | None = None,
+    source_tag: str | None = None,
     dedup: bool = True,
 ) -> ProjectFact:
     """Append one fact and rewrite the file atomically (no-op on duplicate text)."""
@@ -172,6 +198,7 @@ def append_fact(
         text=text,
         tags=tags,
         source_task=source_task,
+        source_tag=source_tag,
         dedup=dedup,
     )
     return fact
@@ -182,6 +209,7 @@ def record_runtime_fact(
     text: str,
     *,
     source_task: int | None,
+    source_tag: str | None = None,
     extra_tags: tuple[str, ...] = (),
 ) -> ProjectFact | None:
     """Append an orchestrator-observed fact; never raises.
@@ -190,12 +218,18 @@ def record_runtime_fact(
     fallbacks, and handover-restore violations so the next attempt at the same
     task is warned without any agent or human involvement.
     """
+    resolved_tag = (
+        source_tag
+        if source_tag is not None
+        else (_current_task_tag(project_root) if source_task is not None else None)
+    )
     try:
         fact, created = append_fact_detailed(
             facts_path(project_root),
             text=text,
             tags=(*AUTO_RUNTIME_TAGS, *extra_tags),
             source_task=source_task,
+            source_tag=resolved_tag,
         )
     except (MemoryStoreError, OSError) as exc:
         logger.warning("Could not record runtime fact: %s", exc)
@@ -224,18 +258,146 @@ def render_fact_nudge_prompt(*, task_id: int, project_root: Path) -> str:
     )
 
 
+_TOPICS_UNSET = object()
+
+
+def _memory_selection_config(project_root: Path):
+    from cyclopsctl.config import (
+        discover_config_path,
+        load_effective_config,
+        parse_memory_config,
+    )
+
+    config_path = discover_config_path(None, project_root)
+    file_cfg = load_effective_config(config_path, profile=None)
+    return parse_memory_config({}, file_cfg)
+
+
+def _find_task_record(
+    project_root: Path,
+    task_id: int,
+    tag: str | None,
+) -> dict[str, Any] | None:
+    from cyclopsctl.tasks.store import TaskStore
+
+    store = TaskStore(project_root.resolve())
+    active_tag = tag if tag is not None else store.current_tag()
+    try:
+        records = store.get_tasks_for_tag(active_tag)
+    except TaskStoreError:
+        return None
+    for record in records:
+        raw_id = record.get("id")
+        if raw_id is None or str(raw_id) != str(task_id):
+            continue
+        return record
+    return None
+
+
+def _persisted_task_topics(
+    project_root: Path,
+    task_id: int,
+    tag: str | None,
+) -> list[str] | None | object:
+    """Return topic ids, ``None`` when unset, or ``_TOPICS_UNSET`` when absent."""
+    record = _find_task_record(project_root, task_id, tag)
+    if record is None or "topics" not in record:
+        return _TOPICS_UNSET
+    from cyclopsctl.tasks.models import load_task_record
+
+    try:
+        return load_task_record(record).topics
+    except ValueError:
+        logger.warning(
+            "task %s has an invalid topics field; resolving topics for fact selection",
+            task_id,
+        )
+        return _TOPICS_UNSET
+
+
+def _resolve_topic_ids_for_detail(
+    project_root: Path,
+    task_id: int,
+    detail: TaskShowDetail,
+) -> list[str]:
+    from cyclopsctl.topics import resolve_topics
+
+    memory = _memory_selection_config(project_root)
+    topics_dir = project_root / "ai-context" / "topics"
+    selected, _dropped = resolve_topics(
+        list(detail.paths or []),
+        detail.title or "",
+        detail.description or "",
+        detail.details or "",
+        topics_dir,
+        memory.topics_per_task,
+        memory.topic_max_chars,
+        memory.topics_max_chars,
+        task_id=str(task_id),
+    )
+    return selected
+
+
+def _attached_topic_ids_for_task(
+    project_root: Path,
+    task_id: int,
+    tag: str | None,
+    detail: TaskShowDetail | None,
+) -> list[str]:
+    if detail is None:
+        return []
+    stored = _persisted_task_topics(project_root, task_id, tag)
+    if stored is not _TOPICS_UNSET:
+        return list(stored or [])
+    return _resolve_topic_ids_for_detail(project_root, task_id, detail)
+
+
+def _project_root_from_facts_path(path: Path) -> Path | None:
+    resolved = path.resolve()
+    if (
+        resolved.name == "facts.jsonl"
+        and resolved.parent.name == "memory"
+        and resolved.parent.parent.name == ".cyclopsctl"
+    ):
+        return resolved.parent.parent.parent
+    return None
+
+
+def _current_task_tag(project_root: Path) -> str | None:
+    from cyclopsctl.tasks.store import TaskStore
+
+    root = project_root.resolve()
+    if not (root / ".cyclopsctl" / "tasks" / "tasks.json").is_file():
+        return None
+    try:
+        current = TaskStore(root).current_tag()
+    except (TaskStoreError, OSError):
+        return None
+    return current.strip() or None if isinstance(current, str) else None
+
+
+def _resolve_query_tag(project_root: Path, tag: str | None) -> str | None:
+    if tag is not None:
+        cleaned = tag.strip()
+        return cleaned or None
+    return _current_task_tag(project_root)
+
+
 def select_facts_for_task(
     project_root: Path,
     *,
     task_id: int,
     tag: str | None = None,
     show_task_fn: Callable[..., TaskShowDetail] | None = None,
+    attached_topic_ids: list[str] | None = None,
 ) -> list[ProjectFact]:
     """Facts the implementation prompt for ``task_id`` would receive."""
     facts = load_facts(facts_path(project_root))
     if not facts:
         return []
-    query = FactQuery(task_id=task_id)
+    resolved_tag = _resolve_query_tag(project_root, tag)
+    query = FactQuery(task_id=task_id, tag=resolved_tag)
+    detail: TaskShowDetail | None = None
     if show_task_fn is not None:
         try:
             detail = show_task_fn(project_root, str(task_id), tag=tag)
@@ -250,8 +412,19 @@ def select_facts_for_task(
                 dependency_ids=tuple(
                     int(dep) for dep in detail.dependencies if str(dep).isdigit()
                 ),
+                tag=resolved_tag,
             )
-    return select_facts(facts, query=query)
+    topic_ids = (
+        list(attached_topic_ids)
+        if attached_topic_ids is not None
+        else _attached_topic_ids_for_task(project_root, task_id, tag, detail)
+    )
+    return select_facts(
+        facts,
+        query=query,
+        attached_topic_ids=topic_ids,
+        project_root=project_root,
+    )
 
 
 def import_project_memory_if_absent(ai_context: Path, path: Path) -> int:
@@ -322,43 +495,82 @@ def strip_project_memory_section(content: str) -> str:
     return trimmed
 
 
+def token_overlap_score(fact_text: str, *task_parts: str) -> int:
+    """Shared non-stopword tokens between a fact and task text. Digits do not count."""
+    return len(_content_tokens(fact_text) & _content_tokens(*task_parts))
+
+
 def select_facts(
     facts: list[ProjectFact],
     *,
     query: FactQuery,
+    attached_topic_ids: list[str] | None = None,
+    project_root: Path | None = None,
     max_facts: int = MAX_SELECTED_FACTS,
     max_chars: int = MAX_SELECTED_FACT_CHARS,
 ) -> list[ProjectFact]:
-    """Pick always-on, related, then token-overlapping facts within a budget."""
-    task_tokens = _tokens(query.title, query.description, query.details)
-    related_ids: set[int] = set(query.dependency_ids)
-    if query.task_id is not None:
-        related_ids.add(query.task_id)
+    """Rank facts in five steps, then apply the fact and character caps.
 
-    always: list[ProjectFact] = []
-    related: list[ProjectFact] = []
+    1. Tag ``always``, newest id first, at most four.
+    2. ``source_task`` is the current task (scoped by ``query.tag`` when set).
+    3. ``source_task`` is a dependency of the current task (scoped by ``query.tag`` when set).
+    4. A tag equals an attached topic id.
+    5. Token overlap with title, description, and details.
+
+    Orchestrator-generated facts (tagged ``auto``) compete only in steps 2 and 3.
+
+    Facts whose id appears in any ``supersedes`` list on disk are never selected.
+    """
+    superseded_ids = _superseded_fact_ids(facts)
+    facts = [fact for fact in facts if fact.id not in superseded_ids]
+    topic_ids = {topic_id.lower() for topic_id in (attached_topic_ids or []) if topic_id}
+    task_tokens = _content_tokens(query.title, query.description, query.details)
+    dependency_ids = set(query.dependency_ids)
+
+    always = [fact for fact in facts if _has_tag(fact, "always")]
+    always.sort(key=lambda fact: fact.id, reverse=True)
+    chosen: list[ProjectFact] = list(always[:MAX_ALWAYS_FACTS])
+    used = {fact.id for fact in chosen}
+
+    same_task: list[ProjectFact] = []
+    dependencies: list[ProjectFact] = []
+    by_topic: list[ProjectFact] = []
     scored: list[tuple[int, int, ProjectFact]] = []
     for fact in facts:
-        tags = {tag.lower() for tag in fact.tags}
-        if "always" in tags:
-            always.append(fact)
+        if fact.id in used:
             continue
-        if fact.source_task is not None and fact.source_task in related_ids:
-            related.append(fact)
+        task_tag_matches = _source_task_matches_tag(fact, query.tag)
+        if task_tag_matches and query.task_id is not None and fact.source_task == query.task_id:
+            same_task.append(fact)
+            used.add(fact.id)
             continue
-        score = len(_tokens(fact.text, " ".join(fact.tags)) & task_tokens)
+        if task_tag_matches and fact.source_task is not None and fact.source_task in dependency_ids:
+            dependencies.append(fact)
+            used.add(fact.id)
+            continue
+        if _is_auto_or_runtime(fact):
+            continue
+        if topic_ids and (_tag_set(fact) & topic_ids):
+            by_topic.append(fact)
+            used.add(fact.id)
+            continue
+        score = len(_content_tokens(fact.text) & task_tokens)
         if score > 0:
             scored.append((score, fact.id, fact))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    ordered = [*always, *related, *[item[2] for item in scored]]
-    unique: list[ProjectFact] = []
-    seen: set[int] = set()
-    for fact in ordered:
-        if fact.id in seen:
-            continue
-        seen.add(fact.id)
-        unique.append(fact)
-    return _cap_facts(unique, max_facts=max_facts, max_chars=max_chars)
+    ordered = [
+        *chosen,
+        *same_task,
+        *dependencies,
+        *by_topic,
+        *[item[2] for item in scored],
+    ]
+    capped = _cap_facts(ordered, max_facts=max_facts, max_chars=max_chars)
+    return _drop_facts_subsumed_by_attached_topics(
+        capped,
+        project_root=project_root,
+        attached_topic_ids=attached_topic_ids or [],
+    )
 
 
 def render_facts_section(facts: list[ProjectFact]) -> str:
@@ -379,15 +591,18 @@ def facts_section_for_task(
     tag: str | None,
     task: NextTaskResult | None,
     show_task_fn: Callable[..., TaskShowDetail] | None = None,
+    attached_topic_ids: list[str] | None = None,
 ) -> str:
     """Load facts and render the ones relevant to ``task``."""
     facts = load_facts(facts_path(project_root))
     if not facts or task is None:
         return ""
+    resolved_tag = _resolve_query_tag(project_root, tag or task.tag)
     query = FactQuery(
         task_id=task.numeric_id,
         title=task.title,
         description=task.description or "",
+        tag=resolved_tag,
     )
     if show_task_fn is not None:
         try:
@@ -404,8 +619,16 @@ def facts_section_for_task(
                 description=detail.description or "",
                 details=detail.details or "",
                 dependency_ids=dependency_ids,
+                tag=resolved_tag,
             )
-    return render_facts_section(select_facts(facts, query=query))
+    return render_facts_section(
+        select_facts(
+            facts,
+            query=query,
+            attached_topic_ids=list(attached_topic_ids or []),
+            project_root=project_root,
+        )
+    )
 
 
 def capture_facts_snapshot(path: Path) -> FactsSnapshot:
@@ -463,15 +686,43 @@ def _fact_from_payload(payload: Any, *, path: Path, line_number: int) -> Project
             raise MemoryStoreError(
                 f"fact on line {line_number} has an invalid source_task: {path}"
             ) from exc
+    raw_source_tag = payload.get("source_tag")
+    source_tag: str | None
+    if raw_source_tag is None:
+        source_tag = None
+    elif isinstance(raw_source_tag, str) and raw_source_tag.strip():
+        source_tag = raw_source_tag.strip()
+    else:
+        raise MemoryStoreError(
+            f"fact on line {line_number} has an invalid source_tag: {path}"
+        )
     created = payload.get("created")
     if not isinstance(created, str) or not created.strip():
         raise MemoryStoreError(f"fact on line {line_number} is missing created: {path}")
+    raw_supersedes = payload.get("supersedes", [])
+    supersedes: tuple[int, ...] = ()
+    if raw_supersedes != []:
+        if not isinstance(raw_supersedes, list):
+            raise MemoryStoreError(
+                f"fact on line {line_number} supersedes must be a list: {path}"
+            )
+        parsed: list[int] = []
+        for item in raw_supersedes:
+            try:
+                parsed.append(int(item))
+            except (TypeError, ValueError) as exc:
+                raise MemoryStoreError(
+                    f"fact on line {line_number} supersedes must be integers: {path}"
+                ) from exc
+        supersedes = tuple(parsed)
     return ProjectFact(
         id=fact_id,
         text=text.strip(),
         tags=tuple(raw_tags),
         source_task=source_task,
         created=created,
+        supersedes=supersedes,
+        source_tag=source_tag,
     )
 
 
@@ -495,6 +746,84 @@ def _source_task_from_text(text: str) -> int | None:
 
 def _tokens(*parts: str) -> set[str]:
     return set(_TOKEN_RE.findall(" ".join(parts).lower()))
+
+
+def _content_tokens(*parts: str) -> set[str]:
+    return {
+        token
+        for token in _tokens(*parts)
+        if token not in FACT_STOPWORDS and not token.isdigit()
+    }
+
+
+def _tag_set(fact: ProjectFact) -> set[str]:
+    return {tag.lower() for tag in fact.tags}
+
+
+def _has_tag(fact: ProjectFact, tag: str) -> bool:
+    return tag in _tag_set(fact)
+
+
+def _source_task_matches_tag(fact: ProjectFact, query_tag: str | None) -> bool:
+    if query_tag is None:
+        return True
+    return fact.source_tag == query_tag
+
+
+def _is_auto_or_runtime(fact: ProjectFact) -> bool:
+    tags = _tag_set(fact)
+    return "auto" in tags
+
+
+def _superseded_fact_ids(facts: list[ProjectFact]) -> set[int]:
+    """Ids listed in any fact's ``supersedes`` field."""
+    out: set[int] = set()
+    for fact in facts:
+        out.update(fact.supersedes)
+    return out
+
+
+def _drop_facts_subsumed_by_attached_topics(
+    facts: list[ProjectFact],
+    *,
+    project_root: Path | None,
+    attached_topic_ids: list[str],
+) -> list[ProjectFact]:
+    """Remove facts whose normalized text is already in an attached topic body."""
+    if not facts or not attached_topic_ids or project_root is None:
+        return facts
+    bodies = _normalized_attached_topic_bodies(project_root, attached_topic_ids)
+    if not bodies:
+        return facts
+    kept: list[ProjectFact] = []
+    for fact in facts:
+        key = normalize_fact_text(fact.text)
+        if key and any(key in body for body in bodies):
+            continue
+        kept.append(fact)
+    return kept
+
+
+def _normalized_attached_topic_bodies(
+    project_root: Path,
+    attached_topic_ids: list[str],
+) -> list[str]:
+    from cyclopsctl.topics import load_topic
+
+    topics_dir = project_root / "ai-context" / "topics"
+    bodies: list[str] = []
+    seen: set[str] = set()
+    for topic_id in attached_topic_ids:
+        if topic_id in seen:
+            continue
+        seen.add(topic_id)
+        path = topics_dir / f"{topic_id}.md"
+        if not path.is_file():
+            continue
+        normalized = normalize_fact_text(load_topic(path).body)
+        if normalized:
+            bodies.append(normalized)
+    return bodies
 
 
 def _cap_facts(

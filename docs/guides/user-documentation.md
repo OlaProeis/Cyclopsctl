@@ -49,7 +49,7 @@ Map and tests: `docs/guides/cloud-operator-surfaces.md`. Runtime hub: `docs/runt
 
 ## Pre-parse questions
 
-Phase gates, cloud marking, and iteration stay off until the PRD asks. `README.md` (phase gates, cloud tasks, scored loop, `init` / `bootstrap` / `launch` flags), `prd.example.md` (wording that raises the question; `init` copies `src/cyclopsctl/templates/prd.example.md`), and the operator skill document the prompt, the default no, and `--phases` / `--mark-cloud` / `--iterate` / `--no-iterate`. Yes on a cloud check sets `[cloud] enabled = true`. `--yes` does not answer. Technical detail: `docs/tasks/parse-prd.md`, `docs/setup/prd-example-template.md`.
+Phase gates, cloud marking, and iteration stay off until the PRD asks. `README.md` (phase gates, cloud tasks, scored loop, `init` / `bootstrap` / `launch` flags), `prd.example.md` (wording that raises the question; `init` copies `src/cyclopsctl/templates/prd.example.md`, and doctor, launch, and run refresh that copy from the running install), and the operator skill document the prompt, the default no, and `--phases` / `--mark-cloud` / `--iterate` / `--no-iterate`. Yes on a cloud check sets `[cloud] enabled = true`. `--yes` does not answer. Technical detail: `docs/tasks/parse-prd.md`, `docs/setup/prd-example-template.md`.
 
 Content tests: `tests/test_readme_docs.py`, `tests/test_cyclopsctl_toml_example.py` (including SKILL cloud section parity and `cloudAssessment` in `parse-prd.md`). Parallel phase surfaces (parse warnings, per-task commit, `max_agents`): `docs/guides/parallel-git-operator-surfaces.md`.
 

@@ -35,7 +35,7 @@ Evaluation order (`git push` is the only network call):
 3. **`needsRepo` only:**
    - `git remote get-url origin` must succeed. `not a git repository` in git's stderr is reason `not a git repository` (advice `create a git repo, commit, and push, then run again`). Any other failure is reason `no origin remote` (advice `add an origin remote and push, then run again`). Git missing is reason `git is not available`.
    - Origin must be GitHub (`github.com`). Otherwise reason `origin is not a GitHub repository`. No commit or push runs.
-   - `git status --porcelain --untracked-files=all` — lines outside `.cyclopsctl/` and secret files (`.env`, `*.pem`, `*.key`) are staged, committed (`Publish local work for the cloud agent.`), and `git push -u origin HEAD` runs. A clean tree whose `HEAD` is already on `origin` is left untouched. A failing status command is ignored.
+   - `git status --porcelain --untracked-files=all` — lines outside `.cyclopsctl/` and secret files (`.env`, `*.pem`, `*.key`) are staged in chunks via `task_commit.git_add_commands(paths)` (keeping each `git add --` command line under the Windows 32,767-character limit), committed (`Publish local work for the cloud agent.`), and `git push -u origin HEAD` runs. `OSError` from `git add` or `git commit` (including WinError 206) is reported as a `PreconditionFailure` rather than aborting the run. A clean tree whose `HEAD` is already on `origin` is left untouched. A failing status command is ignored.
    - After that publish, `git branch -r --contains HEAD` must include a ref starting with `origin/`. A failed push is reason `could not push to GitHub: …`.
 4. **Success** — `git rev-parse HEAD` and `normalize_repo_url` on the origin URL; return `RepoInfo`.
 

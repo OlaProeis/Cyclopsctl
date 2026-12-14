@@ -21,14 +21,24 @@ from cyclopsctl.routing import (
     ModelRouter,
     RoutingConfig,
     RoutingConfigError,
+    RoutingDecision,
     RoutingFallback,
     RoutingRule,
+    TierRoutingOverrides,
     inspect_complexity_report,
+    legacy_score_to_tier,
     load_complexity_report,
     load_routing_config_from_json,
+    max_model_tier,
+    next_higher_tier,
+    normalize_model_tier,
     parse_complexity_payload,
+    parse_complexity_report_data,
     parse_routing_config,
+    resolve_model_alias,
     resolve_model_for_score,
+    resolve_model_for_tier,
+    tier_to_legacy_score,
 )
 
 
@@ -64,19 +74,22 @@ def _capabilities(
     opus: ModelSelection | None = None,
     fable: ModelSelection | None = None,
     grok: ModelSelection | None = None,
+    grok_advanced: ModelSelection | None = None,
     neon: ModelSelection | None = None,
     composer_id: str = COMPOSER_MODEL_ID,
     composer_fast: ModelSelection | None = None,
 ) -> ModelCapabilities:
     composer = ModelSelection(id=composer_id)
+    grok_available = grok is not None or grok_advanced is not None
     return ModelCapabilities(
         composer=composer,
         composer_standard=composer,
         composer_fast=composer_fast,
-        grok_available=grok is not None,
+        grok_available=grok_available,
         grok=grok,
         grok_standard=grok,
         grok_fast=None,
+        grok_advanced=grok_advanced,
         opus_available=opus is not None,
         opus=opus,
         fable_available=fable is not None,
@@ -89,6 +102,52 @@ def _capabilities(
 def test_parse_complexity_payload_parent_ids_only():
     scores = parse_complexity_payload(_sample_report())
     assert scores == {3: 4, 7: 9, 8: 10}
+
+
+def test_parse_complexity_payload_unchanged():
+    scores = parse_complexity_payload(_sample_report())
+    assert scores == {3: 4, 7: 9, 8: 10}
+    assert isinstance(scores, dict)
+
+
+def test_parse_complexity_report_data_tiers_and_oversized():
+    payload = {
+        "complexityAnalysis": [
+            {"taskId": 1, "modelTier": "high", "oversized": True},
+            {"taskId": 2, "complexityScore": 4},
+        ],
+    }
+    report = parse_complexity_report_data(payload)
+    assert report.tier_for(1) == "high"
+    assert report.tier_for(2) == "low"
+    assert report.is_oversized(1) is True
+    assert report.is_oversized(2) is False
+
+
+def test_parse_complexity_report_data_legacy_only():
+    payload = {
+        "complexityAnalysis": [
+            {"taskId": 3, "complexityScore": 7},
+            {"taskId": 4, "complexityScore": 2},
+        ],
+    }
+    report = parse_complexity_report_data(payload)
+    assert report.tiers == {}
+    assert report.tier_for(3) == "medium"
+    assert report.tier_for(4) == "low"
+
+
+def test_complexity_report_score_for():
+    report = ComplexityReport(scores={10: 5, 11: 8})
+    assert report.score_for(99) is None
+    assert report.score_for(10) == 5
+    assert report.score_for(11) == 8
+
+
+def test_complexity_report_missing_task():
+    report = ComplexityReport(scores={1: 5})
+    assert report.tier_for(999) is None
+    assert report.is_oversized(999) is False
 
 
 def test_load_complexity_report_read_only(tmp_path: Path):
@@ -558,6 +617,37 @@ def test_parse_routing_config_rejects_unknown_model_alias():
         )
 
 
+def test_tier_routing_overrides_frozen():
+    overrides = TierRoutingOverrides(low="composer")
+    hash(overrides)
+    assert overrides.medium is None
+
+
+def test_routing_config_accepts_tier_overrides():
+    cfg = RoutingConfig(tiers=TierRoutingOverrides(high="neon"))
+    assert cfg.tiers is not None
+    assert cfg.tiers.high == "neon"
+
+
+def test_routing_decision_model_tier_field():
+    decision = RoutingDecision(
+        model=ModelSelection(id=COMPOSER_MODEL_ID),
+        complexity_score=5,
+        used_opus=False,
+        model_tier="medium",
+        escalated_from="low",
+    )
+    assert decision.model_tier == "medium"
+    assert decision.escalated_from == "low"
+
+
+def test_parse_routing_config_tiers_roundtrip():
+    cfg = parse_routing_config({"tiers": {"high": "neon"}})
+    assert cfg.tiers is not None
+    assert cfg.tiers.high == "neon"
+    assert cfg.tiers.low is None
+
+
 def test_load_routing_config_from_json(tmp_path: Path):
     path = tmp_path / "routing.json"
     path.write_text(
@@ -672,3 +762,348 @@ def test_build_run_config_invalid_routing_raises(project_tree_factory, tmp_path:
             },
             load_config_file(toml_path.resolve()),
         )
+
+
+def test_normalize_model_tier_accepts_valid_values():
+    assert normalize_model_tier("Low") == "low"
+    assert normalize_model_tier("MEDIUM") == "medium"
+    assert normalize_model_tier(" high ") == "high"
+
+
+def test_normalize_model_tier_rejects_invalid():
+    with pytest.raises(ValueError, match="med"):
+        normalize_model_tier("med")
+    with pytest.raises(ValueError):
+        normalize_model_tier(7)
+
+
+def test_legacy_score_to_tier():
+    assert legacy_score_to_tier(1) == "low"
+    assert legacy_score_to_tier(5) == "low"
+    assert legacy_score_to_tier(6) == "medium"
+    assert legacy_score_to_tier(8) == "medium"
+    assert legacy_score_to_tier(9) == "high"
+    assert legacy_score_to_tier(10) == "high"
+
+
+def test_tier_to_legacy_score():
+    for tier in ("low", "medium", "high"):
+        assert legacy_score_to_tier(tier_to_legacy_score(tier)) == tier
+
+
+def test_next_higher_tier():
+    assert next_higher_tier("low") == "medium"
+    assert next_higher_tier("medium") == "high"
+    assert next_higher_tier("high") is None
+
+
+def test_max_model_tier():
+    assert max_model_tier("low", "high") == "high"
+    assert max_model_tier(None, "medium") == "medium"
+    assert max_model_tier(None, None) is None
+    assert max_model_tier("medium", "medium") == "medium"
+
+
+def test_normalize_model_tier_accepts_valid_values():
+    assert normalize_model_tier("Low") == "low"
+    assert normalize_model_tier("MEDIUM") == "medium"
+    assert normalize_model_tier(" high ") == "high"
+
+
+def test_normalize_model_tier_rejects_invalid():
+    with pytest.raises(ValueError, match="med"):
+        normalize_model_tier("med")
+    with pytest.raises(ValueError):
+        normalize_model_tier(7)
+
+
+def test_legacy_score_to_tier():
+    assert legacy_score_to_tier(1) == "low"
+    assert legacy_score_to_tier(5) == "low"
+    assert legacy_score_to_tier(6) == "medium"
+    assert legacy_score_to_tier(8) == "medium"
+    assert legacy_score_to_tier(9) == "high"
+    assert legacy_score_to_tier(10) == "high"
+
+
+def test_tier_to_legacy_score():
+    for tier in ("low", "medium", "high"):
+        assert legacy_score_to_tier(tier_to_legacy_score(tier)) == tier
+
+
+def test_next_higher_tier():
+    assert next_higher_tier("low") == "medium"
+    assert next_higher_tier("medium") == "high"
+    assert next_higher_tier("high") is None
+
+
+def test_max_model_tier():
+    assert max_model_tier("low", "high") == "high"
+    assert max_model_tier(None, "medium") == "medium"
+    assert max_model_tier(None, None) is None
+    assert max_model_tier("medium", "medium") == "medium"
+
+def _standard_caps() -> ModelCapabilities:
+    return _capabilities(
+        grok=ModelSelection(id="grok-4.7"),
+        fable=ModelSelection(id="claude-fable-5"),
+        neon=ModelSelection(id="gemini-4-neon"),
+    )
+
+
+def test_resolve_model_for_tier_low():
+    caps = _standard_caps()
+    decision = resolve_model_for_tier(
+        "low",
+        capabilities=caps,
+        routing_config=None,
+        default_model=COMPOSER_MODEL_ID,
+    )
+    assert decision.model.id == caps.composer.id
+    assert decision.model_tier == "low"
+
+
+def test_resolve_model_for_tier_medium_grok():
+    caps = _standard_caps()
+    decision = resolve_model_for_tier(
+        "medium",
+        capabilities=caps,
+        routing_config=None,
+        default_model=COMPOSER_MODEL_ID,
+    )
+    assert decision.model == caps.grok
+    assert decision.used_grok is True
+    assert decision.fallback is False
+
+    missing = resolve_model_for_tier(
+        "medium",
+        capabilities=_capabilities(grok=None, fable=ModelSelection(id="claude-fable-5")),
+        routing_config=None,
+        default_model=COMPOSER_MODEL_ID,
+    )
+    assert missing.model.id == COMPOSER_MODEL_ID
+    assert missing.fallback is True
+    assert missing.model_tier == "medium"
+
+
+def test_resolve_model_for_tier_high_neon():
+    neon = ModelSelection(id="gemini-4-neon")
+    caps = _capabilities(
+        grok=ModelSelection(id="grok-4.7"),
+        fable=ModelSelection(id="claude-fable-5"),
+        neon=neon,
+    )
+    decision = resolve_model_for_tier(
+        "high",
+        capabilities=caps,
+        routing_config=RoutingConfig(advanced_model="neon"),
+        default_model=COMPOSER_MODEL_ID,
+        advanced_model="neon",
+        neon_enabled=True,
+    )
+    assert decision.model == neon
+    assert decision.used_neon is True
+    assert decision.model_tier == "high"
+
+
+def test_resolve_model_for_tier_high_billing_fallback():
+    grok = ModelSelection(id="grok-4.7")
+    router = ModelRouter(
+        complexity_report=ComplexityReport(scores={1: 9}, tiers={1: "high"}),
+        routing_config=RoutingConfig(advanced_model="neon"),
+        capabilities=_capabilities(
+            grok=grok,
+            fable=ModelSelection(id="claude-fable-5"),
+            neon=ModelSelection(id="gemini-4-neon"),
+        ),
+    )
+    router.disable_premium_runtime()
+    decision = router.route(1)
+    assert decision.model == grok
+    assert decision.used_grok is True
+    assert decision.used_neon is False
+    assert decision.model_tier == "high"
+
+
+def test_routing_tier_overrides_resolve():
+    grok = ModelSelection(id="grok-4.7")
+    decision = resolve_model_for_tier(
+        "low",
+        capabilities=_capabilities(grok=grok),
+        routing_config=RoutingConfig(tiers=TierRoutingOverrides(low="grok")),
+        default_model=COMPOSER_MODEL_ID,
+    )
+    assert decision.model == grok
+    assert decision.used_grok is True
+    assert decision.model_tier == "low"
+    assert decision.fallback is False
+
+
+def test_modelrouter_route_min_tier_promotes():
+    grok = ModelSelection(id="grok-4.7")
+    router = ModelRouter(
+        complexity_report=ComplexityReport(scores={1: 3}, tiers={1: "low"}),
+        capabilities=_capabilities(grok=grok, fable=ModelSelection(id="claude-fable-5")),
+    )
+    decision = router.route(1, min_tier="medium")
+    assert decision.model == grok
+    assert decision.escalated_from == "low"
+    assert decision.model_tier == "medium"
+
+
+def test_modelrouter_route_min_tier_no_demotion():
+    fable = ModelSelection(id="claude-fable-5")
+    router = ModelRouter(
+        complexity_report=ComplexityReport(scores={1: 9}, tiers={1: "high"}),
+        capabilities=_capabilities(grok=ModelSelection(id="grok-4.7"), fable=fable),
+    )
+    decision = router.route(1, min_tier="low")
+    assert decision.model == fable
+    assert decision.model_tier == "high"
+    assert decision.escalated_from is None
+
+
+def test_modelrouter_route_legacy_rules_mode():
+    grok = ModelSelection(id="grok-4.7")
+    routing = RoutingConfig(
+        rules=(
+            RoutingRule(min_score=1, max_score=5, model="composer-standard"),
+            RoutingRule(min_score=6, max_score=8, model="grok"),
+            RoutingRule(min_score=9, max_score=10, model="fable-high-thinking"),
+        ),
+        fallback=RoutingFallback(model="composer-standard"),
+    )
+    router = ModelRouter(
+        complexity_report=ComplexityReport(scores={1: 3}, tiers={1: "low"}),
+        routing_config=routing,
+        capabilities=_capabilities(
+            grok=grok,
+            fable=ModelSelection(id="claude-fable-5"),
+        ),
+    )
+    assert routing.uses_custom_rules is True
+    decision = router.route(1, min_tier="medium")
+    assert decision.model == grok
+    assert decision.complexity_score == tier_to_legacy_score("medium")
+    assert decision.escalated_from == "low"
+    assert decision.model_tier == "medium"
+
+
+def test_high_tier_grok_advanced_model_config():
+    grok = ModelSelection(
+        id="grok-4.7",
+        params=(ModelParameterValue(id="effort", value="high"),),
+    )
+    grok_adv = ModelSelection(
+        id="grok-4.7",
+        params=(
+            ModelParameterValue(id="context", value="500k"),
+            ModelParameterValue(id="effort", value="max"),
+        ),
+    )
+    caps = _capabilities(grok=grok, grok_advanced=grok_adv)
+    decision = resolve_model_for_tier(
+        "high",
+        capabilities=caps,
+        routing_config=RoutingConfig(advanced_model="grok"),
+        default_model=COMPOSER_MODEL_ID,
+        advanced_model="grok",
+    )
+    assert decision.model == grok_adv
+    assert decision.model != grok
+    assert decision.used_grok is True
+    assert decision.model_tier == "high"
+
+
+def test_high_tier_billing_fallback_uses_grok_advanced():
+    grok = ModelSelection(id="grok-4.7")
+    grok_adv = ModelSelection(
+        id="grok-4.7",
+        params=(
+            ModelParameterValue(id="context", value="500k"),
+            ModelParameterValue(id="effort", value="max"),
+        ),
+    )
+    router = ModelRouter(
+        complexity_report=ComplexityReport(scores={1: 9}, tiers={1: "high"}),
+        routing_config=RoutingConfig(advanced_model="neon"),
+        capabilities=_capabilities(
+            grok=grok,
+            grok_advanced=grok_adv,
+            fable=ModelSelection(id="claude-fable-5"),
+            neon=ModelSelection(id="gemini-4-neon"),
+        ),
+    )
+    router.disable_premium_runtime()
+    decision = router.route(1)
+    assert decision.model == grok_adv
+    assert decision.used_grok is True
+    assert decision.model_tier == "high"
+
+
+def test_medium_tier_stays_on_standard_grok():
+    grok = ModelSelection(id="grok-4.7")
+    grok_adv = ModelSelection(
+        id="grok-4.7",
+        params=(ModelParameterValue(id="context", value="500k"),),
+    )
+    caps = _capabilities(grok=grok, grok_advanced=grok_adv)
+    decision = resolve_model_for_tier(
+        "medium",
+        capabilities=caps,
+        routing_config=None,
+        default_model=COMPOSER_MODEL_ID,
+    )
+    assert decision.model == grok
+    assert decision.model != grok_adv
+
+
+def test_grok_advanced_alias_resolves():
+    grok_adv = ModelSelection(
+        id="grok-4.7",
+        params=(
+            ModelParameterValue(id="context", value="500k"),
+            ModelParameterValue(id="effort", value="max"),
+        ),
+    )
+    caps = _capabilities(
+        grok=ModelSelection(id="grok-4.7"),
+        grok_advanced=grok_adv,
+    )
+    model, used_opus, used_fable, used_grok, used_neon = resolve_model_alias(
+        "grok-advanced",
+        capabilities=caps,
+    )
+    assert model == grok_adv
+    assert used_grok is True
+    assert not (used_opus or used_fable or used_neon)
+
+
+def test_grok_advanced_none_falls_back_gracefully():
+    grok = ModelSelection(id="grok-4.7")
+    caps = _capabilities(grok=grok, grok_advanced=None)
+    decision = resolve_model_for_tier(
+        "high",
+        capabilities=caps,
+        routing_config=RoutingConfig(advanced_model="grok"),
+        default_model=COMPOSER_MODEL_ID,
+        advanced_model="grok",
+    )
+    assert decision.model == grok
+    assert decision.used_grok is True
+
+
+def test_model_router_warns_on_tier_only_fallback(caplog: pytest.LogCaptureFixture):
+    report = ComplexityReport(scores={}, tiers={1: "medium", 2: "high"})
+    caps = _capabilities(grok=None, opus=None, fable=None, neon=None)
+    router = ModelRouter(
+        complexity_report=report,
+        capabilities=caps,
+    )
+    with caplog.at_level("WARNING", logger="cyclopsctl.routing"):
+        d1 = router.route(1)
+        d2 = router.route(2)
+    assert d1.fallback is True
+    assert d2.fallback is True
+    assert "Grok" in caplog.text
+    assert "Fable" in caplog.text

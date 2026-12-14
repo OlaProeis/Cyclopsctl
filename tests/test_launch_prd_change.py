@@ -63,7 +63,7 @@ def _write_initialized_project(root: Path, *, prd_text: str = "# PRD: Phase 4\n"
     (root / "cyclopsctl.toml").write_text("cycles = 1\n", encoding="utf-8")
     (root / ".cyclopsctl" / "reports").mkdir(parents=True, exist_ok=True)
     (root / ".cyclopsctl" / "reports" / "complexity-report.json").write_text(
-        '{"complexityAnalysis": [{"taskId": 1, "complexityScore": 5}]}',
+        '{"complexityAnalysis": [{"taskId": 1, "complexityScore": 5}, {"taskId": 2, "complexityScore": 5}]}',
         encoding="utf-8",
     )
     (root / "ai-context.md").write_text("# AI Context\n", encoding="utf-8")
@@ -619,3 +619,148 @@ def test_run_launch_uninitialized_exits_with_init_message(tmp_path: Path, capsys
     assert dispatch.argv is None
     assert dispatch.exit_code == 1
     assert INIT_REQUIRED_MESSAGE in captured.err
+
+
+def test_run_launch_with_prd_auto_initializes_uninitialized_project(
+    tmp_path: Path, capsys
+):
+    from cyclopsctl.project_setup import ProjectSetupResult
+
+    root = tmp_path / "fresh"
+    root.mkdir()
+    prd = root / "prd-phase1.md"
+    prd.write_text("# Phase 1\n\nBuild the tool.\n", encoding="utf-8")
+    config = _launch_config(root)
+
+    seen_setup_configs = []
+
+    def fake_setup(setup_cfg, **_kwargs):
+        seen_setup_configs.append(setup_cfg)
+        (root / "cyclopsctl.toml").write_text("cycles = 1\n", encoding="utf-8")
+        return ProjectSetupResult(
+            already_ready=False,
+            repairs=("cyclopsctl.toml", "parse-prd", "analyze-complexity"),
+            parsed_prd=True,
+            task_id=1,
+            pending_count=3,
+            next_task_id=1,
+            next_task_title="Scaffold",
+            tag="master",
+        )
+
+    def make_status(cfg, pending: int):
+        return type(
+            "S",
+            (),
+            {
+                "config": cfg,
+                "checks": [],
+                "handover_task_id": 1 if pending else None,
+                "next_task": None,
+                "pending_count": pending,
+                "suggested_cycles": max(pending, 1),
+                "resume_available": False,
+                "profile_names": (),
+                "default_composer_tier": "standard",
+                "default_opus_enabled": True,
+                "next_task_error": None,
+                "active_tag": "master",
+            },
+        )()
+
+    statuses = [make_status(config, 0), make_status(config, 3)]
+
+    with patch("cyclopsctl.launcher.gather_launch_status", side_effect=statuses), patch(
+        "cyclopsctl.launcher.run_project_setup", side_effect=fake_setup
+    ), patch("cyclopsctl.launcher.can_spawn_run", return_value=True):
+        dispatch = run_launch(
+            config,
+            action="run",
+            cycles=3,
+            prd=Path("prd-phase1.md"),
+            assume_yes=True,
+            stdin_is_tty=False,
+            stderr_is_tty=False,
+        )
+
+    captured = capsys.readouterr()
+    assert INIT_REQUIRED_MESSAGE not in captured.err
+    assert dispatch.exit_code == 0
+    assert dispatch.argv is not None
+    assert len(seen_setup_configs) == 1
+    assert seen_setup_configs[0].prd_path == prd.resolve()
+    assert seen_setup_configs[0].confirm_parse is False
+
+
+def test_run_launch_with_prd_auto_parses_empty_initialized_project(
+    tmp_path: Path, capsys
+):
+    from cyclopsctl.project_setup import ProjectSetupResult
+
+    root = tmp_path / "empty-init"
+    root.mkdir()
+    prd = root / "prd-phase1.md"
+    prd.write_text("# Phase 1\n\nBuild the tool.\n", encoding="utf-8")
+    (root / "cyclopsctl.toml").write_text("cycles = 1\n", encoding="utf-8")
+    tasks_dir = root / ".cyclopsctl" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    (tasks_dir / "tasks.json").write_text("{}", encoding="utf-8")
+    config = _launch_config(root)
+
+    seen_setup_configs = []
+
+    def fake_setup(setup_cfg, **_kwargs):
+        seen_setup_configs.append(setup_cfg)
+        return ProjectSetupResult(
+            already_ready=False,
+            repairs=("parse-prd", "analyze-complexity"),
+            parsed_prd=True,
+            task_id=1,
+            pending_count=2,
+            next_task_id=1,
+            next_task_title="Scaffold",
+            tag="master",
+        )
+
+    def make_status(cfg, pending: int):
+        return type(
+            "S",
+            (),
+            {
+                "config": cfg,
+                "checks": [],
+                "handover_task_id": 1 if pending else None,
+                "next_task": None,
+                "pending_count": pending,
+                "suggested_cycles": max(pending, 1),
+                "resume_available": False,
+                "profile_names": (),
+                "default_composer_tier": "standard",
+                "default_opus_enabled": True,
+                "next_task_error": None,
+                "active_tag": "master",
+            },
+        )()
+
+    statuses = [make_status(config, 0), make_status(config, 2)]
+
+    with patch("cyclopsctl.launcher.gather_launch_status", side_effect=statuses), patch(
+        "cyclopsctl.launcher.run_project_setup", side_effect=fake_setup
+    ), patch("cyclopsctl.launcher.can_spawn_run", return_value=True):
+        dispatch = run_launch(
+            config,
+            action="run",
+            cycles=2,
+            prd=Path("prd-phase1.md"),
+            assume_yes=True,
+            stdin_is_tty=False,
+            stderr_is_tty=False,
+        )
+
+    captured = capsys.readouterr()
+    assert INIT_REQUIRED_MESSAGE not in captured.err
+    assert dispatch.exit_code == 0
+    assert dispatch.argv is not None
+    assert len(seen_setup_configs) == 1
+    assert seen_setup_configs[0].prd_path == prd.resolve()
+    assert seen_setup_configs[0].confirm_parse is False

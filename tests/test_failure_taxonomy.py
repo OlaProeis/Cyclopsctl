@@ -67,8 +67,12 @@ def _agent(
 
 
 def test_operator_required_configuration_and_queue_errors() -> None:
+    from cyclopsctl.env import EnvLoadError
+    from cyclopsctl.task_selection import TaskSelectionError
+
     cases = (
         ConfigError("missing model"),
+        EnvLoadError("invalid .env"),
         PreflightError("CURSOR_API_KEY is not set"),
         PhasesDefinitionError("phases.json is invalid"),
         ParseCancelled("operator declined"),
@@ -78,6 +82,7 @@ def test_operator_required_configuration_and_queue_errors() -> None:
             blocked_ids=(4,),
             tag="default",
         ),
+        TaskSelectionError("pinned task not found"),
     )
     for exc in cases:
         _assert_class(exc, FailureClass.OPERATOR_REQUIRED)
@@ -111,7 +116,10 @@ def test_task_execution_errors() -> None:
 
 
 def test_infra_transient_stdlib_errors() -> None:
+    from cyclopsctl.sdk_bridge import SdkBridgeError
+
     cases = (
+        SdkBridgeError("bridge exited unexpectedly"),
         OSError("disk full"),
         TimeoutError("timed out"),
         subprocess.TimeoutExpired(cmd="pytest", timeout=5),

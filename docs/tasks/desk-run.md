@@ -40,11 +40,12 @@ When `CYCLOPSCTL_DESK_RUN_ID` is set (desk-spawned child), the TTY requirement i
 | `run_lock_anchor` / `registration_path` | Paths under `desk_dir/runs/` |
 | `result_path(desk_dir, run_id)` | `desk_dir/results/<run-id>.json` |
 | `take_run_lock(desk_dir, run_id)` | Context manager; `task_store_lock` on `runs/<run-id>` → sidecar `runs/<run-id>.lock` |
-| `write_registration(...)` | Atomic JSON via `state.write_atomic` |
+| `write_registration(...)` | Atomic JSON via `state.write_atomic` (accepts optional `run_start_porcelain`, serialized only when non-empty) |
 | `ResultOutcome` | `completed`, `needs_operator`, `stopped`, `failed`, `host_pressure` |
+| `RunOutcomeReport` | Stdlib-only mutable report passed from `cli._dispatch_loaded_run` into `_execute_loaded_run` and `run_with_result` so returned exit codes still carry `exception`, `cycles_finished`, `task_id`, `reason`, and `internal_error_bundle` |
 | `write_result_once(...)` | `O_CREAT|O_EXCL` write; returns `False` if the file already exists |
 | `map_run_command_result(exit_code, exception)` | Maps `_run_command` exits to `(outcome, error_type, reason)` |
-| `run_with_result(desk_dir, run_id, fn, **kwargs)` | Runs `fn`, writes result once; no write when `desk_dir` or `run_id` is `None` |
+| `run_with_result(desk_dir, run_id, fn, **kwargs)` | Runs `fn`, reads `outcome_report` when `fn` returns an exit code, deduplicates any already-written crash bundle, writes result once; no write when `desk_dir` or `run_id` is `None` |
 | `stop_request_path(desk_dir, run_id)` | `desk_dir/stop/<run-id>` |
 | `start_stop_watcher(desk_dir, run_id, interrupt_fn=None)` | Daemon thread; polls the stop file every 1s; one interrupt, then the thread exits |
 | `install_console_close_handler(desk_dir, run_id)` | Windows `SetConsoleCtrlHandler`; `CTRL_CLOSE_EVENT` writes `stopped` once. No-op off Windows |
@@ -70,11 +71,11 @@ Used before a run registers (CLI wiring is a later task) and from the bare `cycl
 
 ## Registration JSON
 
-Fields match the PRD sample (`docs/archive/prd-pipeline-desk.md`): `run_id`, `pid` (`os.getpid()`), `argv`, `cwd`, `project_root`, `tag`, `cycles_requested`, `done_at_start`, `state_file` (`null` when `--no-state`), `started_at` (UTC ISO-8601 with `Z` suffix).
+Fields match the PRD sample (`docs/archive/prd-pipeline-desk.md`): `run_id`, `pid` (`os.getpid()`), `argv`, `cwd`, `project_root`, `tag`, `cycles_requested`, `done_at_start`, `state_file` (`null` when `--no-state`), `started_at` (UTC ISO-8601 with `Z` suffix), and optional `run_start_porcelain` (omitted when empty; consumed by `failure_recovery.recover_failed_run` so Desk restarts never revert operator edits that predated the run).
 
 ## Result JSON
 
-Written once to `desk_dir/results/<run-id>.json` (`docs/archive/prd-pipeline-desk.md`): `run_id`, `outcome`, `exit_code`, `cycles_finished`, `cycles_requested`, `tag`, `task_id` (`null` when unset), `error_type`, `reason`. Failure class, fingerprint, and the internal-error bundle filename are `docs/tasks/desk-result-failure.md`.
+Written once to `desk_dir/results/<run-id>.json` (`docs/archive/prd-pipeline-desk.md`): `run_id`, `outcome`, `exit_code`, `cycles_finished`, `cycles_requested`, `tag`, `task_id` (`null` when unset), `error_type`, `reason`. Failure class, fingerprint, `RunOutcomeReport` propagation, and the internal-error bundle filename are `docs/tasks/desk-result-failure.md`.
 
 ### Outcome mapping (`map_run_command_result`)
 
@@ -86,7 +87,7 @@ Written once to `desk_dir/results/<run-id>.json` (`docs/archive/prd-pipeline-des
 | `getattr(exc, "is_host_pressure", False)` | `host_pressure` |
 | Other non-zero exit or exception | `failed` (`error_type` = exception class name) |
 
-`run_with_result` pops `cycles_finished`, `cycles_requested`, `tag`, and `task_id` from `**kwargs` before calling `fn`; remaining kwargs are passed through to `fn`. CLI wiring around `_run_command` is a later task.
+`run_with_result` pops `cycles_finished`, `cycles_requested`, `tag`, `task_id`, and optional `outcome_report` from `**kwargs` before calling `fn`; remaining kwargs are passed through to `fn`. When `fn` returns an exit code rather than raising, `run_with_result` overlays non-empty `outcome_report` fields (`exception`, `cycles_finished`, `task_id`, `reason`, `internal_error_bundle`) before writing the result. CLI wiring: `docs/tasks/desk-run-cli.md`.
 
 ### Stop-file watcher
 
@@ -98,7 +99,7 @@ Written once to `desk_dir/results/<run-id>.json` (`docs/archive/prd-pipeline-des
 
 ### Early `stopped` on first interrupt
 
-When desk integration is active, `interrupt.request_stop` writes `results/<run-id>.json` with `outcome=stopped` and exit code **130** before any agent cancel or cleanup (`docs/runtime/graceful-interrupt.md`). Paths and run metadata are registered with `set_desk_run_result_context` in `interrupt.py` (CLI wiring is a later task). The write is skipped when `desk_dir` or `run_id` is unset. `write_result_once` ensures at most one file; a second stop path does not call `request_stop` again when the handler hard-exits.
+When desk integration is active, `interrupt.request_stop` writes `results/<run-id>.json` with `outcome=stopped` and exit code **130** before any agent cancel or cleanup (`docs/runtime/graceful-interrupt.md`). Paths and run metadata are registered with `set_desk_run_result_context` and updated as cycles complete via `update_desk_run_result_context` in `interrupt.py` (wired from `cli.py` and `loop.py`). The write is skipped when `desk_dir` or `run_id` is unset. `write_result_once` ensures at most one file; a second stop path does not call `request_stop` again when the handler hard-exits.
 
 ## Test isolation
 

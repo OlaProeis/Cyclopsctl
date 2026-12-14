@@ -45,4 +45,4 @@ PRD excerpt mismatches are **not** schema failures; they are silently dropped.
 
 - `docs/tasks/parse-prd.md` — full parse pipeline
 - `docs/tasks/parse-prd-warnings-paths.md` — prompt-only rules
-- `docs/prd-parallel.md` — operator UI and overlap (later tasks)
+- `docs/archive/prd-parallel.md` — operator UI and overlap

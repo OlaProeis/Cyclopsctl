@@ -62,7 +62,15 @@ def _attach_ready_native_root(tmp_path: Path, *, with_handover: bool = False) ->
     report = root / ".cyclopsctl" / "reports" / "complexity-report.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(
-        json.dumps({"complexityAnalysis": [{"taskId": 1, "complexityScore": 5}]}) + "\n",
+        json.dumps(
+            {
+                "complexityAnalysis": [
+                    {"taskId": 1, "complexityScore": 5},
+                    {"taskId": 2, "complexityScore": 5},
+                ]
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     if with_handover:
@@ -231,7 +239,15 @@ def test_run_launch_greenfield_with_prd_unchanged(tmp_path: Path, capsys):
     report = root / ".cyclopsctl" / "reports" / "complexity-report.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(
-        json.dumps({"complexityAnalysis": [{"taskId": 1, "complexityScore": 5}]}) + "\n",
+        json.dumps(
+            {
+                "complexityAnalysis": [
+                    {"taskId": 1, "complexityScore": 5},
+                    {"taskId": 2, "complexityScore": 5},
+                ]
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     config = _launch_config(root)

@@ -15,7 +15,30 @@ This document covers the pieces that close that loop.
 | `max_fix_attempts` | `1` | — | Same-agent fix follow-ups after a red run |
 | `on_failure` | `"continue"` | — | `continue`: task still marked done, runtime fact records the red suite; `stop`: raise `VerificationFailedError` |
 | `flake_retry` | `true` | — | Strict bool; `false` skips the immediate flake repeat (see `verification-waste-cuts.md`) |
-| `escalate_new_regressions` | `true` | — | Strict bool; recovery escalation for new regressions under `on_failure = "continue"` (loop wiring pending) |
+| `escalate_new_regressions` | `true` | — | Strict bool; one `run_recovery` for new regressions under `on_failure = "continue"` (`in-cycle-regression.md`) |
+| `mode` | `"targeted"` | — | `"targeted"` or `"full"`; tier scheduling fields below (`verification-tiers.md`) |
+| `targeted_command` | `""` | — | Targeted-cycle command; empty uses `command` / handover block |
+| `full_every_n_cycles` | `5` | — | Full suite every N cycles in targeted mode (≥ 0) |
+| `full_on_tag_complete` | `true` | — | Full suite when the tag queue empties (targeted mode) |
+
+Two-tier key semantics and validation are documented in `verification-tiers.md`. Per-cycle planning and execution live in `cycle_verification.py` (re-exported from `loop.py`); see `cycle-verification.md`.
+
+## Two-tier verification (`mode = "targeted"`)
+
+With `run_by = "orchestrator"` (default), each cycle after implementation calls `resolve_verification_plan` (`verification.py`) using:
+
+- the task's declared `paths` and the porcelain diff for the cycle;
+- `verification_tier_state["completed_since_full"]` (incremented after a targeted or docs-only skip, reset to `0` after a full run).
+
+| Tier | When | Command |
+|------|------|---------|
+| **Targeted** | `mode = "targeted"` and no full-suite trigger fired | Auto-derived or templated narrow command (below) |
+| **Full** | `mode = "full"`, or `completed_since_full + 1 >= full_every_n_cycles` when that value is `> 0`, or production changes with no matching tests | Full `command` / handover `## Verification` |
+| **Skip** | Only bookkeeping docs changed (`docs/`, root markdown, valid `ai-context/topics/<id>.md`) | No subprocess; counter still increments toward the next periodic full run |
+
+**Auto-mapping** inspects the full verification command to detect `pytest`, `cargo test`, `go test`, or `jest`/`vitest`, then resolves test files from task paths plus changed files (companion tests, `tests/test_<module>.py` heuristics, crate-local tests, etc.). A non-empty `targeted_command` overrides: without `{files}` the template runs verbatim; with `{files}` the placeholder is replaced by the resolved file list (pytest capped at 200 paths). When production source changed but zero tests match, the plan **falls back to full** rather than skipping silently.
+
+**Periodic and tag-final full runs:** `full_every_n_cycles = 0` disables only the periodic trigger; `full_on_tag_complete = true` still schedules a full suite before the tag can close green when the last cycle was not already full (`_run_tag_final_verification` in `cycle_verification.py`). Dashboard suite labels distinguish targeted, full, and tag-final runs (`format_suite_step_label` in `tui.py`).
 
 Flow inside `_run_single_cycle` (`loop.py`):
 
@@ -79,6 +102,7 @@ The handover renders the matching rule: with `run_by = "orchestrator"`, `render_
 
 ## Tests
 
+- `tests/test_verification_tiers.py` — two-tier defaults, `resolve_verification_plan` triggers, tag-final gate, invalid tier keys
 - `tests/test_verification.py` — config parsing, real subprocess runner (pass/fail/timeout/interrupt/launch error), loop wiring (single run, bounded fix follow-up, `on_failure`, `run_by = "agent"`, handover wording)
 - `tests/test_flake_retry.py` — ordinary exit 1 then 0 skips the fix agent and records the flaky fact; exit 1 twice calls the fix agent and does not flake-retry the post-fix re-run; zero-edit verify-fix skips post-fix re-run; timeout, interrupt, and launch failure do not repeat; `-flake-r2` when the flake log exists; `flake_retry = false`; `agent` and `off` do not retry
 - `tests/test_verification.py` (loop section) — cross-cycle flake skip when failure signatures match; flake re-enabled when a new test id fails

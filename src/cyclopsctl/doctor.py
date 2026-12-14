@@ -16,11 +16,26 @@ from rich.console import Console
 from rich.table import Table
 
 from cyclopsctl.alignment import compare_handover_to_backend_next
-from cyclopsctl.config import DoctorConfig, LaunchConfig
+from cyclopsctl.config import DoctorConfig, LaunchConfig, MemoryConfig
 from cyclopsctl.errors import GENERAL_EXIT_CODE, STARTUP_EXIT_CODE
 from cyclopsctl.preflight import PreflightError, check_cursor_api_key
-from cyclopsctl.prompt import PromptError, parse_task_id, read_prompt_text
-from cyclopsctl.routing import parse_complexity_payload
+from cyclopsctl.memory import MAX_ALWAYS_FACTS, facts_path, load_facts
+from cyclopsctl.prompt import (
+    PromptError,
+    _H2_HEADING_RE,
+    _POLICY_ALLOWED_HEADINGS,
+    extract_policy,
+    is_policy_form,
+    parse_task_id,
+    read_prompt_text,
+)
+from cyclopsctl.topics import (
+    generate_topic_index_block,
+    load_all_topics,
+    load_topic,
+    read_topic_index,
+)
+from cyclopsctl.routing import parse_complexity_report_data
 from cyclopsctl.sdk_bridge import (
     SdkBridgeError,
     bridge_env_configured,
@@ -36,7 +51,13 @@ from cyclopsctl.project_setup import (
 from cyclopsctl.tasks.backend import TaskBackend, TaskBackendConfig, get_task_backend
 from cyclopsctl.tasks.cli import TasksCliError
 from cyclopsctl.tasks.store import native_tasks_storage_exists
+from cyclopsctl.upgrade import (
+    PROJECT_METADATA_REL,
+    ProjectMetadataError,
+    assess_project_upgrade,
+)
 from cyclopsctl.capabilities import check_queue_capabilities
+from cyclopsctl.subprocess_util import run_text
 from cyclopsctl.config import CloudConfig
 from cyclopsctl.tasks.store import (
     NATIVE_TASKS_JSON_REL,
@@ -389,8 +410,8 @@ def check_complexity_report_readable(
             detail=f"Complexity report root must be a JSON object: {path}",
         )
 
-    scores = parse_complexity_payload(data)
-    count = len(scores)
+    report = parse_complexity_report_data(data)
+    count = len(set(report.tiers) | set(report.scores))
     noun = "entry" if count == 1 else "entries"
     return DiagnosticCheck(
         name="Complexity report",
@@ -515,6 +536,122 @@ def check_sdk_bridge(
         name="Cursor SDK bridge",
         passed=True,
         detail="Windows bridge bootstrap succeeded",
+    )
+
+
+def check_project_version(project_root: Path) -> DiagnosticCheck | None:
+    """Report layout and package version drift for an initialized project.
+
+    Returns ``None`` when the repo has neither a native task store nor
+    ``.cyclopsctl/project.json``.
+    """
+    if not native_tasks_storage_exists(project_root) and not (
+        project_root / PROJECT_METADATA_REL
+    ).exists():
+        return None
+    try:
+        plan = assess_project_upgrade(project_root)
+    except ProjectMetadataError as exc:
+        return DiagnosticCheck(
+            name="Project version",
+            passed=False,
+            informational=False,
+            detail=f"project.json: {exc}",
+            remediation=None,
+        )
+    if not plan.initialized:
+        return None
+
+    root = _project_root_hint(project_root)
+    recorded = plan.recorded_layout_version
+    current = plan.current_layout_version
+    installed = plan.installed_cyclopsctl_version
+    recorded_version = plan.recorded_cyclopsctl_version
+
+    if plan.newer_than_installed:
+        return DiagnosticCheck(
+            name="Project version",
+            passed=True,
+            informational=True,
+            detail=(
+                f"Project uses layout v{recorded} (cyclopsctl {recorded_version}), "
+                f"newer than installed cyclopsctl {installed} (layout v{current})"
+            ),
+            remediation=(
+                "Upgrade your installed cyclopsctl package before running tasks on this project."
+            ),
+        )
+
+    if plan.needs_upgrade:
+        if not plan.metadata_present:
+            layout_part = "project.json missing (inferred legacy layout v1)"
+        else:
+            layout_part = f"layout v{recorded} -> v{current}"
+        pending_ids = ", ".join(item.migration_id for item in plan.pending)
+        detail = f"{layout_part}; pending: {pending_ids}" if pending_ids else layout_part
+        return DiagnosticCheck(
+            name="Project version",
+            passed=True,
+            informational=True,
+            detail=detail,
+            remediation=(
+                f"Run `cyclopsctl upgrade --project-root {root}` "
+                "to apply pending project upgrades."
+            ),
+        )
+
+    if recorded_version == installed:
+        return DiagnosticCheck(
+            name="Project version",
+            passed=True,
+            informational=False,
+            detail=f"Layout v{recorded} matches installed cyclopsctl {installed}",
+        )
+
+    return DiagnosticCheck(
+        name="Project version",
+        passed=True,
+        informational=True,
+        detail=(
+            f"Layout v{recorded} is current "
+            f"(project stamped by cyclopsctl {recorded_version}, installed {installed})"
+        ),
+        remediation=(
+            f"Run `cyclopsctl upgrade --project-root {root}` to refresh project metadata."
+        ),
+    )
+
+
+def check_installed_reference_files(project_root: Path) -> DiagnosticCheck:
+    """Rewrite reference copies that differ from the running install and report it.
+
+    The source is the templates in the cyclopsctl package that is executing.
+    Files that already match are left untouched.
+    """
+    from cyclopsctl.version import get_package_version
+    from cyclopsctl.workflow_gen import (
+        WorkflowGenError,
+        reference_sync_detail,
+        sync_installed_reference_files,
+    )
+
+    try:
+        updated = sync_installed_reference_files(project_root)
+    except WorkflowGenError as exc:
+        return DiagnosticCheck(
+            name="Reference files",
+            passed=False,
+            detail=str(exc),
+        )
+    detail, informational = reference_sync_detail(
+        updated,
+        version=get_package_version(),
+    )
+    return DiagnosticCheck(
+        name="Reference files",
+        passed=True,
+        detail=detail,
+        informational=informational,
     )
 
 
@@ -645,7 +782,7 @@ def check_cloud_queue(
         cloud: CloudConfig
 
     store = TaskStore(project_root=project_root)
-    git_runner = run_git or subprocess.run
+    git_runner = run_git or _doctor_default_run_git
     caps = check_queue_capabilities(
         store,
         tag,
@@ -696,6 +833,18 @@ def check_cloud_queue(
     )
 
 
+def _doctor_default_run_git(
+    args: list[str] | str,
+    **_kwargs: object,
+) -> subprocess.CompletedProcess[str]:
+    """UTF-8 git runner used when ``check_cloud_tasks`` is not given ``run_git``."""
+    cwd = _kwargs.get("cwd")
+    cwd_str = str(cwd) if cwd is not None else None
+    if isinstance(args, str):
+        return run_text(args, cwd=cwd_str)
+    return run_text(list(args), cwd=cwd_str)
+
+
 def check_resource_caps(
     project_root: Path,
     *,
@@ -744,16 +893,238 @@ def check_resource_caps(
     )
 
 
+_RE_LEAN_VERSION_LINE = re.compile(
+    r"Lean\s+\(version\s+([^\s,]+)",
+    re.IGNORECASE,
+)
+
+_LEAN_ELAN_INSTALL_REMEDIATION = (
+    "Install elan (Lean version manager): https://github.com/leanprover/elan#installation. "
+    "From the Lake workspace directory, run `elan toolchain install` to match lean-toolchain, "
+    "then `lake build`."
+)
+
+
+def find_lake_workspace(project_root: Path) -> Path | None:
+    """Return the Lake workspace root when ``lakefile.*`` exists at root or under ``lean/``."""
+    root = project_root.resolve()
+    for candidate in (root, root / "lean"):
+        if (candidate / "lakefile.lean").is_file() or (candidate / "lakefile.toml").is_file():
+            return candidate
+    return None
+
+
+def _read_lean_toolchain_version(workspace: Path) -> str | None:
+    path = workspace / "lean-toolchain"
+    if not path.is_file():
+        return None
+    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not lines:
+        return None
+    spec = lines[0]
+    if ":" in spec:
+        spec = spec.rsplit(":", 1)[-1]
+    return spec.strip().lstrip("v")
+
+
+def _extract_lean_version_from_output(text: str) -> str | None:
+    match = _RE_LEAN_VERSION_LINE.search(text)
+    if match:
+        return match.group(1).lstrip("v")
+    fallback = re.search(r"\b(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?)\b", text)
+    if fallback:
+        return fallback.group(1).lstrip("v")
+    return None
+
+
+def _lakefile_references_mathlib(workspace: Path) -> bool:
+    for name in ("lakefile.lean", "lakefile.toml"):
+        path = workspace / name
+        if path.is_file() and "mathlib" in path.read_text(encoding="utf-8", errors="replace").lower():
+            return True
+    return False
+
+
+def _lean_default_runner(
+    args: list[str],
+    *,
+    cwd: str | None = None,
+    **_kwargs: object,
+) -> subprocess.CompletedProcess[str]:
+    return run_text(args, cwd=cwd, timeout=30)
+
+
+def check_lean_toolchain(
+    project_root: Path,
+    *,
+    which: Callable[[str], str | None] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> list[DiagnosticCheck]:
+    """Verify Lean 4 toolchain when a Lake manifest is present; otherwise return no checks."""
+    workspace = find_lake_workspace(project_root)
+    if workspace is None:
+        return []
+
+    lookup = which or shutil.which
+    invoke = runner or _lean_default_runner
+    cwd = str(workspace)
+    checks: list[DiagnosticCheck] = []
+
+    lake_path = lookup("lake")
+    lean_path = lookup("lean")
+    if lake_path is None:
+        return [
+            DiagnosticCheck(
+                name="Lean toolchain",
+                passed=False,
+                detail="`lake` not found on PATH",
+                remediation=_LEAN_ELAN_INSTALL_REMEDIATION,
+            )
+        ]
+
+    try:
+        lake_completed = invoke(["lake", "--version"], cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [
+            DiagnosticCheck(
+                name="Lean toolchain",
+                passed=False,
+                detail=f"`lake --version` failed: {exc}",
+                remediation=_LEAN_ELAN_INSTALL_REMEDIATION,
+            )
+        ]
+
+    if lake_completed.returncode != 0:
+        detail = (lake_completed.stderr or lake_completed.stdout or "").strip() or "non-zero exit"
+        return [
+            DiagnosticCheck(
+                name="Lean toolchain",
+                passed=False,
+                detail=f"`lake --version` failed: {detail}",
+                remediation=_LEAN_ELAN_INSTALL_REMEDIATION,
+            )
+        ]
+
+    if lean_path is None:
+        return [
+            DiagnosticCheck(
+                name="Lean toolchain",
+                passed=False,
+                detail="`lean` not found on PATH",
+                remediation=_LEAN_ELAN_INSTALL_REMEDIATION,
+            )
+        ]
+
+    try:
+        lean_completed = invoke(["lean", "--version"], cwd=cwd)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [
+            DiagnosticCheck(
+                name="Lean toolchain",
+                passed=False,
+                detail=f"`lean --version` failed: {exc}",
+                remediation=_LEAN_ELAN_INSTALL_REMEDIATION,
+            )
+        ]
+
+    if lean_completed.returncode != 0:
+        detail = (lean_completed.stderr or lean_completed.stdout or "").strip() or "non-zero exit"
+        return [
+            DiagnosticCheck(
+                name="Lean toolchain",
+                passed=False,
+                detail=f"`lean --version` failed: {detail}",
+                remediation=_LEAN_ELAN_INSTALL_REMEDIATION,
+            )
+        ]
+
+    lean_version = _extract_lean_version_from_output(
+        (lean_completed.stdout or "") + "\n" + (lean_completed.stderr or "")
+    )
+    expected = _read_lean_toolchain_version(workspace)
+    proj_resolved = project_root.resolve()
+    ws_resolved = workspace.resolve()
+    if ws_resolved == proj_resolved:
+        workspace_hint = "."
+    else:
+        workspace_hint = ws_resolved.relative_to(proj_resolved).as_posix()
+
+    if expected is not None:
+        if lean_version is None:
+            return [
+                DiagnosticCheck(
+                    name="Lean toolchain",
+                    passed=False,
+                    detail=(
+                        f"Could not parse Lean version from `lean --version` "
+                        f"(expected {expected} from lean-toolchain)"
+                    ),
+                    remediation=_LEAN_ELAN_INSTALL_REMEDIATION,
+                )
+            ]
+        if lean_version != expected:
+            return [
+                DiagnosticCheck(
+                    name="Lean toolchain",
+                    passed=False,
+                    detail=(
+                        f"Lean version {lean_version} does not match lean-toolchain ({expected}) "
+                        f"in {workspace_hint}"
+                    ),
+                    remediation=(
+                        f"In {cwd}, run `elan toolchain install` or `lake exe cache get` "
+                        "to align with lean-toolchain."
+                    ),
+                )
+            ]
+        version_part = f"; lean {lean_version} matches lean-toolchain"
+    else:
+        version_part = f"; lean {lean_version}" if lean_version else ""
+
+    checks.append(
+        DiagnosticCheck(
+            name="Lean toolchain",
+            passed=True,
+            detail=f"Lake workspace ({workspace_hint}): lake and lean on PATH{version_part}",
+        )
+    )
+
+    elan_path = lookup("elan")
+    if elan_path is None:
+        checks.append(
+            DiagnosticCheck(
+                name="Lean elan",
+                passed=True,
+                informational=True,
+                detail="`elan` not on PATH (lake/lean are available)",
+                remediation=(
+                    "Install elan for easier toolchain switching: "
+                    "https://github.com/leanprover/elan#installation"
+                ),
+            )
+        )
+
+    if _lakefile_references_mathlib(workspace) and not (workspace / ".lake" / "packages" / "mathlib").is_dir():
+        checks.append(
+            DiagnosticCheck(
+                name="Lean Mathlib cache",
+                passed=True,
+                informational=True,
+                detail="lakefile references mathlib but .lake/packages/mathlib is missing",
+                remediation=f"From {cwd}, run `lake exe cache get` to fetch prebuilt Mathlib artifacts.",
+            )
+        )
+
+    return checks
+
+
 def check_workspace_dirty(project_root: Path) -> DiagnosticCheck | None:
     """Report uncommitted git changes as an informational brownfield warning."""
     try:
-        completed = subprocess.run(
+        completed = run_text(
             ["git", "status", "--porcelain"],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
+            cwd=str(project_root),
             timeout=5,
-            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -967,6 +1338,99 @@ def check_handover_drift(
     )
 
 
+def check_context(
+    project_root: Path,
+    *,
+    ai_context: Path | None = None,
+    memory: MemoryConfig | None = None,
+) -> DiagnosticCheck | None:
+    """Informational checks for policy form, topics, index, and always facts."""
+    memory_cfg = memory if memory is not None else MemoryConfig()
+    context_path = ai_context if ai_context is not None else project_root / "ai-context.md"
+    topics_dir = project_root / "ai-context" / "topics"
+    findings: list[str] = []
+
+    topics: list = []
+    if topics_dir.is_dir():
+        topics = load_all_topics(topics_dir)
+        for path in sorted(topics_dir.glob("*.md")):
+            topic = load_topic(path)
+            rel = path.relative_to(project_root).as_posix()
+            if topic.char_count > memory_cfg.topic_max_chars:
+                findings.append(
+                    f"{rel} is {topic.char_count} characters "
+                    f"(limit {memory_cfg.topic_max_chars})"
+                )
+            if topic.error is not None:
+                findings.append(f"{rel}: {topic.error}")
+
+        by_id: dict[str, list[str]] = {}
+        for path in sorted(topics_dir.glob("*.md")):
+            topic = load_topic(path)
+            if not topic.id or topic.error is not None:
+                continue
+            rel = path.relative_to(project_root).as_posix()
+            by_id.setdefault(topic.id, []).append(rel)
+        for topic_id, paths in sorted(by_id.items()):
+            if len(paths) > 1:
+                findings.append(
+                    f"topics share id {topic_id!r}: {', '.join(paths)}"
+                )
+
+    ai_text: str | None = None
+    if context_path.is_file():
+        try:
+            ai_text = context_path.read_text(encoding="utf-8")
+        except OSError:
+            ai_text = None
+
+    if ai_text is not None:
+        if not is_policy_form(ai_text):
+            findings.append(
+                "Run cyclopsctl memory migrate to send the short policy instead of "
+                "the whole file."
+            )
+        else:
+            policy = extract_policy(ai_text, -1)
+            if len(policy) > memory_cfg.policy_max_chars:
+                findings.append(
+                    f"allowlisted policy is {len(policy)} chars "
+                    f"(limit {memory_cfg.policy_max_chars})"
+                )
+            for match in _H2_HEADING_RE.finditer(ai_text):
+                heading = match.group(0).rstrip()
+                if heading not in _POLICY_ALLOWED_HEADINGS:
+                    findings.append(f"{heading}: move to a topic or delete")
+
+        if topics:
+            expected = read_topic_index(generate_topic_index_block(topics))
+            actual = read_topic_index(ai_text)
+            if actual is None:
+                findings.append("topic index block is missing")
+            elif actual != expected:
+                findings.append("topic index block does not match topic files")
+    elif topics:
+        findings.append("topic index block is missing")
+
+    always_ids = [
+        fact.id
+        for fact in load_facts(facts_path(project_root))
+        if "always" in {tag.lower() for tag in fact.tags}
+    ]
+    if len(always_ids) > MAX_ALWAYS_FACTS:
+        extra = ", ".join(str(fact_id) for fact_id in always_ids[MAX_ALWAYS_FACTS:])
+        findings.append(f"more than {MAX_ALWAYS_FACTS} facts are tagged always: {extra}")
+
+    if not findings:
+        return None
+    return DiagnosticCheck(
+        name="context",
+        passed=True,
+        informational=True,
+        detail="; ".join(findings),
+    )
+
+
 def run_brownfield_readiness_checks(
     project_root: Path,
     backend: TaskBackend,
@@ -1013,6 +1477,7 @@ def run_brownfield_readiness_checks(
             current_handover=current_handover,
         )
     )
+    checks.append(check_installed_reference_files(project_root))
 
     size_check = check_ai_context_size(
         ai_context if ai_context is not None else project_root / "ai-context.md"
@@ -1051,6 +1516,7 @@ def run_diagnostics(
     env: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] | None = None,
     runner: Callable | None = None,
+    lean_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     bridge_manager: Callable[[Path], Iterator[object | None]] | None = None,
     brownfield_ai_context: Path | None = None,
     brownfield_update_handover: Path | None = None,
@@ -1067,6 +1533,18 @@ def run_diagnostics(
     )
     if resource_check is not None:
         checks.append(resource_check)
+    version_check = check_project_version(config.project_root)
+    if version_check is not None:
+        checks.append(version_check)
+
+    checks.extend(
+        check_lean_toolchain(
+            config.project_root,
+            which=which,
+            runner=lean_runner,
+        )
+    )
+
     if native_tasks_storage_exists(config.project_root):
         backend = _resolve_brownfield_backend(config, runner=runner)
         active_tag = config.tag or backend.current_tag(config.project_root)
@@ -1094,6 +1572,15 @@ def run_diagnostics(
                 include_workspace_dirty=include_workspace_dirty,
             )
         )
+
+    memory_cfg = getattr(config, "memory", None)
+    context_check = check_context(
+        config.project_root,
+        ai_context=brownfield_ai_context,
+        memory=memory_cfg if isinstance(memory_cfg, MemoryConfig) else None,
+    )
+    if context_check is not None:
+        checks.append(context_check)
 
     return enrich_checks_with_remediation(checks, config.project_root)
 

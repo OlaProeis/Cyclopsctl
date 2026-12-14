@@ -45,6 +45,10 @@ _UPDATE_OWNERSHIP_HEADING_RE = re.compile(
     r"cyclopsctl owns status and commits",
     re.IGNORECASE,
 )
+_UPDATE_EDIT_AI_CONTEXT_ADDITIVELY_RE = re.compile(
+    r"edit\s+`ai-context\.md`\s+additively",
+    re.IGNORECASE,
+)
 
 GENERIC_STUB_MAP: dict[str, str] = {
     "ai-context.md": "ai-context.md",
@@ -161,6 +165,21 @@ WORKFLOW_BACKUP_SUFFIX = ".bak"
 # tool. ``update-handover-prompt.md`` is a cyclopsctl artifact by name and is
 # not checked.
 FOREIGN_CHECK_RELATIVE_PATHS: frozenset[str] = frozenset({"ai-context.md"})
+
+# Project copies of files that ship inside the running package. Compared and
+# rewritten from ``templates/`` next to this module — the install that is
+# executing — never from another checkout or a newer release.
+INSTALLED_REFERENCE_FILES: tuple[tuple[str, str], ...] = (
+    ("prd.example.md", "prd.example.md"),
+    (
+        "cursor-rules/cyclopsctl/agent-workflow.mdc",
+        ".cursor/rules/cyclopsctl/agent-workflow.mdc",
+    ),
+    (
+        "skills/cyclopsctl/SKILL.md",
+        ".cursor/skills/cyclopsctl/SKILL.md",
+    ),
+)
 
 
 def workflow_backup_path(target: Path) -> Path:
@@ -587,6 +606,16 @@ def update_prompt_tells_agent_set_status(content: str) -> bool:
     return False
 
 
+def update_prompt_tells_edit_ai_context_additively(content: str) -> bool:
+    """True when the update prompt still uses the pre-topics ai-context checklist."""
+    return bool(_UPDATE_EDIT_AI_CONTEXT_ADDITIVELY_RE.search(content))
+
+
+def update_prompt_missing_topics_guidance(content: str) -> bool:
+    """True when the update prompt omits ``ai-context/topics/`` guidance."""
+    return "ai-context/topics/" not in content
+
+
 def update_prompt_runs_tests(content: str) -> bool:
     """Return True when an update prompt tells the agent to run a test command.
 
@@ -710,6 +739,15 @@ def workflow_file_staleness_reasons(content: str, relative_path: str) -> tuple[s
             reasons.append(
                 "runs the test suite in the update phase (tests belong to "
                 "implementation only; the update phase has a short time budget)"
+            )
+        if update_prompt_tells_edit_ai_context_additively(content):
+            reasons.append(
+                "tells the update phase to edit `ai-context.md` additively "
+                "(facts belong in cyclopsctl memory; topics in ai-context/topics/)"
+            )
+        if update_prompt_missing_topics_guidance(content):
+            reasons.append(
+                "does not mention ai-context/topics/ for topic edits"
             )
         reasons.extend(update_prompt_release_note_gaps(content))
     elif relative_path == "current-handover-prompt.md":
@@ -884,6 +922,127 @@ def _bundled_skill_paths() -> tuple[Path, ...]:
     if not source_root.is_dir():
         raise WorkflowGenError(f"Bundled cyclopsctl skill missing: {source_root}")
     return tuple(sorted(source_root.rglob("SKILL.md")))
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+# ``--project-root .`` is the repo-local spelling of ``{{PROJECT_ROOT}}``.
+# The trailing character check avoids matching ``--project-root .cyclopsctl``.
+_DOT_PROJECT_ROOT_RE = re.compile(r"--project-root \.(?![A-Za-z0-9_./\\])")
+
+
+def _project_root_spellings(project_root: Path) -> tuple[str, ...]:
+    resolved = str(project_root.resolve())
+    slash = resolved.replace("\\", "/")
+    if slash == resolved:
+        return (resolved,)
+    return (resolved, slash)
+
+
+def _canonicalize_reference(text: str, project_root: Path) -> str:
+    """Fold project-root spellings back to ``{{PROJECT_ROOT}}`` for comparison."""
+    out = _normalize_newlines(text)
+    for spelling in _project_root_spellings(project_root):
+        out = out.replace(spelling, "{{PROJECT_ROOT}}")
+    return _DOT_PROJECT_ROOT_RE.sub("--project-root {{PROJECT_ROOT}}", out)
+
+
+def _reference_root_token(existing: str | None, project_root: Path) -> str:
+    """Pick the project-root spelling to keep when a copy must be rewritten."""
+    resolved = str(project_root.resolve())
+    if not existing:
+        return resolved
+    normalized = _normalize_newlines(existing)
+    slash = resolved.replace("\\", "/")
+    if resolved in normalized:
+        return resolved
+    if slash != resolved and slash in normalized:
+        return slash
+    if _DOT_PROJECT_ROOT_RE.search(normalized):
+        return "."
+    return resolved
+
+
+def _installed_reference_template(template_name: str) -> str:
+    source = TEMPLATES_DIR / template_name
+    if not source.is_file():
+        raise WorkflowGenError(f"Bundled reference template missing: {source}")
+    return _normalize_newlines(_read_text(source))
+
+
+def render_installed_reference(template_name: str, project_root: Path) -> str:
+    """Render one bundled reference file the way a fresh install writes it."""
+    text = _installed_reference_template(template_name)
+    return _substitute_placeholders(
+        text,
+        {"PROJECT_ROOT": str(project_root.resolve())},
+    )
+
+
+def sync_installed_reference_files(project_root: Path) -> tuple[str, ...]:
+    """Overwrite project reference copies that differ from this install.
+
+    Source files are the templates beside this module (the cyclopsctl package
+    that is running). A project file is written only when its text differs,
+    including when it is missing. Returns the project-relative paths written.
+    """
+    root = project_root.resolve()
+    updated: list[str] = []
+    for template_name, relative in INSTALLED_REFERENCE_FILES:
+        template = _installed_reference_template(template_name)
+        target = root / relative
+        existing: str | None = None
+        if target.is_file():
+            try:
+                existing = _normalize_newlines(_read_text(target))
+            except WorkflowGenError:
+                existing = None
+            if existing is not None and _canonicalize_reference(existing, root) == template:
+                continue
+        rendered = _substitute_placeholders(
+            template,
+            {"PROJECT_ROOT": _reference_root_token(existing, root)},
+        )
+        _write_text(target, rendered)
+        updated.append(relative)
+    return tuple(updated)
+
+
+def detect_outdated_reference_files(project_root: Path) -> tuple[str, ...]:
+    """Return project-relative paths of reference copies that differ from this install.
+
+    Read-only; makes no writes.
+    """
+    root = project_root.resolve()
+    outdated: list[str] = []
+    for template_name, relative in INSTALLED_REFERENCE_FILES:
+        template = _installed_reference_template(template_name)
+        target = root / relative
+        existing: str | None = None
+        if target.is_file():
+            try:
+                existing = _normalize_newlines(_read_text(target))
+            except WorkflowGenError:
+                existing = None
+            if existing is not None and _canonicalize_reference(existing, root) == template:
+                continue
+        outdated.append(relative)
+    return tuple(outdated)
+
+
+def reference_sync_detail(updated: tuple[str, ...], *, version: str) -> tuple[str, bool]:
+    """Return doctor detail text and whether the row should be a NOTE.
+
+    ``informational`` is true only when this call wrote files.
+    """
+    if updated:
+        return (
+            f"Updated from installed cyclopsctl {version}: {', '.join(updated)}",
+            True,
+        )
+    return (f"Match installed cyclopsctl {version}", False)
 
 
 def install_cyclopsctl_skill(

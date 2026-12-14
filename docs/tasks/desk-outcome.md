@@ -21,7 +21,8 @@ The queue is saved after every call. Matching rows (`row.run_id`) and `manual_ru
 
 | Observation | Status | Then |
 |-------------|--------|------|
-| Every task is `done` or `cancelled` (including an empty tag) | `completed` | Drop this row from `pipeline`. If another row id remains, `spawn_setup_child` then `spawn_run_child` with that row's integer cycles, or the current runnable count when cycles is `all`. The next row becomes `running`. |
+| Every task is `done` or `cancelled` (including an empty tag) **and** no scored-iteration objective is open (`_objective_open_for_tag` is false) | `completed` | Drop this row from `pipeline`. If another row id remains, `spawn_setup_child` then `spawn_run_child` with that row's integer cycles, or the current runnable count when cycles is `all`. The next row becomes `running`. |
+| Every task is `done` or `cancelled`, but a scored-iteration objective on the tag is still `pending` or `running` (`_objective_open_for_tag`) | `running` (continuation) | Do **not** mark the row `completed`; spawn another run so the scored loop continues measuring and planning until a stop rule finishes the objective. |
 | No runnable task, but other statuses remain (`deferred`, `blocked`, `review`, or anything else unfinished) | `partial` | Clear `pipeline`. `last_event` is `name=count` pairs. |
 | Cycles is `all`, runnable tasks remain (`pending` or `in-progress`), and the tag's `done` count is greater than `done_at_start` | `running` | `spawn_run_child` with the new runnable count. No setup. `restarts_used` is not changed. `done_at_start` becomes the current `done` count so the next check measures this run. |
 | Runnable tasks remain and the row is not an `all` continuation | `partial` | Clear `pipeline`. `last_event` states how many runnable tasks remain. |
@@ -32,7 +33,8 @@ The queue is saved after every call. Matching rows (`row.run_id`) and `manual_ru
 |--------|--------|------|
 | `needs_operator` | `needs_operator` | Clear `pipeline` when this row is listed. `last_event` is the result `reason`. No restart. |
 | `stopped` | `stopped` | Clear `pipeline` when this row is listed. |
-| `failed` | `failed` | Clear `pipeline` when this row is listed. |
+| `failed`, and the reason is an introduced path breach, a worktree path breach, or a parallel batch that stopped early | `waiting` | Leave `pipeline` as it is. Restore paths the task introduced (main checkout only; a path already in the commit baseline is left alone and this row stays `failed`). Append `{"run_id": ...}` to `queue.restart_requests`. |
+| `failed`, any other reason | `failed` | Clear `pipeline` when this row is listed. |
 | `host_pressure` or `result is None` | `waiting` | Leave `pipeline` as it is. Append `{"run_id": ...}` to the in-memory `queue.restart_requests` list (not a `queue.json` field). |
 
 ## Log

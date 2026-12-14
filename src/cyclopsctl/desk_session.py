@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any, Callable
@@ -16,15 +17,20 @@ from typing import Any, Callable
 from cyclopsctl.console import IDE_ENV_VARIABLES, detached_console_popen_kwargs
 from cyclopsctl.desk import (
     PendingAction,
+    SetupOutcome,
     _count_status,
     _cycles_to_spawn,
+    _format_exit_code,
     _read_desk_run_result,
+    _objective_open_for_tag,
     _resolve_no_remaining,
     _supervision_logger,
     _task_statuses,
     apply_outcome,
+    build_row_run_argv,
     checkout_busy,
     describe_checkout,
+    desk_lock_anchor,
     ingest_operator_runs,
     pump_waiting_actions,
     refresh_running_events,
@@ -56,8 +62,25 @@ logger = logging.getLogger(__name__)
 _STARTABLE_STATUSES = frozenset(
     {"queued", "partial", "needs_operator", "stopped", "failed", "crashed"}
 )
+_START_ALL_OPEN = frozenset({"queued", "failed", "crashed", "partial"})
+_START_ALL_HOLD = frozenset({"stopped", "needs_operator"})
+_START_ALL_DONE = frozenset({"completed", "skipped"})
+_SKIP_TO_SKIPPED = frozenset(
+    {"queued", "failed", "crashed", "partial", "stopped", "needs_operator"}
+)
+_SKIP_REFUSED = frozenset({"setup", "running", "waiting", "completed"})
 _DELETE_REFUSED_STATUSES = frozenset({"setup", "running", "waiting"})
 _LIVE_STATUSES = frozenset({"setup", "running", "waiting"})
+_DESK_SOURCE_NAMES = (
+    "desk.py",
+    "desk_queue.py",
+    "desk_run.py",
+    "desk_session.py",
+    "desk_tui.py",
+    "failure_recovery.py",
+)
+_CODE_CHECK_INTERVAL_SECONDS = 5.0
+_ALL_DONE_NOTICE = "All queued phases are completed or skipped."
 _BRIDGE_ENV = (
     "CURSOR_SDK_BRIDGE_URL",
     "CURSOR_SDK_BRIDGE_TOKEN",
@@ -67,11 +90,63 @@ _OWN_CONSOLE_ENV = "CYCLOPSCTL_OWN_CONSOLE"
 _DESK_DIR_ENV = "CYCLOPSCTL_DESK_DIR"
 
 
+def _desk_source_paths() -> list[Path]:
+    root = Path(__file__).resolve().parent
+    return [root / name for name in _DESK_SOURCE_NAMES]
+
+
+def _stat_code_file(path: Path) -> tuple[Path, int | None, int | None]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return (path, None, None)
+    return (path, stat.st_mtime_ns, stat.st_size)
+
+
+def _start_all_decision(queue: QueueFile) -> tuple[list[str], str | None]:
+    """First unfinished orchestrator row decides whether ``s`` may run.
+
+    Completed and skipped rows are omitted. A leading ``stopped`` or
+    ``needs_operator`` row blocks the rest of the queue.
+    """
+    first: tuple[int, Row] | None = None
+    for index, row in enumerate(queue.rows, start=1):
+        if row.kind != "orchestrator" or row.status in _START_ALL_DONE:
+            continue
+        first = (index, row)
+        break
+    if first is None:
+        return [], _ALL_DONE_NOTICE
+    index, row = first
+    if row.status in _START_ALL_HOLD:
+        return [], (
+            f"Row #{index} ({row.tag}) is {row.status}; "
+            "press g on it to resume, or k to skip it."
+        )
+    if row.status not in _START_ALL_OPEN:
+        return [], None
+    chosen: list[str] = []
+    started = False
+    for item in queue.rows:
+        if item.kind != "orchestrator":
+            continue
+        if item.id == row.id:
+            started = True
+        if not started or item.status in _START_ALL_DONE:
+            continue
+        chosen.append(item.id)
+    return chosen, None
+
+
 def _default_task_reader(project_root: Path) -> Callable[[str], Any]:
     def read(tag: str) -> list[dict[str, Any]]:
         from cyclopsctl.tasks.store import TaskStore
 
-        return TaskStore(project_root).get_tasks_for_tag(tag)
+        store = TaskStore(project_root)
+        resolved = tag.strip() if isinstance(tag, str) else ""
+        if not resolved:
+            resolved = store.current_tag()
+        return store.get_tasks_for_tag(resolved)
 
     return read
 
@@ -108,45 +183,8 @@ def _ensure_python_argv(argv: list[str]) -> list[str]:
     return list(argv)
 
 
-def _project_advanced_model(project_root: Path) -> str | None:
-    """Return the saved 9-10 family when ``[routing].advanced_model`` is set."""
-    config_path = project_root / "cyclopsctl.toml"
-    if not config_path.is_file():
-        return None
-    try:
-        from cyclopsctl.config import _parse_routing_section, load_config_file
-
-        routing = _parse_routing_section(load_config_file(config_path), project_root)
-    except (OSError, ValueError):
-        return None
-    if routing is None:
-        return None
-    return routing.advanced_model
-
-
 def _run_argv(project_root: Path, row: Row, cycles: int) -> list[str]:
-    argv = [
-        sys.executable,
-        "-m",
-        "cyclopsctl",
-        "run",
-        "--cycles",
-        str(cycles),
-        "--tag",
-        row.tag,
-        "--resume",
-        "--project-root",
-        str(project_root),
-        "--composer-tier",
-        row.composer_tier,
-        "--grok-tier",
-        row.grok_tier,
-    ]
-    # A saved advanced_model is the project choice. --no-fable would force Grok
-    # only when that choice was never written (older queues).
-    if not row.fable_enabled and not _project_advanced_model(project_root):
-        argv.append("--no-fable")
-    return argv
+    return build_row_run_argv(project_root, row, cycles)
 
 
 def _setup_argv(project_root: Path, row: Row) -> list[str]:
@@ -326,17 +364,25 @@ class DeskSession:
         popen: Callable[..., Any] | None = None,
         task_reader: Callable[[str], Any] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        reload_fn: Callable[[], None] | None = None,
     ) -> None:
         self.project_root = project_root.expanduser().resolve()
         self.desk_dir = desk_dir
         self._popen = popen or subprocess.Popen
         self._task_reader = task_reader or _default_task_reader(self.project_root)
         self._sleep = sleep_fn or time.sleep
+        self._reload_fn = reload_fn
+        self.last_notice: str | None = None
+        self._code_snapshots = [_stat_code_file(path) for path in _desk_source_paths()]
+        self._code_changed = False
+        self._code_checked_at = 0.0
         self._commands: Queue[tuple[Any, ...]] = Queue()
         self._runs: dict[str, Any] = {}
         self._lock_watches: set[str] = set()
         self._waiting: list[PendingAction] = []
         self._had_tasks: dict[str, bool] = {}
+        self._restart_timing: dict[str, tuple[float, int]] = {}
+        self._batch_advanced_model: str | None = None
         self._start_pending = threading.Event()
         self._log = _supervision_logger(desk_dir)
 
@@ -346,10 +392,14 @@ class DeskSession:
             delete_row=self.enqueue_delete,
             start_all_queued=self.enqueue_start_all,
             start_selection=self.enqueue_start_selection,
+            set_advanced_model=self.set_batch_advanced_model,
             stop_current=self.enqueue_stop,
             quit=lambda: None,
             is_busy=self.is_busy,
             busy_message=self.busy_message,
+            toggle_skip=self.enqueue_toggle_skip,
+            reload_if_idle=self.reload_if_idle,
+            code_changed_on_disk=self.code_changed_on_disk,
         )
 
     def enqueue_add(self, row: Row) -> None:
@@ -357,6 +407,16 @@ class DeskSession:
 
     def enqueue_delete(self, row_id: str) -> None:
         self._commands.put(("delete", row_id))
+
+    def set_batch_advanced_model(self, model: str) -> None:
+        """Save the complexity 9-10 family used by every row in this start."""
+        chosen = model.strip().lower()
+        if chosen not in {"neon", "opus", "fable", "grok"}:
+            return
+        self._batch_advanced_model = chosen
+        from cyclopsctl.project_setup import _persist_advanced_model
+
+        _persist_advanced_model(self.project_root / "cyclopsctl.toml", chosen)
 
     def enqueue_start_all(self) -> None:
         self._start_pending.set()
@@ -368,6 +428,41 @@ class DeskSession:
 
     def enqueue_stop(self, target: str) -> None:
         self._commands.put(("stop", target))
+
+    def enqueue_toggle_skip(self, row_id: str) -> None:
+        """Queue a skip/unskip for one row. Live and completed rows are refused."""
+        self._commands.put(("skip", row_id))
+
+    def code_changed_on_disk(self) -> bool:
+        """True when a snapshotted desk module changed. Stats at most every 5s."""
+        now = time.monotonic()
+        if (
+            self._code_checked_at > 0
+            and (now - self._code_checked_at) < _CODE_CHECK_INTERVAL_SECONDS
+        ):
+            return self._code_changed
+        self._code_checked_at = now
+        current = [_stat_code_file(path) for path, _mtime, _size in self._code_snapshots]
+        self._code_changed = current != self._code_snapshots
+        return self._code_changed
+
+    def reload_if_idle(self) -> str | None:
+        """Re-exec the desk when nothing is running. Busy checkouts are refused."""
+        if self.is_busy():
+            return "checkout is busy"
+        release_lock(desk_lock_anchor(self.desk_dir))
+        if self._reload_fn is not None:
+            self._reload_fn()
+            return None
+        argv = [
+            sys.executable,
+            "-m",
+            "cyclopsctl.desk",
+            "--project-root",
+            str(self.project_root),
+        ]
+        os.execv(sys.executable, argv)
+        return None
 
     def is_busy(self) -> bool:
         if self._start_pending.is_set():
@@ -447,6 +542,8 @@ class DeskSession:
                     self._apply_start(list(command[1]))
                 elif kind == "stop":
                     self._apply_stop(str(command[1]))
+                elif kind == "skip":
+                    self._apply_toggle_skip(str(command[1]))
             except Exception:
                 self._log.exception("desk command %s failed", kind)
                 if kind in {"start_all", "start_sel"}:
@@ -473,13 +570,25 @@ class DeskSession:
             queue = load_queue(self.desk_dir)
             if _queue_blocks_start(queue, self.desk_dir):
                 return
-            chosen = self._chosen_ids(queue, row_ids)
+            if row_ids is None:
+                chosen, notice = _start_all_decision(queue)
+                self.last_notice = notice
+            else:
+                chosen = self._chosen_ids(queue, row_ids)
+                self.last_notice = None
             if not chosen:
                 return
             queue.pipeline = chosen
+            advanced = self._batch_advanced_model
             for row in queue.rows:
                 if row.id in chosen:
                     row.restarts_used = 0
+                    row.restart_done_seen = None
+                    row.immediate_deaths = 0
+                    row.last_failure_fingerprint = ""
+                    self._restart_timing.pop(row.id, None)
+                    if advanced is not None:
+                        row.fable_enabled = advanced == "fable"
             first = get_row(queue, chosen[0])
             if first is None:
                 queue.pipeline.clear()
@@ -491,13 +600,30 @@ class DeskSession:
         finally:
             self._start_pending.clear()
 
+    def _apply_toggle_skip(self, row_id: str) -> str | None:
+        queue = load_queue(self.desk_dir)
+        row = get_row(queue, row_id)
+        if row is None:
+            return None
+        if row.status in _SKIP_REFUSED:
+            self.last_notice = f"cannot skip row while {row.status}"
+            return self.last_notice
+        if row.status == "skipped":
+            row.status = "queued"
+            row.last_event = "restored to queue"
+        elif row.status in _SKIP_TO_SKIPPED:
+            row.status = "skipped"
+            row.last_event = "skipped by operator"
+        else:
+            return None
+        save_queue(self.desk_dir, queue)
+        self.last_notice = None
+        return None
+
     def _chosen_ids(self, queue: QueueFile, row_ids: list[str] | None) -> list[str]:
         if row_ids is None:
-            return [
-                row.id
-                for row in queue.rows
-                if row.kind == "orchestrator" and row.status == "queued"
-            ]
+            chosen, _notice = _start_all_decision(queue)
+            return chosen
         wanted = set(row_ids)
         return [
             row.id
@@ -653,8 +779,11 @@ class DeskSession:
         if cycles is None:
             cycles = _cycles_to_spawn(row, self._task_reader)
         if cycles <= 0:
-            self._finish_without_run(queue, row)
-            return None
+            if _objective_open_for_tag(self.project_root, row.tag):
+                cycles = 1
+            else:
+                self._finish_without_run(queue, row)
+                return None
         done = _count_status(_task_statuses(self._task_reader, row.tag), "done")
         run_id = generate_run_id()
         spawned = self._spawn_from_argv(row, _run_argv(self.project_root, row, cycles), run_id=run_id)
@@ -663,6 +792,7 @@ class DeskSession:
         row.run_id = spawned
         row.status = "running"
         row.done_at_start = done
+        row.last_spawn_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         if announce and not row.last_event.startswith("PRD changed"):
             row.last_event = f"run started; {cycles} cycles"
         return spawned
@@ -682,6 +812,8 @@ class DeskSession:
         nxt.status = "setup"
         nxt.last_event = "setup started"
         nxt.restarts_used = 0
+        nxt.restart_done_seen = None
+        self._restart_timing.pop(nxt.id, None)
 
     def _spawn_from_argv(
         self,
@@ -709,12 +841,19 @@ class DeskSession:
         queue = load_queue(self.desk_dir)
         changed = False
         for run_id, proc in list(self._runs.items()):
-            if proc.poll() is None:
+            exit_code = proc.poll()
+            if exit_code is None:
                 continue
             self._runs.pop(run_id, None)
             self._lock_watches.discard(run_id)
             result = _read_desk_run_result(self.desk_dir, run_id, self._log)
-            queue = self._apply_finished(queue, run_id, result)
+            if result is None:
+                self._log.warning(
+                    "run %s exited without result (exit_code=%s)",
+                    run_id,
+                    _format_exit_code(exit_code),
+                )
+            queue = self._apply_finished(queue, run_id, result, exit_code=exit_code)
             changed = True
         for run_id in list(self._lock_watches):
             if run_id in self._runs:
@@ -735,17 +874,18 @@ class DeskSession:
         queue: QueueFile,
         run_id: str,
         result: dict[str, Any] | None,
+        *,
+        exit_code: int | None = None,
     ) -> QueueFile:
         host_pressure = isinstance(result, dict) and result.get("outcome") == "host_pressure"
 
-        def spawn_setup(row: Row) -> None:
+        def spawn_setup(row: Row) -> SetupOutcome:
             if checkout_busy(self.desk_dir):
-                row._defer_advance = True  # type: ignore[attr-defined]
                 row.last_event = "waiting for checkout"
                 self._waiting.append(
                     PendingAction("advance", run_id, finished_row_id="")
                 )
-                return
+                return SetupOutcome("deferred", "waiting for checkout")
             self._had_tasks[row.id] = self._tag_has_tasks(row.tag)
             try:
                 proc = self._popen(
@@ -757,25 +897,26 @@ class DeskSession:
                     **detached_console_popen_kwargs(),
                 )
             except OSError as exc:
-                row._setup_failed = True  # type: ignore[attr-defined]
-                row._setup_error = f"setup failed ({exc})"  # type: ignore[attr-defined]
-                return
+                return SetupOutcome("failed", f"setup failed ({exc})")
             code = self._wait_setup(row.id, proc)
             if code is None or self._row_status(row.id) == "stopped":
-                row._defer_advance = True  # type: ignore[attr-defined]
                 row.last_event = "stopped during setup"
-                return
+                return SetupOutcome("deferred", "stopped during setup")
             if code != 0:
-                row._setup_failed = True  # type: ignore[attr-defined]
-                row._setup_error = f"setup failed ({code})"  # type: ignore[attr-defined]
-                return
+                return SetupOutcome("failed", f"setup failed ({code})")
             self._note_prd_hash(row)
+            return SetupOutcome("ok")
 
         def spawn_run(target: Row | ManualRun, cycles: int) -> str | None:
             if isinstance(target, Row):
                 return self._spawn_run_for_row(queue, target, cycles, announce=False)
             argv = replace_argv_for_restart(list(target.argv), cycles)
-            return self._spawn_from_argv(target, argv)
+            spawned = self._spawn_from_argv(target, argv)
+            if spawned is not None:
+                target.last_spawn_at = (
+                    datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                )
+            return spawned
 
         updated = apply_outcome(
             self.desk_dir,
@@ -785,9 +926,12 @@ class DeskSession:
             self._task_reader,
             spawn_setup,
             spawn_run,
+            exit_code=exit_code,
         )
-        requests = list(getattr(updated, "restart_requests", []) or [])
-        updated.restart_requests = []  # type: ignore[attr-defined]
+        raw_requests = getattr(updated, "restart_requests", None)
+        requests = list(raw_requests) if isinstance(raw_requests, list) else []
+        if isinstance(raw_requests, list):
+            raw_requests.clear()
         for item in requests:
             if isinstance(item, dict) and isinstance(item.get("run_id"), str):
                 self._waiting.append(
@@ -795,6 +939,8 @@ class DeskSession:
                         "restart",
                         item["run_id"],
                         host_pressure=host_pressure,
+                        result=result,  # type: ignore[arg-type]
+                        exit_code=exit_code,
                     )
                 )
         return updated
@@ -804,15 +950,20 @@ class DeskSession:
             return
         queue = load_queue(self.desk_dir)
 
-        def spawn_restart(target: Row | ManualRun, argv: list[str]) -> str | None:
-            return self._spawn_from_argv(target, argv)
+        def spawn_restart(
+            target: Row | ManualRun,
+            argv: list[str],
+            *,
+            run_id: str | None = None,
+        ) -> str | None:
+            return self._spawn_from_argv(target, argv, run_id=run_id)
 
-        def spawn_setup(row: Row) -> None:
+        def spawn_setup(row: Row) -> SetupOutcome:
             self._had_tasks[row.id] = self._tag_has_tasks(row.tag)
             code = self._blocking_setup(row)
             if code != 0:
-                row._setup_failed = True  # type: ignore[attr-defined]
-                row._setup_error = f"setup failed ({code})"  # type: ignore[attr-defined]
+                return SetupOutcome("failed", f"setup failed ({code})")
+            return SetupOutcome("ok")
 
         def spawn_pipeline(target: Row | ManualRun, cycles: int) -> str | None:
             if not isinstance(target, Row):
@@ -830,6 +981,7 @@ class DeskSession:
             checkout_busy_fn=lambda _desk_dir: checkout_busy(self.desk_dir),
             spawn_setup_child=spawn_setup,
             spawn_pipeline_run=spawn_pipeline,
+            restart_timing=self._restart_timing,
         )
 
     def _blocking_setup(self, row: Row) -> int:

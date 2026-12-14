@@ -456,14 +456,18 @@ def test_failed_clean_main_agent_is_closed_and_does_not_raise(tmp_path: Path) ->
     _recover_dirty_main_checkout(
         SimpleNamespace(
             project_root=tmp_path,
+            cycles=10,
             budget=BudgetConfig(update_timeout_minutes=20),
         ),
         task_ids=(5, 6),
         paths=("src/dirt.py",),
-        model_router=SimpleNamespace(route=lambda _task_id: SimpleNamespace(model="composer")),
+        model_router=SimpleNamespace(
+            route=lambda _task_id, min_tier=None: SimpleNamespace(model="composer")
+        ),
         make_session=lambda **_kwargs: session,
         log=SimpleNamespace(
-            log_warning=lambda message, **_kwargs: warnings.append(message)
+            log_warning=lambda message, **_kwargs: warnings.append(message),
+            begin_clean_main_dashboard=lambda *_args, **_kwargs: None,
         ),
         cycle_number=4,
     )
@@ -1099,6 +1103,150 @@ def test_worktree_changelog_edit_parks_with_breach(tmp_path: Path) -> None:
     by_id = {item.task_id: item for item in outcomes}
     assert not by_id[1].ready_to_land
     assert by_id[2].ready_to_land
+
+
+def test_worktree_handover_edit_is_reverted_and_does_not_park(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import (
+        PARALLEL_PHASE_READY_TO_LAND,
+        load_parallel_record,
+        run_parallel_worktree_batch,
+    )
+
+    _git_init(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    (tmp_path / "update-handover-prompt.md").write_text("update body\n", encoding="utf-8")
+    _git_commit_all(tmp_path)
+    tasks = [_task(1, ["src/a.py"], status="in-progress")]
+    save_tag_tasks(tmp_path / ".cyclopsctl" / "tasks" / "tasks.json", tasks, tag="master")
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    worktree = parallel_worktree_path(tmp_path, 1)
+    (worktree / "src" / "a.py").write_text("changed\n", encoding="utf-8")
+    (worktree / "update-handover-prompt.md").write_text("agent rewrote handover\n", encoding="utf-8")
+    (worktree / "update-handover-prompt.md.bak").write_text("backup\n", encoding="utf-8")
+    verify_calls: list[int] = []
+
+    def run_command(command, *, project_root, log_path, env, **_kwargs):
+        verify_calls.append(int(Path(project_root).name))
+        return _passing_result(Path(log_path))
+
+    run_parallel_worktree_batch(
+        project_root=tmp_path,
+        tag="master",
+        task_ids=(1,),
+        cycle_number=1,
+        command="python -m pytest",
+        on_failure="continue",
+        start_agent=lambda task_id, _path: _ScriptedAgent(task_id),
+        run_command=run_command,
+        task_paths_for=lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"],
+        max_fix_attempts=0,
+    )
+
+    assert verify_calls == [1]
+    assert (worktree / "update-handover-prompt.md").read_text(encoding="utf-8") == "update body\n"
+    assert not (worktree / "update-handover-prompt.md.bak").exists()
+    record = load_parallel_record(tmp_path, "master", 1)
+    assert record is not None
+    assert record["phase"] == PARALLEL_PHASE_READY_TO_LAND
+
+
+def test_parked_handover_breach_resumes_into_verification(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import (
+        load_parallel_record,
+        resume_parallel_record,
+        write_parallel_record_phase,
+    )
+
+    _git_init(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    (tmp_path / "update-handover-prompt.md").write_text("update body\n", encoding="utf-8")
+    _git_commit_all(tmp_path)
+    save_tag_tasks(
+        tmp_path / ".cyclopsctl" / "tasks" / "tasks.json",
+        [_task(1, ["src/a.py"], status="in-progress")],
+        tag="master",
+    )
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    worktree = parallel_worktree_path(tmp_path, 1)
+    (worktree / "src" / "a.py").write_text("changed\n", encoding="utf-8")
+    (worktree / "update-handover-prompt.md").write_text("agent rewrote handover\n", encoding="utf-8")
+    (worktree / "update-handover-prompt.md.bak").write_text("backup\n", encoding="utf-8")
+    write_parallel_record_phase(
+        tmp_path,
+        tag="master",
+        task_id=1,
+        phase="parked",
+        worktree_path=worktree,
+        extra={
+            "reason": "breach",
+            "breachPaths": ["update-handover-prompt.md", "update-handover-prompt.md.bak"],
+        },
+    )
+    waited: list[int] = []
+
+    class _Agent:
+        def wait(self) -> None:
+            waited.append(1)
+
+        def cancel(self) -> None:
+            return None
+
+        def run_verify_fix(self, _prompt: str) -> None:
+            return None
+
+    def run_command(command, *, project_root, log_path, env, **_kwargs):
+        return _passing_result(Path(log_path))
+
+    kind = resume_parallel_record(
+        tmp_path,
+        tag="master",
+        task_id=1,
+        status="in-progress",
+        start_agent=lambda _task_id, _path: _Agent(),
+        update_fn=lambda _task_id, _prompt: None,
+        task_paths_for=lambda _task_id: ["src/a.py"],
+        update_body="update body\n",
+        command="python -m pytest",
+        on_failure="continue",
+        verification_due=True,
+        run_command=run_command,
+    )
+
+    assert kind == "verify"
+    assert waited == []
+    assert (tmp_path / "src" / "a.py").read_text(encoding="utf-8") == "changed\n"
+    assert get_task_by_id(tmp_path, "1", tag="master").task.status == "done"
+    assert load_parallel_record(tmp_path, "master", 1) is None
+
+
+def test_release_parallel_record_deletes_only_the_record(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import (
+        load_parallel_record,
+        release_parallel_record,
+        write_parallel_record_phase,
+    )
+
+    _git_init(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    _git_commit_all(tmp_path)
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    worktree = parallel_worktree_path(tmp_path, 1)
+    write_parallel_record_phase(
+        tmp_path,
+        tag="master",
+        task_id=1,
+        phase="parked",
+        worktree_path=worktree,
+        extra={"reason": "breach", "breachPaths": ["update-handover-prompt.md"]},
+    )
+
+    assert release_parallel_record(tmp_path, "master", 1) is True
+    assert load_parallel_record(tmp_path, "master", 1) is None
+    assert worktree.is_dir()
+    assert release_parallel_record(tmp_path, "master", 1) is False
 
 
 def test_worktree_diff_within_paths_is_not_a_breach(tmp_path: Path) -> None:
@@ -1775,3 +1923,486 @@ def test_missing_worktree_deletes_the_record_and_uses_main(tmp_path: Path) -> No
     assert mains == [tmp_path]
     assert load_parallel_record(tmp_path, "master", 1) is None
     assert not parallel_record_path(tmp_path, "master", 1).exists()
+
+
+def _seed_implementing_record(tmp_path: Path, task_id: int, *, phase: str) -> Path:
+    worktree = parallel_worktree_path(tmp_path, task_id)
+    (worktree / "src").mkdir(parents=True, exist_ok=True)
+    record = parallel_record_path(tmp_path, "master", task_id)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(
+        json.dumps(
+            {
+                "worktreePath": worktree.resolve().as_posix(),
+                "taskId": task_id,
+                "phase": phase,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return worktree
+
+
+def test_phase_hook_emits_implementing_before_wait_then_verify(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import (
+        PARALLEL_PHASE_IMPLEMENTING,
+        run_parallel_worktree_batch,
+    )
+
+    _seed_implementing_record(tmp_path, 1, phase=PARALLEL_PHASE_IMPLEMENTING)
+    events: list[tuple[str, str, str]] = []
+    waited = {"done": False}
+
+    class _Agent(_ScriptedAgent):
+        def wait(self) -> None:
+            super().wait()
+            waited["done"] = True
+
+    def on_phase(task_id: str, phase: str, detail: str) -> None:
+        events.append((task_id, phase, detail, waited["done"]))
+
+    run_parallel_worktree_batch(
+        project_root=tmp_path,
+        tag="master",
+        task_ids=(1,),
+        cycle_number=4,
+        command="python -m pytest",
+        on_failure="continue",
+        start_agent=lambda task_id, _path: _Agent(task_id),
+        run_command=lambda command, *, project_root, log_path, env, **_kwargs: _passing_result(
+            Path(log_path)
+        ),
+        on_phase=on_phase,
+    )
+
+    assert events[0][:3] == ("1", "implementing", "")
+    assert events[0][3] is False
+    phases = [event[1] for event in events]
+    assert phases.index("implementing") < phases.index("waiting to verify")
+    assert phases.index("waiting to verify") < phases.index("verifying")
+    assert events[phases.index("waiting to verify")][3] is True
+    verifying = next(event for event in events if event[1] == "verifying")
+    assert verifying[2] == "verify-task-1-cycle-4.log"
+    assert events[-1][:3] == ("1", "ready-to-land", "")
+    assert "update" not in phases
+
+
+def test_ready_to_land_member_does_not_emit_implementing(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import (
+        PARALLEL_PHASE_READY_TO_LAND,
+        run_parallel_worktree_batch,
+    )
+
+    _seed_implementing_record(tmp_path, 1, phase=PARALLEL_PHASE_READY_TO_LAND)
+    events: list[tuple[str, str, str]] = []
+
+    def start_agent(task_id: int, _path: Path) -> _ScriptedAgent:
+        raise AssertionError(f"agent started for {task_id}")
+
+    run_parallel_worktree_batch(
+        project_root=tmp_path,
+        tag="master",
+        task_ids=(1,),
+        cycle_number=1,
+        command="python -m pytest",
+        on_failure="continue",
+        start_agent=start_agent,
+        run_command=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("verified")),
+        on_phase=lambda task_id, phase, detail: events.append((task_id, phase, detail)),
+    )
+
+    assert events == [("1", "ready-to-land", "")]
+
+
+def test_parked_breach_emits_breach_and_path(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import run_parallel_worktree_batch
+
+    _git_init(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    (tmp_path / "CHANGELOG.md").write_text("log\n", encoding="utf-8")
+    _git_commit_all(tmp_path)
+    save_tag_tasks(
+        tmp_path / ".cyclopsctl" / "tasks" / "tasks.json",
+        [
+            _task(1, ["src/a.py"], status="in-progress"),
+            _task(2, ["src/b.py"], status="in-progress"),
+        ],
+        tag="master",
+    )
+    (tmp_path / "src" / "b.py").write_text("b\n", encoding="utf-8")
+    _git_commit_all(tmp_path, "paths")
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    worktree = parallel_worktree_path(tmp_path, 1)
+    (worktree / "CHANGELOG.md").write_text("breach\n", encoding="utf-8")
+    events: list[tuple[str, str, str]] = []
+
+    run_parallel_worktree_batch(
+        project_root=tmp_path,
+        tag="master",
+        task_ids=(1, 2),
+        cycle_number=2,
+        command="python -m pytest",
+        on_failure="continue",
+        start_agent=lambda task_id, _path: _ScriptedAgent(task_id),
+        run_command=lambda command, *, project_root, log_path, env, **_kwargs: _passing_result(
+            Path(log_path)
+        ),
+        task_paths_for=lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"],
+        on_phase=lambda task_id, phase, detail: events.append((task_id, phase, detail)),
+    )
+
+    task_one = [event for event in events if event[0] == "1"]
+    assert ("1", "parked", "breach\nCHANGELOG.md") in task_one
+    assert "implementing" in [event[1] for event in task_one]
+    assert "verifying" not in [event[1] for event in task_one]
+
+
+def test_failed_suite_continue_emits_verify_failed(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import run_parallel_worktree_batch
+
+    _seed_implementing_record(tmp_path, 3, phase="implementing")
+    events: list[tuple[str, str, str]] = []
+    fixes: list[str] = []
+
+    class _Agent(_ScriptedAgent):
+        def run_verify_fix(self, prompt: str) -> None:
+            fixes.append(prompt)
+            super().run_verify_fix(prompt)
+
+    run_parallel_worktree_batch(
+        project_root=tmp_path,
+        tag="master",
+        task_ids=(3,),
+        cycle_number=5,
+        command="python -m pytest",
+        on_failure="continue",
+        start_agent=lambda task_id, _path: _Agent(task_id),
+        run_command=lambda command, *, project_root, log_path, env, **_kwargs: _failing_result(
+            Path(log_path)
+        ),
+        max_fix_attempts=1,
+        on_phase=lambda task_id, phase, detail: events.append((task_id, phase, detail)),
+    )
+
+    phases = [event[1] for event in events]
+    assert "verify-fix" in phases
+    assert phases.index("verifying") < phases.index("verify-fix")
+    assert events[-1] == ("3", "ready-to-land", "verify-failed")
+    assert fixes
+
+
+def test_land_conflict_emits_parked_and_not_update(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import PARALLEL_PHASE_PARKED, land_ready_worktrees
+
+    _prepare_two_task_repo(tmp_path)
+    tasks = [
+        _task(1, ["src/a.py"], status="in-progress"),
+        _task(2, ["src/b.py"], status="in-progress"),
+    ]
+    save_tag_tasks(tmp_path / ".cyclopsctl" / "tasks" / "tasks.json", tasks, tag="master")
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    (tmp_path / "src" / "a.py").write_text("main-edit\n", encoding="utf-8")
+    _git_commit_all(tmp_path, "main moves a")
+    worktree = parallel_worktree_path(tmp_path, 1)
+    (worktree / "src" / "a.py").write_text("worktree-edit\n", encoding="utf-8")
+    _mark_ready(tmp_path, 1)
+    events: list[tuple[str, str, str]] = []
+
+    land_ready_worktrees(
+        tmp_path,
+        tag="master",
+        task_ids=(1,),
+        task_paths_for=lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"],
+        on_phase=lambda task_id, phase, detail: events.append((task_id, phase, detail)),
+    )
+
+    assert events == [("1", PARALLEL_PHASE_PARKED, "conflict\nsrc/a.py")]
+    assert "update" not in [event[1] for event in events]
+
+
+def test_finish_landing_phases_update_then_done(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import finish_landed_tasks, land_ready_worktrees
+
+    _prepare_two_task_repo(tmp_path)
+    tasks = [
+        _task(1, ["src/a.py"], status="in-progress"),
+        _task(2, ["src/b.py"], status="in-progress"),
+    ]
+    save_tag_tasks(tmp_path / ".cyclopsctl" / "tasks" / "tasks.json", tasks, tag="master")
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    (parallel_worktree_path(tmp_path, 1) / "src" / "a.py").write_text("landed-a\n", encoding="utf-8")
+    _mark_ready(tmp_path, 1)
+    paths = lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"]
+    land_ready_worktrees(tmp_path, tag="master", task_ids=(1,), task_paths_for=paths)
+    events: list[tuple[str, str, str]] = []
+
+    finish_landed_tasks(
+        tmp_path,
+        tag="master",
+        task_ids=(1,),
+        update_body="update body\n",
+        update_fn=lambda _task_id, _prompt: None,
+        task_paths_for=paths,
+        on_phase=lambda task_id, phase, detail: events.append((task_id, phase, detail)),
+    )
+
+    assert events == [("1", "update", ""), ("1", "done", "")]
+
+
+def test_finish_skip_commit_emits_done_not_committing(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import finish_landed_tasks, land_ready_worktrees
+    from cyclopsctl.parallel_schedule import write_parallel_record_phase
+
+    _prepare_two_task_repo(tmp_path)
+    tasks = [
+        _task(1, ["src/a.py"], status="in-progress"),
+        _task(2, ["src/b.py"], status="in-progress"),
+    ]
+    save_tag_tasks(tmp_path / ".cyclopsctl" / "tasks" / "tasks.json", tasks, tag="master")
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    (parallel_worktree_path(tmp_path, 1) / "src" / "a.py").write_text("red-a\n", encoding="utf-8")
+    write_parallel_record_phase(
+        tmp_path,
+        tag="master",
+        task_id=1,
+        phase="ready-to-land",
+        worktree_path=parallel_worktree_path(tmp_path, 1),
+        extra={"skipCommit": True},
+    )
+    paths = lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"]
+    land_ready_worktrees(tmp_path, tag="master", task_ids=(1,), task_paths_for=paths)
+    events: list[tuple[str, str, str]] = []
+
+    finish_landed_tasks(
+        tmp_path,
+        tag="master",
+        task_ids=(1,),
+        update_body="update body\n",
+        update_fn=lambda _task_id, _prompt: None,
+        task_paths_for=paths,
+        on_phase=lambda task_id, phase, detail: events.append((task_id, phase, detail)),
+    )
+
+    assert events == [("1", "update", ""), ("1", "done", "not committing")]
+
+
+def test_finish_raises_update_failed_then_next_member_updates(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import ParallelBatchIncompleteError, finish_landed_tasks, land_ready_worktrees
+
+    _prepare_two_task_repo(tmp_path)
+    tasks = [
+        _task(1, ["src/a.py"], status="in-progress"),
+        _task(2, ["src/b.py"], status="in-progress"),
+    ]
+    save_tag_tasks(tmp_path / ".cyclopsctl" / "tasks" / "tasks.json", tasks, tag="master")
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    (parallel_worktree_path(tmp_path, 1) / "src" / "a.py").write_text("landed-a\n", encoding="utf-8")
+    (parallel_worktree_path(tmp_path, 2) / "src" / "b.py").write_text("landed-b\n", encoding="utf-8")
+    _mark_ready(tmp_path, 1)
+    _mark_ready(tmp_path, 2)
+    paths = lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"]
+    land_ready_worktrees(tmp_path, tag="master", task_ids=(1, 2), task_paths_for=paths)
+    events: list[tuple[str, str, str]] = []
+
+    def update_fn(task_id: int, _prompt: str) -> None:
+        if task_id == 1:
+            raise RuntimeError("update blew up")
+
+    with pytest.raises(ParallelBatchIncompleteError) as raised:
+        finish_landed_tasks(
+            tmp_path,
+            tag="master",
+            task_ids=(1, 2),
+            update_body="update body\n",
+            update_fn=update_fn,
+            task_paths_for=paths,
+            on_phase=lambda task_id, phase, detail: events.append((task_id, phase, detail)),
+        )
+
+    assert raised.value.failed == (1,)
+    assert events == [
+        ("1", "update", ""),
+        ("1", "update", "failed"),
+        ("2", "update", ""),
+        ("2", "done", ""),
+    ]
+
+
+def test_clean_land_without_on_phase_matches_prior_behavior(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import land_ready_worktrees, load_parallel_record
+
+    _prepare_two_task_repo(tmp_path)
+    _save_resume_task(tmp_path)
+    ensure_parallel_worktrees_for_batch(tmp_path, (1, 2), tag="master")
+    worktree = parallel_worktree_path(tmp_path, 1)
+    (worktree / "src" / "a.py").write_text("landed-a\n", encoding="utf-8")
+    _mark_ready(tmp_path, 1)
+
+    land_ready_worktrees(
+        tmp_path,
+        tag="master",
+        task_ids=(1,),
+        task_paths_for=lambda task_id: ["src/a.py"] if task_id == 1 else ["src/b.py"],
+    )
+
+    assert (tmp_path / "src" / "a.py").read_text(encoding="utf-8") == "landed-a\n"
+    record = load_parallel_record(tmp_path, "master", 1)
+    assert record is not None
+    assert record["phase"] == "ready-to-land"
+
+
+def _write_topic(root: Path, topic_id: str, paths: str, body: str) -> None:
+    folder = root / "ai-context" / "topics"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{topic_id}.md").write_text(
+        "\n".join(
+            [
+                "---",
+                f"id: {topic_id}",
+                f"description: topic {topic_id}",
+                f"paths: {paths}",
+                "tags: parallel",
+                "---",
+                body,
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+
+class _FakePromptAgent:
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+        self.setting_sources: list[str] | None = None
+
+    def receive(self, prompt: str, *, attach_ai_context: bool, setting_sources: list[str]) -> None:
+        assert attach_ai_context is True
+        assert setting_sources == []
+        self.setting_sources = setting_sources
+        self.prompts.append(prompt)
+
+
+def test_parallel_members_attach_only_their_own_topics(tmp_path: Path) -> None:
+    from cyclopsctl.parallel_schedule import (
+        compose_parallel_main_update_prompt,
+        run_loop_setting_sources,
+    )
+    from cyclopsctl.tasks.store import TaskStore
+
+    _git_init(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("a\n", encoding="utf-8")
+    (tmp_path / "src" / "b.py").write_text("b\n", encoding="utf-8")
+    _git_commit_all(tmp_path)
+    on_disk = "# Task ID: 1\n\nANCHOR_HANDOVER\n"
+    (tmp_path / "current-handover-prompt.md").write_text(on_disk, encoding="utf-8")
+    (tmp_path / "ai-context.md").write_text("# AI Context\nrules\n", encoding="utf-8")
+    _write_topic(tmp_path, "member-a", "src/a.py", "UNIQUE_BODY_A")
+    _write_topic(tmp_path, "member-b", "src/b.py", "UNIQUE_BODY_B")
+    tasks = [
+        {
+            "id": 1,
+            "title": "anchor task",
+            "description": "anchor desc",
+            "details": "anchor details",
+            "testStrategy": "pytest tests/test_a.py",
+            "status": "in-progress",
+            "dependencies": [],
+            "priority": "high",
+            "paths": ["src/a.py"],
+        },
+        {
+            "id": 2,
+            "title": "partner task",
+            "description": "partner desc",
+            "details": "partner details",
+            "testStrategy": "pytest tests/test_b.py",
+            "status": "in-progress",
+            "dependencies": [],
+            "priority": "high",
+            "paths": ["src/b.py"],
+        },
+    ]
+    save_tag_tasks(tmp_path / ".cyclopsctl" / "tasks" / "tasks.json", tasks, tag="master")
+    budget = HandoverTestBudget(test_timeout_minutes=15)
+    ai_context = tmp_path / "ai-context.md"
+    worktree_one = parallel_worktree_path(tmp_path, 1)
+    worktree_two = parallel_worktree_path(tmp_path, 2)
+    worktree_one.mkdir(parents=True)
+    worktree_two.mkdir(parents=True)
+
+    anchor_prompt, _ = compose_parallel_worktree_implementation_prompt(
+        main_project_root=tmp_path,
+        worktree_root=worktree_one,
+        task_id=1,
+        ai_context_path=ai_context,
+        tag="master",
+        test_budget=budget,
+    )
+    partner_prompt, _ = compose_parallel_worktree_implementation_prompt(
+        main_project_root=tmp_path,
+        worktree_root=worktree_two,
+        task_id=2,
+        ai_context_path=ai_context,
+        tag="master",
+        test_budget=budget,
+    )
+
+    member_a = _FakePromptAgent()
+    member_b = _FakePromptAgent()
+    sources = run_loop_setting_sources()
+    member_a.receive(anchor_prompt, attach_ai_context=True, setting_sources=sources)
+    member_b.receive(partner_prompt, attach_ai_context=True, setting_sources=sources)
+
+    assert member_a.prompts[0].count("UNIQUE_BODY_A") == 1
+    assert "UNIQUE_BODY_B" not in member_a.prompts[0]
+    assert "member-a" in member_a.prompts[0]
+    assert "member-b" not in member_a.prompts[0]
+    assert "## Attached topics" in member_a.prompts[0]
+
+    assert member_b.prompts[0].count("UNIQUE_BODY_B") == 1
+    assert "UNIQUE_BODY_A" not in member_b.prompts[0]
+    assert "member-b" in member_b.prompts[0]
+    assert "member-a" not in member_b.prompts[0]
+
+    stored = {task["id"]: task.get("topics") for task in TaskStore(tmp_path).load_tag_tasks("master")}
+    assert stored[1] == ["member-a"]
+    assert stored[2] == ["member-b"]
+    assert (tmp_path / "current-handover-prompt.md").read_text(encoding="utf-8") == on_disk
+
+    seen: list[tuple[int, bool]] = []
+
+    def _compose(update_body: str, **kwargs):
+        seen.append((kwargs["task_id"], kwargs["attach_ai_context"]))
+        return compose_parallel_main_update_prompt(update_body, **kwargs)
+
+    updater = _FakePromptAgent()
+
+    def update_fn(task_id: int, prompt: str) -> None:
+        updater.receive(prompt, attach_ai_context=True, setting_sources=sources)
+
+    _mark_ready(tmp_path, 1)
+    with patch(
+        "cyclopsctl.parallel_schedule.compose_parallel_main_update_prompt",
+        side_effect=_compose,
+    ):
+        from cyclopsctl.parallel_schedule import finish_landed_tasks
+
+        finish_landed_tasks(
+            tmp_path,
+            tag="master",
+            task_ids=(1,),
+            update_body="# Update\n\nbookkeeping\n",
+            update_fn=update_fn,
+            task_paths_for=lambda _task_id: ["src/a.py"],
+            commit_per_task=False,
+        )
+
+    assert seen == [(1, True)]
+    assert len(updater.prompts) == 1
+    assert updater.prompts[0].count("UNIQUE_BODY_A") == 1
+    assert "UNIQUE_BODY_B" not in updater.prompts[0]
+    assert "member-a" in updater.prompts[0]
+    assert "## Topics for this task" in updater.prompts[0]

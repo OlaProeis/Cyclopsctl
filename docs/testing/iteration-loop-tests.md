@@ -1,6 +1,6 @@
 # Iteration loop tests
 
-`tests/test_iteration_loop.py` covers `advance_iteration` rule order with injected measure, plan, restore, and diffstat fakes, then `run_cycles` with `_FakeAgent` from `tests/test_loop.py`. Maps to `docs/prd-iteration.md` loop acceptance and complements `docs/tasks/iteration-advance.md` and `docs/tasks/iteration-cycle-hook.md`.
+`tests/test_iteration_loop.py` covers `advance_iteration` rule order with injected measure, plan, restore, and diffstat fakes, then `run_cycles` with `_FakeAgent` from `tests/test_loop.py`. Maps to `docs/archive/prd-iteration.md` loop acceptance and complements `docs/tasks/iteration-advance.md` and `docs/tasks/iteration-cycle-hook.md`.
 
 Run: `python -m pytest tests/test_iteration_loop.py -q`.
 
@@ -31,3 +31,7 @@ Run: `python -m pytest tests/test_iteration_loop.py -q`.
 | A waiting phase gate and a held cloud task do not measure | `test_phase_hold_and_cloud_hold_do_not_measure` |
 | A finished objective writes `# Task ID: 0` with status, reason, and winning score | `test_finished_iteration_writes_task_id_zero` |
 | A stopped objective through `run_cycles` does not promote, measure, or create an agent, and does not write Task ID 0 | `test_stopped_objective_does_not_promote_through_run_cycles` |
+| Ten scaffold tasks with `--cycles 10` and a pending objective measure and plan | `test_scaffold_budget_matching_queue_measures_and_plans` |
+| A shorter budget than the scaffold does not measure | `test_partial_scaffold_budget_does_not_measure` |
+| A promotion after the scaffold budget is implemented | `test_attempt_after_scaffold_budget_is_implemented` |
+| Iteration on, scaffold done, and no objective file raises `ConfigError` | `test_missing_objective_after_scaffold_raises` |

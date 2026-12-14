@@ -48,8 +48,8 @@ At the start of `run_cycles`, `history.resolve_startup` decides cycle-1 prompt s
 
 | Condition | Cycle 1 implementation prompt |
 |-----------|-------------------------------|
-| Usable `current-handover-prompt.md` (file exists with `# Task ID:`) | `current_handover` |
-| Handover missing or no Task ID marker | `first_prompt` (greenfield bootstrap only) |
+| Usable `current-handover-prompt.md` (file exists with `# Task ID: <n>`) or idle queue (`# Task ID: 0` when `tasks.json` already has tasks, via `handover_is_idle_queue`) | `current_handover` |
+| Handover missing or no Task ID marker (or `# Task ID: 0` with no tasks in `tasks.json`) | `first_prompt` (greenfield bootstrap only) |
 | `--fresh` | `first_prompt` (history ignored; use only when intentionally re-bootstrapping) |
 
 Run history affects **resume warnings** only—it no longer selects the cycle-1 prompt. If a handover file is ready, cycle 1 always uses it unless `--fresh` forces bootstrap.

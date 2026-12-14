@@ -146,6 +146,38 @@ def test_handover_ready_rejects_task_id_zero(project_root: Path):
     assert handover_ready_for_implementation(handover) is False
 
 
+def test_resolve_startup_task_id_zero_with_tasks_skips_first_prompt(project_root: Path):
+    from cyclopsctl.history import handover_is_idle_queue
+
+    tasks = project_root / ".cyclopsctl" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / "tasks.json").write_text(
+        json.dumps({"master": {"tasks": [{"id": 1, "title": "Done", "status": "done"}]}}),
+        encoding="utf-8",
+    )
+    handover = project_root / "current-handover-prompt.md"
+    handover.write_text("# Task ID: 0\n\nQueue complete.\n", encoding="utf-8")
+
+    assert handover_is_idle_queue(project_root, handover) is True
+    resolution = resolve_startup(
+        project_root=project_root,
+        handover_path=handover,
+        history_path=_history_path(project_root),
+    )
+    assert resolution.use_first_prompt_for_cycle_one is False
+
+
+def test_resolve_startup_task_id_zero_without_tasks_uses_first_prompt(project_root: Path):
+    handover = project_root / "current-handover-prompt.md"
+    handover.write_text("# Task ID: 0\n\nPlaceholder.\n", encoding="utf-8")
+    resolution = resolve_startup(
+        project_root=project_root,
+        handover_path=handover,
+        history_path=_history_path(project_root),
+    )
+    assert resolution.use_first_prompt_for_cycle_one is True
+
+
 def test_resolve_startup_uses_first_prompt_when_handover_missing(project_root: Path):
     path = _history_path(project_root)
     handover = project_root / "current-handover-prompt.md"

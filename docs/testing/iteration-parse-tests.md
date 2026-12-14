@@ -1,6 +1,6 @@
 # Iteration parse tests
 
-`tests/test_iteration_parse.py` locks iteration-aware PRD parse behavior without the Cursor API: fake `create_agent` / `send_fn` responses, temp project roots, and direct calls to `validate_parse_objective` / `interpret_parse_response`. Maps to `docs/prd-iteration.md` parse acceptance and complements `docs/tasks/parse-prd-objective-validation.md` and `docs/tasks/parse-prd-objective-persist.md`.
+`tests/test_iteration_parse.py` locks iteration-aware PRD parse behavior without the Cursor API: fake `create_agent` / `send_fn` responses, temp project roots, and direct calls to `validate_parse_objective` / `interpret_parse_response`. Maps to `docs/archive/prd-iteration.md` parse acceptance and complements `docs/tasks/parse-prd-objective-validation.md` and `docs/tasks/parse-prd-objective-persist.md`.
 
 ## Helpers
 
@@ -17,7 +17,7 @@
 |-------------|--------|
 | Iteration off forbids `objective` | `test_iteration_off_rejects_objective_key` |
 | Iteration on needs non-empty `tasks` and an `objective` object | `test_empty_tasks_invalid_when_iteration_on`, `test_iteration_on_requires_objective_object` |
-| Field rules (`measure`, `check`, `target`, ints, `deadline`, unknown keys) | `test_objective_field_constraints` |
+| Field rules (`measure`, `check`, `target`, ints, `screen`, `confirmRuns`, `minDelta`, `maxCost`, research path/timeout/`pivotAfter`/`domain`, `deadline`, unknown keys) | `test_objective_field_constraints` |
 | Task `attempt` rejected at parse time | `test_task_attempt_rejected_at_parse_time` |
 
 ## Repair then no write
@@ -29,6 +29,7 @@
 | Invalid `direction` | `test_invalid_objective_repairs_once_then_fails` |
 | Empty `measure` | `test_empty_measure_repairs_once_then_writes_nothing` |
 | `target: null` | `test_null_target_repairs_once_then_writes_nothing` |
+| `screen` / numeric fields `null` | `test_null_screen_repairs_once_then_writes_nothing` |
 
 ## Persist and rollback
 
@@ -40,6 +41,11 @@
 | Replace with iteration off deletes objective file | `test_persist_replace_no_iterate_deletes_objective` |
 | Omitted `maxFailures` uses `[iteration] max_failures` only | `test_persist_omitted_max_failures_uses_iteration_config_default` |
 | Omitted limits use full `[iteration]` section | `test_persist_iteration_defaults_from_config_when_all_omitted` |
+| Stated `screen`, `confirmRuns`, `minDelta`, and `maxCost` persist | `test_valid_screen_confirm_runs_min_delta_max_cost_persist` |
+| Omitted `confirmRuns`, `minDelta`, and `maxCost` inherit `[iteration]` | `test_omitted_confirm_min_delta_max_cost_inherit_iteration_config` |
+| Stated research keys persist | `test_valid_research_objective_keys_persist` |
+| Omitted research keys inherit `[iteration]` | `test_omitted_research_keys_inherit_iteration_config` |
+| Null research keys repair once and write nothing | `test_null_research_keys_repair_once_then_write_nothing` |
 
 ## Command
 

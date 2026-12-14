@@ -19,7 +19,7 @@ from cyclopsctl.cli import main
 
 
 def test_package_version():
-    assert cyclopsctl.__version__ == "0.1.12"
+    assert cyclopsctl.__version__ == "0.2.0"
 
 
 def test_all_modules_importable():

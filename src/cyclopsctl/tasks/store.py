@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 from cyclopsctl.state import write_atomic
 from cyclopsctl.tasks.backend import TaskBackendKind
@@ -131,14 +132,24 @@ def resolve_complexity_report_path(
     return (project_root / NATIVE_COMPLEXITY_REPORT_REL).resolve()
 
 
-def tag_has_unscored_tasks(tasks: list[dict[str, Any]]) -> bool:
-    """True when any non-done task lacks a backfilled ``complexity`` score."""
+_TIER_CLASSIFIED = frozenset({"low", "medium", "high"})
+
+
+def _task_is_tier_classified(task: dict[str, Any]) -> bool:
+    tier = task.get("modelTier")
+    if isinstance(tier, str) and tier.strip().lower() in _TIER_CLASSIFIED:
+        return True
+    return task.get("complexity") is not None
+
+
+def tag_has_unscored_tasks(tasks: Iterable[dict[str, Any]]) -> bool:
+    """True when any non-done task lacks tier or legacy complexity classification."""
     for task in tasks:
         if not isinstance(task, dict):
             continue
         if str(task.get("status", "")).strip() == "done":
             continue
-        if task.get("complexity") is None:
+        if not _task_is_tier_classified(task):
             return True
     return False
 
@@ -246,6 +257,60 @@ def validate_stored_task_paths(
             )
 
 
+def validate_stored_task_topics(
+    raw: Any,
+    *,
+    task_id: int | str,
+) -> None:
+    """Reject invalid ``topics`` values on a persisted task record."""
+    if not isinstance(raw, list):
+        raise TaskStoreValidationError(f"task {task_id} topics must be a list")
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, str):
+            raise TaskStoreValidationError(
+                f"task {task_id} topics[{index}] must be a string"
+            )
+
+
+def assign_task_topics(
+    project_root: Path,
+    task_id: int | str,
+    topics: list[str],
+    *,
+    tag: str | None = None,
+) -> bool:
+    """Persist ``topics`` on one task. Return False when that task is absent."""
+    validate_stored_task_topics(topics, task_id=task_id)
+    store = TaskStore(project_root)
+    active = tag or store.current_tag()
+    try:
+        tasks = store.load_tag_tasks(active)
+    except TaskStoreError:
+        return False
+    found = False
+    for task in tasks:
+        if str(task.get("id")) == str(task_id):
+            task["topics"] = list(topics)
+            found = True
+            break
+    if not found:
+        return False
+    store.save_tag_tasks(tasks, tag=active)
+    return True
+
+
+def strip_llm_authored_task_fields(task: dict[str, Any]) -> dict[str, Any]:
+    """Drop fields only cyclopsctl may write after parse/replan model output."""
+    sanitized = dict(task)
+    sanitized.pop("topics", None)
+    return sanitized
+
+
+def construct_task_from_llm_response(task: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a single task dict from parse/replan JSON before persistence."""
+    return strip_llm_authored_task_fields(task)
+
+
 def optional_task_attempt_from_raw(
     raw: Any,
     *,
@@ -298,6 +363,8 @@ def validate_stored_task_optional_fields(
             )
     if "paths" in task:
         validate_stored_task_paths(task.get("paths"), task_id=label)
+    if "topics" in task:
+        validate_stored_task_topics(task.get("topics"), task_id=label)
     if project_root is not None:
         from cyclopsctl.tasks.cloud_fields import apply_cloud_fields_in_place
 
@@ -459,6 +526,148 @@ def save_complexity_report(path: Path, data: dict[str, Any]) -> None:
     if not isinstance(data, dict):
         raise TaskStoreValidationError("complexity report must be a JSON object")
     _write_json_file(path, data)
+
+
+def _merge_complexity_rows_into_tasks(
+    existing_tasks: list[dict[str, Any]],
+    report_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Apply complexity report row fields onto matching task records."""
+    by_task_id: dict[int, dict[str, Any]] = {}
+    for row in report_rows:
+        if not isinstance(row, dict):
+            continue
+        task_id = _complexity_task_id(row.get("taskId"))
+        if task_id is not None:
+            by_task_id[task_id] = row
+
+    updated: list[dict[str, Any]] = []
+    for task in existing_tasks:
+        copy = dict(task)
+        if not isinstance(task, dict):
+            updated.append(copy)
+            continue
+        task_id = _complexity_task_id(copy.get("id"))
+        if task_id is None or task_id not in by_task_id:
+            updated.append(copy)
+            continue
+        row = by_task_id[task_id]
+        if "modelTier" in row:
+            copy["modelTier"] = row["modelTier"]
+        if row.get("oversized") is True:
+            copy["oversized"] = True
+        else:
+            copy.pop("oversized", None)
+        if "complexityScore" in row:
+            copy["complexity"] = row["complexityScore"]
+        updated.append(copy)
+    return updated
+
+
+@overload
+def merge_complexity_rows(
+    project_root: Path,
+    tag: str,
+    rows: list[dict[str, Any]],
+) -> None: ...
+
+
+@overload
+def merge_complexity_rows(
+    existing_tasks: list[dict[str, Any]],
+    report_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]: ...
+
+
+def merge_complexity_rows(
+    first: Path | list[dict[str, Any]],
+    second: str | list[dict[str, Any]],
+    rows: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Merge complexity rows into tasks, or persist rows into the tag report."""
+    if isinstance(first, Path):
+        if not isinstance(second, str) or rows is None:
+            raise TypeError(
+                "merge_complexity_rows(project_root, tag, rows) requires "
+                "a tag string and a rows list"
+            )
+        _persist_complexity_rows(first, second, rows)
+        return None
+    if not isinstance(first, list) or not isinstance(second, list):
+        raise TypeError(
+            "merge_complexity_rows(tasks, report_rows) requires two lists"
+        )
+    return _merge_complexity_rows_into_tasks(first, second)
+
+
+def _persist_complexity_rows(
+    project_root: Path,
+    tag: str,
+    rows: list[dict[str, Any]],
+) -> None:
+    """Merge ``rows`` into the per-tag complexity report and the global mirror.
+
+    Each row uses the replan ``add`` shape: ``taskId``, ``taskTitle``,
+    ``complexityScore``, and ``reasoning``. Rows for other tasks are kept.
+    A later row for the same ``taskId`` replaces the earlier one.
+    """
+    if not rows:
+        return
+    store = TaskStore(project_root)
+    per_tag = store.tag_complexity_report_path(tag)
+    if per_tag.is_file():
+        report = load_complexity_report(per_tag)
+    else:
+        global_path = store.complexity_report_path()
+        if global_path.is_file():
+            report = load_complexity_report(global_path)
+        else:
+            report = {
+                "meta": {
+                    "generatedAt": datetime.now(timezone.utc).isoformat(),
+                    "tasksAnalyzed": 0,
+                    "usedResearch": False,
+                },
+                "complexityAnalysis": [],
+            }
+    items = report.get("complexityAnalysis")
+    if not isinstance(items, list):
+        items = []
+    by_task: dict[int, dict[str, Any]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        task_id = _complexity_task_id(item.get("taskId"))
+        if task_id is not None:
+            by_task[task_id] = item
+    for row in rows:
+        task_id = _complexity_task_id(row.get("taskId"))
+        if task_id is None:
+            raise TaskStoreValidationError(
+                f"complexity row taskId must be an integer: {row.get('taskId')!r}"
+            )
+        by_task[task_id] = row
+    merged = [by_task[key] for key in sorted(by_task)]
+    meta = report.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+    meta = dict(meta)
+    meta["tasksAnalyzed"] = len(merged)
+    meta.setdefault("generatedAt", datetime.now(timezone.utc).isoformat())
+    meta.setdefault("usedResearch", False)
+    updated = {"meta": meta, "complexityAnalysis": merged}
+    save_complexity_report(per_tag, updated)
+    save_complexity_report(store.complexity_report_path(), updated)
+
+
+def _complexity_task_id(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
 
 
 @dataclass

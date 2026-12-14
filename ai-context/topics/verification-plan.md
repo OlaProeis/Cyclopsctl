@@ -1,7 +1,7 @@
 ---
 id: verification-plan
-description: Targeted, full, and skip verification command resolution
-paths: src/cyclopsctl/verification.py, tests/test_verification_tiers.py
+description: Verification plan tiers
+paths: src/cyclopsctl/verification.py
 tags: verification
 ---
 

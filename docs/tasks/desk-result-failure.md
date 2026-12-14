@@ -1,6 +1,8 @@
 # Desk result failure class and fingerprint
 
-When desk integration is on, `run_with_result` in `desk_run.py` writes `.cyclopsctl/desk/results/<run-id>.json` once. Failures add `failure_class` and `failure_fingerprint`. An orchestrator-internal exception also records the crash-bundle filename. Restart decisions that read these fields are a later desk change. Outcome mapping itself stays in `map_run_command_result` (`docs/tasks/desk-run.md`).
+When desk integration is on, `run_with_result` in `desk_run.py` writes `.cyclopsctl/desk/results/<run-id>.json` once. Failures add `failure_class` and `failure_fingerprint`. An orchestrator-internal exception also records the crash-bundle filename. Restart decisions that consume these fields live in `desk.py` (`docs/tasks/desk-restart.md`). Outcome mapping itself stays in `map_run_command_result` (`docs/tasks/desk-run.md`).
+
+Because `cli._execute_loaded_run` catches most errors and returns an exit code rather than letting them escape, `cli._dispatch_loaded_run` passes a stdlib-only `RunOutcomeReport` instance into both `_execute_loaded_run` and `run_with_result(outcome_report=...)`. Every CLI exit path records the underlying `exception`, `reason`, active `task_id`, `cycles_finished`, and any already-written `internal_error_bundle` on that report so `run_with_result` classifies the true error and reports accurate cycle progress.
 
 ## Fields
 
@@ -31,7 +33,7 @@ Present only when at least one of class, fingerprint, or bundle name is non-empt
 
 ## Internal error bundle
 
-When the class is `orchestrator_internal`, `run_with_result` calls `write_internal_error_bundle` (`docs/runtime/internal-error-bundle.md`) with the project root taken from `desk_dir` (`.cyclopsctl/desk` → parent of `.cyclopsctl`). `tag` and `task_id` are the values passed into `run_with_result`.
+When the class is `orchestrator_internal`, `_failure_fields` reuses `existing_bundle` (from `RunOutcomeReport.internal_error_bundle` when `cli._exit_orchestrator_internal` already wrote the crash bundle) rather than creating a duplicate file. Otherwise `run_with_result` calls `write_internal_error_bundle` (`docs/runtime/internal-error-bundle.md`) with the project root taken from `desk_dir` (`.cyclopsctl/desk` → parent of `.cyclopsctl`). `tag` and `task_id` are the values passed into `run_with_result`.
 
 On success the result `reason` becomes:
 

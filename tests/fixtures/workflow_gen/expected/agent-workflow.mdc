@@ -22,26 +22,14 @@ When working from `current-handover-prompt.md`:
 When `update-handover-prompt.md` is provided (same session, after implementation):
 
 - Follow every step in `update-handover-prompt.md`.
+- Update docs and `docs/index.md`; edit `ai-context/topics/<id>.md` when the handover says to; append durable facts with `cyclopsctl memory add` (not in `ai-context.md`).
 - Append one `CHANGELOG.md` entry for the completed task. Update `README.md` only when the task changes user-facing behavior or information that belongs in the README; leave it unchanged for bug fixes and internal work.
+- **Do not** run `cyclopsctl tasks set-status` or `git commit` — cyclopsctl marks the task done and commits when enabled.
 - **Do not** run any test or build command; the update phase is bookkeeping only.
-- Use **`cyclopsctl tasks` CLI only** for task queue operations.
+- Use **`cyclopsctl tasks` CLI only** for task-queue operations you still need.
 - Use `--project-root` from the handover `## Environment` section (or `{ROOT}` when shown in generated templates).
 
-### Update-phase task commands
-
-Mark the completed task done:
-
-```bash
-cyclopsctl tasks set-status --id=<current-task-id> --status=done --project-root <project-root>
-```
-
 Do not pick the next task or rewrite `current-handover-prompt.md`. Cyclopsctl writes that file from `cyclopsctl tasks next` after the update phase.
-
-Append durable facts when the task taught something worth keeping:
-
-```bash
-cyclopsctl memory add --text "<durable fact>" --tag <area> --task-id <current-task-id> --project-root <project-root>
-```
 
 ## Handover files
 
@@ -49,4 +37,4 @@ cyclopsctl memory add --text "<durable fact>" --tag <area> --task-id <current-ta
 |------|----------------|------|
 | `current-handover-prompt.md` | Cyclopsctl | After the update phase, from `tasks next` |
 | `update-handover-prompt.md` | Human / template only | Never edited by agents |
-| `ai-context.md` | Update-phase agent only | Only when architecture/conventions change (additive); durable facts go to `cyclopsctl memory add` (`.cyclopsctl/memory/facts.jsonl`), not here |
+| `ai-context.md` | Cyclopsctl / rare agent | Topic index and frozen rules; routine updates go to docs, topics, and facts |

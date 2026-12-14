@@ -102,6 +102,7 @@ def _seed_tasks(root: Path, *, calibrate_status: str = "pending") -> None:
                 "status": "done",
                 "dependencies": [],
                 "phase": "orient",
+                "modelTier": "low",
             },
             {
                 "id": 2,
@@ -109,6 +110,7 @@ def _seed_tasks(root: Path, *, calibrate_status: str = "pending") -> None:
                 "status": calibrate_status,
                 "dependencies": [],
                 "phase": "calibrate",
+                "modelTier": "low",
             },
         ],
         tag="master",

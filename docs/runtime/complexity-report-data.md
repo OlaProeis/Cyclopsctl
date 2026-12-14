@@ -47,4 +47,4 @@ python -m pytest tests/test_routing.py -k "complexity_report or parse_complexity
 
 - Canonical tiers: `docs/runtime/model-tier.md`
 - Score bands and `ModelRouter`: `docs/runtime/model-routing.md`
-- Phase goals: `docs/prd-model-tier-routing.md`
+- Phase goals: `docs/archive/prd-model-tier-routing.md`

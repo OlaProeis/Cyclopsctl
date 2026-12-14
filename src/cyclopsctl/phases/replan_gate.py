@@ -251,6 +251,7 @@ def _one_attempt(
         captured["run"] = run
         return run
 
+    reply = ""
     try:
         result = send_and_wait(
             agent,
@@ -261,6 +262,11 @@ def _one_attempt(
             budget=budget,
             stop_requested=stop_requested,
         )
+        # Read before close. GetRunConversation fails after CloseAgent, and
+        # Run.result is only the last assistant segment.
+        reply = joined_assistant_text(captured.get("run")).strip()
+        if not reply:
+            reply = (result.result or "").strip()
     except AgentRunError as exc:
         if exc.interrupted:
             cancel_run(captured.get("run"))
@@ -278,11 +284,6 @@ def _one_attempt(
         close = getattr(agent, "close", None)
         if callable(close):
             close()
-
-    run = captured.get("run")
-    reply = joined_assistant_text(run).strip()
-    if not reply:
-        reply = (result.result or "").strip()
     try:
         applied = apply_replan_patch(
             project_root,

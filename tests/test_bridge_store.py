@@ -11,6 +11,7 @@ from cyclopsctl import bridge_store
 from cyclopsctl.bridge_store import (
     configure_bridge_state_root,
     is_backend_rejection_code,
+    is_provider_content_refusal_code,
     lookup_run_error_code,
 )
 
@@ -106,6 +107,27 @@ def test_lookup_never_writes_to_the_store(tmp_path: Path):
 )
 def test_is_backend_rejection_code(code: str | None, expected: bool):
     assert is_backend_rejection_code(code) is expected
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (
+            "Unauthorized request. The provider refused to serve this request based on the content",
+            True,
+        ),
+        ("content policy", True),
+        ("blocked by safety", True),
+        ("CONTENT FILTER triggered", True),
+        (AUTH_ERROR, False),
+        ("Connection stalled", False),
+        ("[internal] Stream closed with error code NGHTTP2_INTERNAL_ERROR", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_is_provider_content_refusal_code(code: str | None, expected: bool):
+    assert is_provider_content_refusal_code(code) is expected
 
 
 def test_state_root_is_configured_from_bridge_discovery(monkeypatch, tmp_path: Path):

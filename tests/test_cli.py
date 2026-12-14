@@ -347,16 +347,90 @@ def test_dispatch_bare_argv_requires_tty(
     assert "requires a terminal" in capsys.readouterr().err
 
 
+def _patch_bare_desk_start(monkeypatch: pytest.MonkeyPatch, ran: list[Path]) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("cyclopsctl.tasks.lock.try_lock", lambda *_a, **_k: True)
+    monkeypatch.setattr("cyclopsctl.tasks.lock.release_lock", lambda *_a, **_k: None)
+    monkeypatch.setattr("cyclopsctl.cli.ide_terminal_name", lambda: None)
+
+    def _run_desk(root: Path, **_kwargs: object) -> int:
+        ran.append(root)
+        return 0
+
+    monkeypatch.setattr("cyclopsctl.desk.run_desk", _run_desk)
+
+
 def test_dispatch_bare_argv_uninitialized_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    prompts: list[str] = []
+
+    def _input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return ""
+
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", _input)
+    monkeypatch.setattr(
+        "cyclopsctl.desk.run_desk",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("desk")),
+    )
     assert _dispatch_bare_argv_desk([]) == 1
     err = capsys.readouterr().err
-    assert "cyclopsctl init" in err
+    assert "Desk not started." in err
+    assert prompts and "initialize this folder" in prompts[0]
+    assert not (tmp_path / "cyclopsctl.toml").exists()
+
+
+def test_dispatch_bare_argv_new_folder_yes_initializes_and_starts_desk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "prd.md").write_text("# Demo\n", encoding="utf-8")
+    queue = tmp_path / ".cyclopsctl" / "desk" / "queue.json"
+    queue.parent.mkdir(parents=True)
+    original = '{"rows":[{"id":"row-1"}]}\n'
+    queue.write_text(original, encoding="utf-8")
+    prompts: list[str] = []
+
+    def _input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return "y"
+
+    ran: list[Path] = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", _input)
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    _patch_bare_desk_start(monkeypatch, ran)
+
+    assert _dispatch_bare_argv_desk([]) == 0
+    assert len(prompts) == 1
+    assert ran == [tmp_path.resolve()]
+    assert (tmp_path / "cyclopsctl.toml").is_file()
+    assert not (tmp_path / ".cyclopsctl" / "tasks").exists()
+    assert queue.read_text(encoding="utf-8") == original
+    assert "Initialized:" in capsys.readouterr().err
+
+
+def test_dispatch_bare_argv_empty_queue_starts_desk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "cyclopsctl.toml").write_text("cycles = 1\n", encoding="utf-8")
+
+    def _input(prompt: str = "") -> str:
+        raise AssertionError(prompt)
+
+    ran: list[Path] = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("builtins.input", _input)
+    _patch_bare_desk_start(monkeypatch, ran)
+
+    assert _dispatch_bare_argv_desk([]) == 0
+    assert ran == [tmp_path.resolve()]
 
 
 def test_dispatch_bare_argv_desk_already_running(
@@ -441,3 +515,90 @@ def test_main_bare_argv_skips_launch_on_windows(
     monkeypatch.setattr("cyclopsctl.cli._main", lambda _argv: (_ for _ in ()).throw(AssertionError("launch")))
     monkeypatch.setattr("cyclopsctl.cli._pause_before_exit", lambda _code: None)
     assert main([]) == 0
+
+
+def _minimal_run_config_dict(project_root: Path, **extra: object) -> dict[str, object]:
+    (project_root / "current-handover-prompt.md").write_text("# Task ID: 1\n", encoding="utf-8")
+    (project_root / "update-handover-prompt.md").write_text("# Update\n", encoding="utf-8")
+    (project_root / "ai-context.md").write_text("# Context\n", encoding="utf-8")
+    global_report = project_root / ".cyclopsctl" / "reports" / "complexity-report.json"
+    if not global_report.is_file():
+        global_report.parent.mkdir(parents=True, exist_ok=True)
+        global_report.write_text('{"complexityAnalysis": []}\n', encoding="utf-8")
+    base: dict[str, object] = {
+        "project_root": project_root,
+        "cycles": 1,
+        "current_handover": project_root / "current-handover-prompt.md",
+        "update_handover": project_root / "update-handover-prompt.md",
+        "ai_context": project_root / "ai-context.md",
+    }
+    base.update(extra)
+    return base
+
+
+def test_validate_complexity_at_startup_refuses_unscored_tasks(tmp_path: Path) -> None:
+    from cyclopsctl.cli import _validate_complexity_at_startup
+    from cyclopsctl.config import ConfigError, build_run_config
+    from cyclopsctl.tasks.store import TaskStore
+
+    store = TaskStore(tmp_path)
+    store.save_tag_tasks(
+        [{"id": 1, "title": "Unscored", "status": "pending", "dependencies": []}],
+        tag="master",
+        merge=False,
+    )
+    store.set_current_tag("master")
+    config = build_run_config(_minimal_run_config_dict(tmp_path))
+
+    with pytest.raises(ConfigError, match="has 1 unscored task"):
+        _validate_complexity_at_startup(config)
+
+
+def test_validate_complexity_at_startup_hydrates_from_task_model_tier(tmp_path: Path) -> None:
+    from cyclopsctl.cli import _validate_complexity_at_startup
+    from cyclopsctl.config import build_run_config
+    from cyclopsctl.tasks.store import TaskStore, tag_complexity_report_path
+
+    store = TaskStore(tmp_path)
+    store.save_tag_tasks(
+        [
+            {
+                "id": 1,
+                "title": "Tiered task",
+                "status": "pending",
+                "dependencies": [],
+                "modelTier": "high",
+                "tierReason": "Tricky concurrency",
+            }
+        ],
+        tag="master",
+        merge=False,
+    )
+    store.set_current_tag("master")
+    config = build_run_config(_minimal_run_config_dict(tmp_path))
+
+    updated = _validate_complexity_at_startup(config)
+    per_tag = tag_complexity_report_path(tmp_path, "master")
+    assert per_tag.is_file()
+    assert updated.complexity_report == per_tag
+
+
+def test_validate_complexity_at_startup_refuses_corrupt_report(tmp_path: Path) -> None:
+    from cyclopsctl.cli import _validate_complexity_at_startup
+    from cyclopsctl.config import ConfigError, build_run_config
+    from cyclopsctl.tasks.store import TaskStore
+
+    store = TaskStore(tmp_path)
+    store.save_tag_tasks(
+        [{"id": 1, "title": "Scored", "status": "pending", "dependencies": [], "modelTier": "low"}],
+        tag="master",
+        merge=False,
+    )
+    store.set_current_tag("master")
+    report = store.tag_complexity_report_path("master")
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("{not valid json", encoding="utf-8")
+
+    config = build_run_config(_minimal_run_config_dict(tmp_path, complexity_report=report))
+    with pytest.raises(ConfigError, match="invalid JSON"):
+        _validate_complexity_at_startup(config)

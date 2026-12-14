@@ -1,6 +1,6 @@
 # Iteration operator CLI
 
-Operator visibility and control for scored-loop tags (`docs/prd-iteration.md`). No `CURSOR_API_KEY` required for these subcommands.
+Operator visibility and control for scored-loop tags (`docs/archive/prd-iteration.md`). No `CURSOR_API_KEY` required for these subcommands.
 
 ## Commands
 
@@ -27,6 +27,23 @@ Missing objective for the tag: exit **1**, stderr `No iteration objective for ta
 ### Plain status output
 
 `format_iterate_status_plain` prints measure, direction, status, reason, measurement count, `max_attempts` / plateau / `max_failures` caps, plateau and failure streaks (`plateau_streak`, `failure_streak` in `iteration_objectives.py`), winning score from `best`, and **Winning ref** when `git rev-parse --verify refs/cyclopsctl/best/<tag>` succeeds in the project root (`best_ref` in `iteration_tree.py`).
+
+When non-default or set on the objective, it also appends (after streaks, before winning score):
+
+| Line | When shown |
+|------|------------|
+| `Screen: …` | `objective.screen is not None` |
+| `Confirm runs: …` | `confirm_runs > 1` |
+| `Min delta: …` | `min_delta > 0` |
+| `Total cost: …` | any measurement has `cost`, or `max_cost` is set (`total_cost` in `iteration_objectives.py`) |
+| `Max cost: …` | `max_cost is not None` |
+| `Domain: …` | `objective.domain != "default"` |
+| `Protected paths: <n> pattern(s)` | `protected_paths` non-empty |
+| `Preserve paths: <n> pattern(s)` | `preserve_paths` non-empty |
+| `Pivot after: …` | `pivot_after is not None` |
+| `Latest validity: invalid (…)` | latest `ok=True` measurement has `valid=False` — failed constraint names are keys in `constraints` mapped to `false`, sorted, comma-separated |
+
+Legacy objectives with default `confirm_runs`, `min_delta`, `domain`, empty path lists, no `pivot_after`, and no invalid successful measurements omit these lines.
 
 ### JSON status output
 

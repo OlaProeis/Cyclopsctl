@@ -46,4 +46,4 @@ Parallel clean-main mocks should accept `route(..., min_tier=None)` because `_re
 - Tier helpers: `docs/runtime/model-tier.md`
 - `min_tier` routing: `docs/runtime/tier-aware-routing.md`
 - Config flag: `docs/setup/tier-routing-config.md`
-- PRD: `docs/prd-model-tier-routing.md`
+- PRD: `docs/archive/prd-model-tier-routing.md`

@@ -108,5 +108,5 @@ Later factory phases (for example the desk worker) share this lock so only one p
 
 - `docs/cli/factory-cli.md` — argv, lazy import, tests
 - `docs/setup/factory-config.md` — `load_listen_config` and defaults
-- `docs/prd-factory-01-listener.md` — phase PRD
+- `docs/archive/prd-factory-01-listener.md` — phase PRD
 - `docs/tasks/factory-listen.md` — `listen_once`, `take_listener_lock`, `listen_loop`

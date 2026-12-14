@@ -1,6 +1,6 @@
 # Iteration measure tests
 
-`tests/test_iteration_measure.py` locks check/measure runners, stdout parsing, strict-improvement `best` updates, and stop rules without live subprocesses or git. Maps to `docs/prd-iteration.md` measure acceptance and complements `docs/tasks/iteration-measure.md`, `docs/tasks/iteration-measure-parse.md`, `docs/tasks/iteration-measure-best.md`, and `docs/tasks/iteration-stop-rules.md`.
+`tests/test_iteration_measure.py` locks check/measure runners, stdout parsing, strict-improvement `best` updates, and stop rules without live subprocesses or git. Maps to `docs/archive/prd-iteration.md` measure acceptance and complements `docs/tasks/iteration-measure.md`, `docs/tasks/iteration-measure-parse.md`, `docs/tasks/iteration-measure-best.md`, and `docs/tasks/iteration-stop-rules.md`.
 
 Run: `python -m pytest tests/test_iteration_measure.py -q`.
 

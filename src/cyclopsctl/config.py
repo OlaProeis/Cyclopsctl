@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import re
 import sys
@@ -83,6 +84,7 @@ class MemoryConfig:
     # follow-up asking for 1-3 durable facts (or NONE).
     nudge: bool = True
     nudge_min_complexity: int = DEFAULT_MEMORY_NUDGE_MIN_COMPLEXITY
+    nudge_min_tier: str = "medium"
     # Record runtime observations (budget breaches, drops, fallbacks) as facts.
     auto_runtime_facts: bool = True
     # Allowlisted ai-context.md body size; doctor warns above this (text still sent).
@@ -125,6 +127,7 @@ def parse_memory_config(
     allowed = {
         "nudge",
         "nudge_min_complexity",
+        "nudge_min_tier",
         "auto_runtime_facts",
         "policy_max_chars",
         "topic_max_chars",
@@ -167,6 +170,20 @@ def parse_memory_config(
         if not 1 <= nudge_min_complexity <= 10:
             raise ConfigError(
                 f"memory.nudge_min_complexity must be between 1 and 10 (got: {nudge_min_complexity})"
+            )
+
+    nudge_min_tier_raw = _pick_key("nudge_min_tier")
+    if nudge_min_tier_raw is None:
+        nudge_min_tier = defaults.nudge_min_tier
+    else:
+        if not isinstance(nudge_min_tier_raw, str):
+            raise ConfigError(
+                f"memory.nudge_min_tier must be low, medium, or high (got: {nudge_min_tier_raw!r})"
+            )
+        nudge_min_tier = nudge_min_tier_raw.strip().lower()
+        if nudge_min_tier not in {"low", "medium", "high"}:
+            raise ConfigError(
+                f"memory.nudge_min_tier must be low, medium, or high (got: {nudge_min_tier_raw!r})"
             )
 
     def _parse_memory_int_at_least_one(field: str, raw: Any, default: int) -> int:
@@ -222,6 +239,7 @@ def parse_memory_config(
     return MemoryConfig(
         nudge=nudge,
         nudge_min_complexity=nudge_min_complexity,
+        nudge_min_tier=nudge_min_tier,
         auto_runtime_facts=auto_runtime_facts,
         policy_max_chars=policy_max_chars,
         topic_max_chars=topic_max_chars,
@@ -229,6 +247,382 @@ def parse_memory_config(
         topics_max_chars=topics_max_chars,
         review=review,
         review_timeout_seconds=review_timeout_seconds,
+    )
+
+
+_RECOVERY_KEYS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "loop_threshold",
+        "max_attempts_per_incident",
+        "max_attempts_per_run",
+        "max_total_attempts_factor",
+        "model",
+        "timeout_seconds",
+    }
+)
+
+
+@dataclass(frozen=True)
+class RecoveryConfig:
+    """Bounded diagnostic/repair agent settings from ``[recovery]`` in cyclopsctl.toml."""
+
+    enabled: bool = True
+    loop_threshold: int = 3
+    max_attempts_per_incident: int = 2
+    max_attempts_per_run: int = 6
+    max_total_attempts_factor: int = 4
+    model: str = ""
+    timeout_seconds: int = 900
+
+
+def _parse_recovery_strict_bool(key: str, raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    raise ConfigError(f"recovery.{key} must be a boolean (got: {raw!r})")
+
+
+def _parse_recovery_model(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ConfigError(f"recovery.model must be a string (got: {raw!r})")
+    return raw.strip()
+
+
+def _parse_recovery_int_in_range(
+    key: str,
+    raw: Any,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError(f"recovery.{key} must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"recovery.{key} must be an integer between {minimum} and {maximum} (got: {raw!r})"
+        ) from exc
+    if not minimum <= value <= maximum:
+        raise ConfigError(
+            f"recovery.{key} must be between {minimum} and {maximum} (got: {value})"
+        )
+    return value
+
+
+def _parse_recovery_timeout(raw: Any, *, default: int) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError("recovery.timeout_seconds must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"recovery.timeout_seconds must be an integer >= 30 (got: {raw!r})"
+        ) from exc
+    if value < 30:
+        raise ConfigError(
+            f"recovery.timeout_seconds must be at least 30 (got: {value})"
+        )
+    return value
+
+
+def parse_recovery_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> RecoveryConfig:
+    """Parse ``[recovery]`` from TOML. CLI overrides are reserved for a later task."""
+    del cli
+    section_raw = file_cfg.get("recovery")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("recovery section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    unknown = sorted(set(section) - _RECOVERY_KEYS)
+    if unknown:
+        raise ConfigError(
+            "unknown recovery key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(_RECOVERY_KEYS))
+        )
+
+    defaults = RecoveryConfig()
+    enabled_raw = section.get("enabled")
+    enabled = (
+        defaults.enabled
+        if enabled_raw is None
+        else _parse_recovery_strict_bool("enabled", enabled_raw)
+    )
+    loop_threshold = _parse_recovery_int_in_range(
+        "loop_threshold",
+        section.get("loop_threshold"),
+        default=defaults.loop_threshold,
+        minimum=1,
+        maximum=10,
+    )
+    max_attempts_per_incident = _parse_recovery_int_in_range(
+        "max_attempts_per_incident",
+        section.get("max_attempts_per_incident"),
+        default=defaults.max_attempts_per_incident,
+        minimum=1,
+        maximum=5,
+    )
+    max_attempts_per_run = _parse_recovery_int_in_range(
+        "max_attempts_per_run",
+        section.get("max_attempts_per_run"),
+        default=defaults.max_attempts_per_run,
+        minimum=1,
+        maximum=20,
+    )
+    max_total_attempts_factor = _parse_recovery_int_in_range(
+        "max_total_attempts_factor",
+        section.get("max_total_attempts_factor"),
+        default=defaults.max_total_attempts_factor,
+        minimum=2,
+        maximum=20,
+    )
+    model_raw = section.get("model")
+    model = defaults.model if model_raw is None else _parse_recovery_model(model_raw)
+    timeout_seconds = _parse_recovery_timeout(
+        section.get("timeout_seconds"),
+        default=defaults.timeout_seconds,
+    )
+
+    return RecoveryConfig(
+        enabled=enabled,
+        loop_threshold=loop_threshold,
+        max_attempts_per_incident=max_attempts_per_incident,
+        max_attempts_per_run=max_attempts_per_run,
+        max_total_attempts_factor=max_total_attempts_factor,
+        model=model,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+_MAINTENANCE_KEYS = frozenset(
+    {
+        "enabled",
+        "max_runs_per_invocation",
+        "cooldown_tasks",
+        "persistent_red_threshold",
+        "slowdown_ratio",
+        "slowdown_min_delta_seconds",
+        "slowdown_consecutive",
+        "chronic_flake_count",
+        "model",
+        "timeout_seconds",
+    }
+)
+
+
+@dataclass(frozen=True)
+class MaintenanceConfig:
+    """Bounded run-health maintenance settings from ``[maintenance]`` in cyclopsctl.toml."""
+
+    enabled: bool = True
+    max_runs_per_invocation: int = 2
+    cooldown_tasks: int = 5
+    persistent_red_threshold: int = 2
+    slowdown_ratio: float = 2.0
+    slowdown_min_delta_seconds: int = 120
+    slowdown_consecutive: int = 2
+    chronic_flake_count: int = 3
+    model: str = ""
+    timeout_seconds: int = 900
+
+
+def _parse_maintenance_strict_bool(key: str, raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    raise ConfigError(f"maintenance.{key} must be a boolean (got: {raw!r})")
+
+
+def _parse_maintenance_model(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ConfigError(f"maintenance.model must be a string (got: {raw!r})")
+    return raw.strip()
+
+
+def _parse_maintenance_int_in_range(
+    key: str,
+    raw: Any,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError(f"maintenance.{key} must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"maintenance.{key} must be an integer between {minimum} and {maximum} (got: {raw!r})"
+        ) from exc
+    if not minimum <= value <= maximum:
+        raise ConfigError(
+            f"maintenance.{key} must be between {minimum} and {maximum} (got: {value})"
+        )
+    return value
+
+
+def _parse_maintenance_int_at_least(
+    key: str,
+    raw: Any,
+    *,
+    default: int,
+    minimum: int,
+) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError(f"maintenance.{key} must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"maintenance.{key} must be an integer >= {minimum} (got: {raw!r})"
+        ) from exc
+    if value < minimum:
+        raise ConfigError(
+            f"maintenance.{key} must be at least {minimum} (got: {value})"
+        )
+    return value
+
+
+def _parse_maintenance_timeout(raw: Any, *, default: int) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError("maintenance.timeout_seconds must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"maintenance.timeout_seconds must be an integer >= 30 (got: {raw!r})"
+        ) from exc
+    if value < 30:
+        raise ConfigError(
+            f"maintenance.timeout_seconds must be at least 30 (got: {value})"
+        )
+    return value
+
+
+def _parse_maintenance_slowdown_ratio(raw: Any, *, default: float) -> float:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError("maintenance.slowdown_ratio must be a float")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"maintenance.slowdown_ratio must be a float between 1.25 and 10.0 (got: {raw!r})"
+        ) from exc
+    if not math.isfinite(value):
+        raise ConfigError("maintenance.slowdown_ratio must be a finite float")
+    if not 1.25 <= value <= 10.0:
+        raise ConfigError(
+            f"maintenance.slowdown_ratio must be between 1.25 and 10.0 (got: {value})"
+        )
+    return value
+
+
+def parse_maintenance_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> MaintenanceConfig:
+    """Parse ``[maintenance]`` from TOML. CLI overrides are reserved for a later task."""
+    del cli
+    section_raw = file_cfg.get("maintenance")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("maintenance section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    unknown = sorted(set(section) - _MAINTENANCE_KEYS)
+    if unknown:
+        raise ConfigError(
+            "unknown maintenance key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(_MAINTENANCE_KEYS))
+        )
+
+    defaults = MaintenanceConfig()
+    enabled_raw = section.get("enabled")
+    enabled = (
+        defaults.enabled
+        if enabled_raw is None
+        else _parse_maintenance_strict_bool("enabled", enabled_raw)
+    )
+    max_runs_per_invocation = _parse_maintenance_int_in_range(
+        "max_runs_per_invocation",
+        section.get("max_runs_per_invocation"),
+        default=defaults.max_runs_per_invocation,
+        minimum=1,
+        maximum=10,
+    )
+    cooldown_tasks = _parse_maintenance_int_in_range(
+        "cooldown_tasks",
+        section.get("cooldown_tasks"),
+        default=defaults.cooldown_tasks,
+        minimum=0,
+        maximum=50,
+    )
+    persistent_red_threshold = _parse_maintenance_int_in_range(
+        "persistent_red_threshold",
+        section.get("persistent_red_threshold"),
+        default=defaults.persistent_red_threshold,
+        minimum=2,
+        maximum=10,
+    )
+    slowdown_ratio = _parse_maintenance_slowdown_ratio(
+        section.get("slowdown_ratio"),
+        default=defaults.slowdown_ratio,
+    )
+    slowdown_min_delta_seconds = _parse_maintenance_int_at_least(
+        "slowdown_min_delta_seconds",
+        section.get("slowdown_min_delta_seconds"),
+        default=defaults.slowdown_min_delta_seconds,
+        minimum=0,
+    )
+    slowdown_consecutive = _parse_maintenance_int_in_range(
+        "slowdown_consecutive",
+        section.get("slowdown_consecutive"),
+        default=defaults.slowdown_consecutive,
+        minimum=2,
+        maximum=10,
+    )
+    chronic_flake_count = _parse_maintenance_int_in_range(
+        "chronic_flake_count",
+        section.get("chronic_flake_count"),
+        default=defaults.chronic_flake_count,
+        minimum=2,
+        maximum=4,
+    )
+    model_raw = section.get("model")
+    model = defaults.model if model_raw is None else _parse_maintenance_model(model_raw)
+    timeout_seconds = _parse_maintenance_timeout(
+        section.get("timeout_seconds"),
+        default=defaults.timeout_seconds,
+    )
+
+    return MaintenanceConfig(
+        enabled=enabled,
+        max_runs_per_invocation=max_runs_per_invocation,
+        cooldown_tasks=cooldown_tasks,
+        persistent_red_threshold=persistent_red_threshold,
+        slowdown_ratio=slowdown_ratio,
+        slowdown_min_delta_seconds=slowdown_min_delta_seconds,
+        slowdown_consecutive=slowdown_consecutive,
+        chronic_flake_count=chronic_flake_count,
+        model=model,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -415,7 +809,16 @@ def parse_phases_run_config(
     )
 
 
-_DESK_KEYS: frozenset[str] = frozenset({"auto_start"})
+DEFAULT_DESK_RESTART_BACKOFF_SECONDS: tuple[int, ...] = (5, 15, 30)
+
+_DESK_KEYS: frozenset[str] = frozenset(
+    {
+        "auto_start",
+        "max_restarts_without_progress",
+        "restart_backoff_seconds",
+        "plain_on_native_crash",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -423,6 +826,72 @@ class DeskConfig:
     """Pipeline desk integration settings from ``[desk]`` in cyclopsctl.toml."""
 
     auto_start: bool = True
+    max_restarts_without_progress: int = 3
+    restart_backoff_seconds: tuple[int, ...] = DEFAULT_DESK_RESTART_BACKOFF_SECONDS
+    plain_on_native_crash: bool = True
+
+
+def _parse_desk_int_in_range(
+    key: str,
+    raw: Any,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError(f"desk.{key} must be an integer")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"desk.{key} must be an integer between {minimum} and {maximum} (got: {raw!r})"
+        ) from exc
+    if not minimum <= value <= maximum:
+        raise ConfigError(
+            f"desk.{key} must be between {minimum} and {maximum} (got: {value})"
+        )
+    return value
+
+
+def _parse_desk_restart_backoff_seconds(
+    raw: Any,
+    *,
+    default: tuple[int, ...],
+) -> tuple[int, ...]:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ConfigError("desk.restart_backoff_seconds must be a list of integers")
+    if isinstance(raw, (list, tuple)):
+        values = list(raw)
+    else:
+        raise ConfigError(
+            "desk.restart_backoff_seconds must be a list of integers "
+            f"(got: {raw!r})"
+        )
+    if not values:
+        raise ConfigError("desk.restart_backoff_seconds must be non-empty")
+    parsed: list[int] = []
+    for item in values:
+        if isinstance(item, bool):
+            raise ConfigError("desk.restart_backoff_seconds must be a list of integers")
+        try:
+            seconds = int(item)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                "desk.restart_backoff_seconds values must be integers 0-600 "
+                f"(got: {raw!r})"
+            ) from exc
+        if not 0 <= seconds <= 600:
+            raise ConfigError(
+                "desk.restart_backoff_seconds values must be between 0 and 600 "
+                f"(got: {seconds})"
+            )
+        parsed.append(seconds)
+    return tuple(parsed)
 
 
 def parse_desk_config(
@@ -453,10 +922,34 @@ def parse_desk_config(
         if auto_start_raw is None
         else _parse_strict_bool("desk.auto_start", auto_start_raw)
     )
-    return DeskConfig(auto_start=auto_start)
+    max_restarts_raw = _pick_key("max_restarts_without_progress")
+    max_restarts_without_progress = _parse_desk_int_in_range(
+        "max_restarts_without_progress",
+        max_restarts_raw,
+        default=defaults.max_restarts_without_progress,
+        minimum=1,
+        maximum=10,
+    )
+    backoff_raw = _pick_key("restart_backoff_seconds")
+    restart_backoff_seconds = _parse_desk_restart_backoff_seconds(
+        backoff_raw,
+        default=defaults.restart_backoff_seconds,
+    )
+    plain_raw = _pick_key("plain_on_native_crash")
+    plain_on_native_crash = (
+        defaults.plain_on_native_crash
+        if plain_raw is None
+        else _parse_strict_bool("desk.plain_on_native_crash", plain_raw)
+    )
+    return DeskConfig(
+        auto_start=auto_start,
+        max_restarts_without_progress=max_restarts_without_progress,
+        restart_backoff_seconds=restart_backoff_seconds,
+        plain_on_native_crash=plain_on_native_crash,
+    )
 
 
-_GIT_KEYS: frozenset[str] = frozenset({"commit_per_task"})
+_GIT_KEYS: frozenset[str] = frozenset({"commit_per_task", "require_clean_start"})
 
 
 @dataclass(frozen=True)
@@ -464,6 +957,7 @@ class GitConfig:
     """Per-task git automation from ``[git]`` in cyclopsctl.toml."""
 
     commit_per_task: bool = True
+    require_clean_start: bool = False
 
 
 def parse_git_config(
@@ -494,7 +988,16 @@ def parse_git_config(
         if commit_per_task_raw is None
         else _parse_strict_bool("git.commit_per_task", commit_per_task_raw)
     )
-    return GitConfig(commit_per_task=commit_per_task)
+    require_clean_start_raw = _pick_key("require_clean_start")
+    require_clean_start = (
+        defaults.require_clean_start
+        if require_clean_start_raw is None
+        else _parse_strict_bool("git.require_clean_start", require_clean_start_raw)
+    )
+    return GitConfig(
+        commit_per_task=commit_per_task,
+        require_clean_start=require_clean_start,
+    )
 
 
 _PARALLEL_KEYS: frozenset[str] = frozenset({"max_agents"})
@@ -545,6 +1048,115 @@ def parse_parallel_config(
                 f"(got: {max_agents})"
             )
     return ParallelConfig(max_agents=max_agents)
+
+
+_AUDIT_KEYS: frozenset[str] = frozenset(
+    {
+        "max_slices",
+        "files_per_slice",
+        "max_file_bytes",
+        "max_parallel",
+        "worker_timeout_seconds",
+        "merge_timeout_seconds",
+        "scanner_timeout_seconds",
+        "quote_max_lines",
+        "worker_model",
+        "merge_model",
+    }
+)
+
+_AUDIT_INT_FIELDS: tuple[str, ...] = (
+    "max_slices",
+    "files_per_slice",
+    "max_file_bytes",
+    "max_parallel",
+    "worker_timeout_seconds",
+    "merge_timeout_seconds",
+    "scanner_timeout_seconds",
+    "quote_max_lines",
+)
+
+
+@dataclass(frozen=True)
+class AuditConfig:
+    """Read-only audit command settings from ``[audit]`` in cyclopsctl.toml."""
+
+    max_slices: int = 6
+    files_per_slice: int = 15
+    max_file_bytes: int = 100_000
+    max_parallel: int = 1
+    worker_timeout_seconds: int = 900
+    merge_timeout_seconds: int = 600
+    scanner_timeout_seconds: int = 600
+    quote_max_lines: int = 8
+    worker_model: str = ""
+    merge_model: str = ""
+
+    def validate(self) -> None:
+        """Raise :class:`ConfigError` when tuning values are out of range."""
+        if self.max_parallel != 1:
+            raise ConfigError("max_parallel must be 1")
+        for name in _AUDIT_INT_FIELDS:
+            if name == "max_parallel":
+                continue
+            value = getattr(self, name)
+            if value <= 0:
+                raise ConfigError(f"audit.{name} must be positive (got: {value})")
+
+
+def parse_audit_config(
+    cli: Mapping[str, Any],
+    file_cfg: Mapping[str, Any],
+) -> AuditConfig:
+    """Parse ``[audit]`` from TOML. CLI ``--max-slices`` is applied outside this helper."""
+    del cli  # reserved for future audit CLI flags; overrides happen in the CLI layer
+    section_raw = file_cfg.get("audit")
+    if section_raw is not None and not isinstance(section_raw, dict):
+        raise ConfigError("audit section must be a TOML table")
+    section: Mapping[str, Any] = section_raw or {}
+    unknown = sorted(set(section) - _AUDIT_KEYS)
+    if unknown:
+        raise ConfigError(
+            "unknown audit key(s): " + ", ".join(unknown)
+            + "; expected " + ", ".join(sorted(_AUDIT_KEYS))
+        )
+
+    defaults = AuditConfig()
+
+    def _parse_int_field(key: str, raw: Any) -> int:
+        if raw is None:
+            return getattr(defaults, key)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"audit.{key} must be an integer (got: {raw!r})"
+            ) from exc
+        return value
+
+    worker_model_raw = section.get("worker_model")
+    worker_model = defaults.worker_model if worker_model_raw is None else str(worker_model_raw)
+    merge_model_raw = section.get("merge_model")
+    merge_model = defaults.merge_model if merge_model_raw is None else str(merge_model_raw)
+
+    return AuditConfig(
+        max_slices=_parse_int_field("max_slices", section.get("max_slices")),
+        files_per_slice=_parse_int_field("files_per_slice", section.get("files_per_slice")),
+        max_file_bytes=_parse_int_field("max_file_bytes", section.get("max_file_bytes")),
+        max_parallel=_parse_int_field("max_parallel", section.get("max_parallel")),
+        worker_timeout_seconds=_parse_int_field(
+            "worker_timeout_seconds", section.get("worker_timeout_seconds")
+        ),
+        merge_timeout_seconds=_parse_int_field(
+            "merge_timeout_seconds", section.get("merge_timeout_seconds")
+        ),
+        scanner_timeout_seconds=_parse_int_field(
+            "scanner_timeout_seconds", section.get("scanner_timeout_seconds")
+        ),
+        quote_max_lines=_parse_int_field("quote_max_lines", section.get("quote_max_lines")),
+        worker_model=worker_model,
+        merge_model=merge_model,
+    )
 
 
 _CLOUD_KEYS: frozenset[str] = frozenset(
@@ -811,6 +1423,8 @@ class CyclopsctlConfig:
     desk: DeskConfig = field(default_factory=DeskConfig)
     git: GitConfig = field(default_factory=GitConfig)
     parallel: ParallelConfig = field(default_factory=ParallelConfig)
+    recovery: RecoveryConfig = field(default_factory=RecoveryConfig)
+    maintenance: MaintenanceConfig = field(default_factory=MaintenanceConfig)
     # The TOML file the settings came from (explicit --config or discovered
     # ``<project-root>/cyclopsctl.toml``); ``None`` when defaults only.
     config_path: Path | None = None
@@ -1137,6 +1751,37 @@ def _resolve_history_file_setting(
     return _resolve_history_file_path(Path(raw), project_root)
 
 
+def _resolve_tasks_cycles_file_alias(merged: dict[str, Any]) -> None:
+    """Map top-level scalar ``tasks`` to ``cycles`` (not the ``[tasks]`` table)."""
+    tasks_raw = merged.get("tasks")
+    if isinstance(tasks_raw, dict):
+        return
+    if tasks_raw is None:
+        return
+    try:
+        tasks_value = int(tasks_raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"tasks must be a positive integer (got: {tasks_raw!r})"
+        ) from exc
+    if tasks_value < 1:
+        raise ConfigError(f"tasks must be at least 1 (got: {tasks_value})")
+    cycles_raw = merged.get("cycles")
+    if cycles_raw is not None:
+        try:
+            cycles_value = int(cycles_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"cycles must be a positive integer (got: {cycles_raw!r})"
+            ) from exc
+        if tasks_value != cycles_value:
+            raise ConfigError(
+                "tasks and cycles must match when both are set in cyclopsctl.toml "
+                f"(got tasks={tasks_value}, cycles={cycles_value})"
+            )
+    merged["cycles"] = tasks_value
+
+
 def _merge_run_section(file_cfg: Mapping[str, Any]) -> dict[str, Any]:
     """Flatten optional ``[run]`` table into top-level config keys."""
     merged = dict(file_cfg)
@@ -1145,6 +1790,7 @@ def _merge_run_section(file_cfg: Mapping[str, Any]) -> dict[str, Any]:
         for key in ("dry_run", "git_summary", "export_transcript_dir", "cycle_log"):
             if key in run_section and run_section[key] is not None:
                 merged[key] = run_section[key]
+    _resolve_tasks_cycles_file_alias(merged)
     return merged
 
 
@@ -1319,6 +1965,7 @@ def _parse_routing_section(
                 for key, value in {
                     "model": fallback.model,
                     "missing_score": fallback.missing_score,
+                    "missing_tier": fallback.missing_tier,
                 }.items()
                 if value is not None
             }
@@ -1378,6 +2025,7 @@ def _resolve_optional_report(
     *,
     task_backend: str = "native",
     tag: str | None = None,
+    prefer_per_tag_on_default: bool = False,
 ) -> Path:
     if value is None:
         candidate = resolve_default_complexity_report_path(
@@ -1391,7 +2039,68 @@ def _resolve_optional_report(
             candidate = (project_root / candidate).resolve()
         else:
             candidate = candidate.resolve()
+        if prefer_per_tag_on_default:
+            default_global = (
+                project_root / default_complexity_report_rel(task_backend)
+            ).resolve()
+            if candidate == default_global:
+                candidate = resolve_default_complexity_report_path(
+                    project_root,
+                    task_backend=task_backend,
+                    tag=tag,
+                )
     if not candidate.is_file():
+        raise ConfigError(f"complexity-report not found: {candidate}")
+    return candidate
+
+
+def _resolve_complexity_report_setting(
+    cli: Mapping[str, Any],
+    file_values: Mapping[str, Any],
+    *,
+    project_root: Path,
+    task_backend: str,
+    tag: str | None = None,
+    require_exists: bool = False,
+) -> Path:
+    """Resolve ``complexity_report`` while preferring per-tag reports over the default global path.
+
+    An explicit CLI ``--complexity-report`` always wins verbatim. A TOML setting
+    pointing at the standard global default (as generated by ``cyclopsctl init``)
+    still resolves to ``.cyclopsctl/reports/<tag>/complexity-report.json`` when
+    present so multi-phase repositories route on the active tag's scores.
+    """
+    cli_raw = cli.get("complexity_report")
+    if cli_raw is not None:
+        candidate = _resolve_project_relative_path(
+            Path(cli_raw),
+            project_root,
+            default_complexity_report_rel(task_backend),
+        )
+    else:
+        file_raw = file_values.get("complexity_report")
+        if file_raw is None:
+            candidate = resolve_default_complexity_report_path(
+                project_root,
+                task_backend=task_backend,
+                tag=tag,
+            )
+        else:
+            candidate = _resolve_project_relative_path(
+                Path(file_raw),
+                project_root,
+                default_complexity_report_rel(task_backend),
+            )
+            default_global = (
+                project_root / default_complexity_report_rel(task_backend)
+            ).resolve()
+            if candidate == default_global:
+                candidate = resolve_default_complexity_report_path(
+                    project_root,
+                    task_backend=task_backend,
+                    tag=tag,
+                )
+    if require_exists and not candidate.is_file():
         raise ConfigError(f"complexity-report not found: {candidate}")
     return candidate
 
@@ -1447,12 +2156,13 @@ def build_run_config(
     tag_raw = _pick("tag", cli, file_values)
     tag = str(tag_raw).strip() if tag_raw is not None and str(tag_raw).strip() else None
 
-    report_raw = _pick("complexity_report", cli, file_values)
-    complexity_report = _resolve_optional_report(
-        Path(report_raw) if report_raw is not None else None,
-        project_root,
+    complexity_report = _resolve_complexity_report_setting(
+        cli,
+        file_values,
+        project_root=project_root,
         task_backend=task_backend,
         tag=tag,
+        require_exists=True,
     )
 
     model_raw = _pick("default_model", cli, file_values)
@@ -1594,6 +2304,8 @@ def build_run_config(
     desk = parse_desk_config(cli, file_values)
     git = parse_git_config(cli, file_values)
     parallel = parse_parallel_config(cli, file_values)
+    recovery = parse_recovery_config(cli, file_values)
+    maintenance = parse_maintenance_config(cli, file_values)
 
     return CyclopsctlConfig(
         project_root=project_root,
@@ -1634,6 +2346,8 @@ def build_run_config(
         desk=desk,
         git=git,
         parallel=parallel,
+        recovery=recovery,
+        maintenance=maintenance,
     )
 
 
@@ -1677,27 +2391,23 @@ def build_launch_config(
     )
     task_backend = _resolve_task_backend_or_raise(cli, file_values, project_root=project_root)
 
-    complexity_report_raw = _pick("complexity_report", cli, file_values)
-    if complexity_report_raw is not None:
-        complexity_report = _resolve_project_relative_path(
-            Path(complexity_report_raw),
-            project_root,
-            default_complexity_report_rel(task_backend),
-        )
-    else:
-        complexity_report = resolve_default_complexity_report_path(
-            project_root,
-            task_backend=task_backend,
-        )
+    tag_raw = _pick("tag", cli, file_values)
+    tag = str(tag_raw).strip() if tag_raw is not None and str(tag_raw).strip() else None
+
+    complexity_report = _resolve_complexity_report_setting(
+        cli,
+        file_values,
+        project_root=project_root,
+        task_backend=task_backend,
+        tag=tag,
+        require_exists=False,
+    )
     ai_context = _resolve_ai_context_path(
         Path(_pick("ai_context", cli, file_values))
         if _pick("ai_context", cli, file_values) is not None
         else None,
         project_root,
     )
-
-    tag_raw = _pick("tag", cli, file_values)
-    tag = str(tag_raw).strip() if tag_raw is not None and str(tag_raw).strip() else None
 
     plain = _pick_bool("plain", cli, file_values)
 
@@ -1746,21 +2456,17 @@ def build_doctor_config(
 
     task_backend = _resolve_task_backend_or_raise(cli, file_values, project_root=project_root)
 
-    report_raw = _pick("complexity_report", cli, file_values)
-    if report_raw is not None:
-        complexity_report = _resolve_project_relative_path(
-            Path(report_raw),
-            project_root,
-            default_complexity_report_rel(task_backend),
-        )
-    else:
-        complexity_report = resolve_default_complexity_report_path(
-            project_root,
-            task_backend=task_backend,
-        )
-
     tag_raw = _pick("tag", cli, file_values)
     tag = str(tag_raw).strip() if tag_raw is not None and str(tag_raw).strip() else None
+
+    complexity_report = _resolve_complexity_report_setting(
+        cli,
+        file_values,
+        project_root=project_root,
+        task_backend=task_backend,
+        tag=tag,
+        require_exists=False,
+    )
 
     plain = _pick_bool("plain", cli, file_values)
     fix = _pick_bool("fix", cli, file_values)

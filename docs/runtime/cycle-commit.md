@@ -23,10 +23,12 @@
 
 ## Run-Start Dirty File Protection
 
-`run_cycles` captures `run_start_porcelain` once at startup via `capture_run_start_porcelain(config.project_root, dry_run=config.dry_run)` and threads it into `_run_cycle_loop` → `_repair_path_breach_or_abort` → `_restore_other_breaches` → `failure_recovery.restore_introduced_paths`.
+`run_cycles` captures `run_start_porcelain` once at startup via `capture_run_start_porcelain(config.project_root, dry_run=config.dry_run)` and threads it into `_run_cycle_loop` → `_repair_path_breach_or_abort` → `_plan_local_task_commit` / `_restore_other_breaches` → `failure_recovery.restore_introduced_paths`, as well as `_commit_verified_local_task` → `_plan_local_task_commit` → `plan_task_commit`.
 
-Both `restore_introduced_paths` and `recover_failed_run` in `src/cyclopsctl/failure_recovery.py` accept `run_start_porcelain: str = ""` and treat any path present in `run_start_porcelain` as `unrestored`, never running `git checkout HEAD -- <path>` or deleting pre-existing uncommitted files.
+- In `plan_task_commit`, any out-of-`paths` file whose porcelain signature already matched `run_start_porcelain` is ignored (neither staged nor flagged as a path breach), preventing stale reused baselines from blaming a resumed task for files the operator changed between runs.
+- Both `restore_introduced_paths` and `recover_failed_run` in `src/cyclopsctl/failure_recovery.py` accept `run_start_porcelain: str = ""` and treat any path present in `run_start_porcelain` as `unrestored`, never running `git checkout HEAD -- <path>` or deleting pre-existing uncommitted files.
 
 ## Tests
 
 - `tests/test_cycle_recovery.py` covers `loop` re-exports, the 2-cycle consecutive-restore loop breaker, non-consecutive reset, and `run_start_porcelain` dirty-file protection in `failure_recovery.py` and `cycle_commit.py`.
+- `tests/test_task_commit.py` covers `run_start_porcelain` ignoring pre-existing out-of-`paths` files alongside reused baselines and ignoring build/cache output directories (`target/`, `__pycache__/`, `node_modules/`, etc.).

@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -208,6 +209,124 @@ def write_atomic(
             os.close(owned_fd)
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+class RegistryBusy(Exception):
+    """The factory registry lock was still held when the wait expired."""
+
+
+_factory_lock_local = threading.local()
+
+
+def lock_path_for(name_path: Path) -> Path:
+    """Return ``name_path`` with ``.lock`` appended to the file name."""
+    return name_path.with_name(name_path.name + ".lock")
+
+
+def _factory_lock_handles() -> dict[str, int]:
+    handles = getattr(_factory_lock_local, "handles", None)
+    if handles is None:
+        handles = {}
+        _factory_lock_local.handles = handles
+    return handles
+
+
+def _factory_lock_file(name: str, project_root: Path) -> Path:
+    return lock_path_for(project_root / ".cyclopsctl" / "factory" / name)
+
+
+def _try_acquire_exclusive(lock_file: Path) -> int | None:
+    """Open ``lock_file`` and take a non-blocking exclusive lock. ``None`` if busy."""
+    try:
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return None
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_exclusive(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            try:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def try_lock(
+    name: str,
+    project_root: Path,
+    *,
+    timeout_ms: int,
+    retry_ms: int,
+) -> bool:
+    """Acquire the factory lock named ``name`` under ``project_root``.
+
+    The lock file is ``lock_path_for(project_root / '.cyclopsctl' / 'factory' / name)``.
+    Retries every ``retry_ms`` milliseconds until ``timeout_ms`` elapses.
+    Returns ``True`` immediately when this thread already holds the lock.
+    Returns ``False`` when the wait expires. The operating system drops the
+    lock when the process exits.
+    """
+    lock_file = _factory_lock_file(name, project_root)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_file.resolve())
+    handles = _factory_lock_handles()
+    if key in handles:
+        return True
+
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while True:
+        fd = _try_acquire_exclusive(lock_file)
+        if fd is not None:
+            handles[key] = fd
+            return True
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        delay = retry_ms / 1000.0
+        remaining = deadline - now
+        time.sleep(delay if delay < remaining else remaining)
+
+
+def release_lock(name: str, project_root: Path) -> None:
+    """Release the factory lock named ``name`` held by this thread.
+
+    A no-op when this thread has no recorded handle. Closing the file drops
+    the operating-system lock.
+    """
+    lock_file = _factory_lock_file(name, project_root)
+    key = str(lock_file.resolve())
+    fd = _factory_lock_handles().pop(key, None)
+    if fd is None:
+        return
+    _release_exclusive(fd)
 
 
 def serialize_state(state: RunState) -> str:
@@ -557,12 +676,16 @@ __all__ = [
     "clear_state",
     "default_state_path",
     "format_state_summary",
+    "RegistryBusy",
     "is_transient_replace_lock",
+    "lock_path_for",
     "process_is_alive",
+    "release_lock",
     "read_state",
     "recover_stale_running_state",
     "resolve_state_path",
     "serialize_state",
+    "try_lock",
     "write_atomic",
     "write_state",
 ]

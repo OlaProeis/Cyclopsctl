@@ -767,3 +767,48 @@ def test_upgrade_import_boundary() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_apply_project_upgrade_partial_failure_does_not_stamp_v2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cyclopsctl import upgrade as upgrade_mod
+    from cyclopsctl.upgrade import (
+        MigrationApplyResult,
+        MigrationDetection,
+        ProjectMetadataError,
+        load_project_metadata,
+    )
+
+    monkeypatch.delenv("CYCLOPSCTL_AGENT_SESSION", raising=False)
+    root = tmp_path / "legacy"
+    _setup_legacy_repo(root)
+
+    class _FirstOk:
+        migration_id = "first-ok"
+
+        def detect(self, _r: Path) -> MigrationDetection:
+            return MigrationDetection("first-ok", 2, "ok", ("a",))
+
+        def apply(self, _r: Path) -> MigrationApplyResult:
+            return MigrationApplyResult("first-ok", ("a",), ())
+
+    class _SecondFail:
+        migration_id = "second-fail"
+
+        def detect(self, _r: Path) -> MigrationDetection:
+            return MigrationDetection("second-fail", 2, "boom", ("b",))
+
+        def apply(self, _r: Path) -> MigrationApplyResult:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(upgrade_mod, "MIGRATIONS", (_FirstOk(), _SecondFail()))
+
+    with pytest.raises(ProjectMetadataError, match="second-fail"):
+        apply_project_upgrade(root)
+
+    meta = load_project_metadata(root)
+    assert meta is not None
+    assert meta.layout_version == 1
+    assert meta.applied_migrations == ("first-ok",)

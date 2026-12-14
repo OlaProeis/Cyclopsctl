@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError, version
 
 PACKAGE_NAME = "cyclopsctl"
-_FALLBACK_VERSION = "0.1.12"
+_FALLBACK_VERSION = "0.2.0"
 
 
 def get_package_version() -> str:

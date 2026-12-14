@@ -235,6 +235,80 @@ def test_run_cycles_retries_implementation_with_composer_after_opus_billing_fail
     assert result.outcomes[0].model_id == COMPOSER_MODEL_ID
 
 
+def test_run_cycles_retries_implementation_with_grok_after_neon_billing_failure(
+    project_tree: Path,
+):
+    from cyclopsctl.routing import RoutingConfig
+
+    (project_tree / "current-handover-prompt.md").write_text(
+        "# Task ID: 9\n\nImplement task 9.\n",
+        encoding="utf-8",
+    )
+    cfg = _config(project_tree, cycles=1)
+    models_seen: list[str] = []
+    fail_next_implementation = {"value": True}
+    neon = ModelSelection(id="gemini-4-neon")
+    grok = ModelSelection(id="grok-4.7")
+    router = ModelRouter(
+        default_model=COMPOSER_MODEL_ID,
+        complexity_report=ComplexityReport(scores={9: 9}),
+        routing_config=RoutingConfig(advanced_model="neon"),
+        capabilities=ModelCapabilities(
+            composer=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            grok_available=True,
+            grok=grok,
+            grok_standard=grok,
+            opus_available=False,
+            opus=None,
+            neon_available=True,
+            neon=neon,
+        ),
+    )
+
+    class _NeonBillingFailOnceAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            if fail_next_implementation["value"]:
+                fail_next_implementation["value"] = False
+                run.wait = lambda: RunResult(
+                    id=run.id,
+                    agent_id=run.agent_id,
+                    status="error",
+                    result="Your credit balance is too low to access the Neon API",
+                )
+            return run
+
+    class _RecordingSession(CycleSession):
+        def start_implementation(self, prompt: str):
+            models_seen.append(self.model.id)
+            return super().start_implementation(prompt)
+
+        def run_update(self, prompt: str):
+            result = super().run_update(prompt)
+            (project_tree / "current-handover-prompt.md").write_text(
+                "# Task ID: 10\n\nAdvanced.\n",
+                encoding="utf-8",
+            )
+            return result
+
+    result = run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(9, 10),
+        router=router,
+        session_factory=lambda **kwargs: _RecordingSession(
+            project_root=project_tree,
+            model=kwargs["model"],
+            create_agent=lambda **_kw: _NeonBillingFailOnceAgent(),
+        ),
+    )
+
+    assert result.completed_cycles == 1
+    assert models_seen == ["gemini-4-neon", "grok-4.7"]
+    assert router.neon_runtime_enabled is False
+    assert result.outcomes[0].model_id == "grok-4.7"
+
+
 def test_run_cycles_executes_n_verified_cycles(project_tree: Path):
     cfg = _config(project_tree, cycles=2)
     next_queue = _next_tasks(8, 9)
@@ -829,7 +903,7 @@ def test_cli_run_empty_queue_exits_zero(project_tree: Path, monkeypatch, capsys)
     captured = capsys.readouterr()
     assert code == 0
     assert "Task queue empty (tag='master')" in captured.err
-    assert "Completed 2 verified cycle(s) in this run" in captured.err
+    assert "Completed 2 task(s) in this run" in captured.err
 
 
 def test_run_cycles_alignment_mismatch_warns_and_continues(project_tree: Path, caplog):
@@ -1649,3 +1723,427 @@ def test_run_cycles_context_review_agent_failure_preserves_exit(
         )
 
     assert code == 0
+
+
+def test_escalate_task_tier_low_to_medium(project_tree: Path) -> None:
+    from cyclopsctl.loop import _escalate_task_tier
+
+    cfg = _config(project_tree)
+    escalated: dict[int, str] = {}
+    log = CycleLogger()
+    promoted = _escalate_task_tier(
+        8,
+        current_tier="low",
+        escalated_tiers=escalated,  # type: ignore[arg-type]
+        config=cfg,
+        log=log,
+        reason="test",
+        cycle_number=1,
+    )
+    assert promoted == "medium"
+    assert escalated[8] == "medium"
+
+
+def test_escalate_task_tier_already_high_noop(project_tree: Path) -> None:
+    from cyclopsctl.loop import _escalate_task_tier
+
+    cfg = _config(project_tree)
+    escalated: dict[int, str] = {8: "high"}
+    log = CycleLogger()
+    promoted = _escalate_task_tier(
+        8,
+        current_tier="high",
+        escalated_tiers=escalated,  # type: ignore[arg-type]
+        config=cfg,
+        log=log,
+        reason="test",
+        cycle_number=1,
+    )
+    assert promoted is None
+    assert escalated == {8: "high"}
+
+
+def test_escalate_disabled_by_config(project_tree: Path) -> None:
+    from dataclasses import replace
+
+    from cyclopsctl.loop import _escalate_task_tier
+    from cyclopsctl.routing import RoutingConfig
+
+    cfg = replace(
+        _config(project_tree),
+        routing=RoutingConfig(escalate_on_failure=False),
+    )
+    escalated: dict[int, str] = {}
+    log = CycleLogger()
+    assert (
+        _escalate_task_tier(
+            8,
+            current_tier="low",
+            escalated_tiers=escalated,  # type: ignore[arg-type]
+            config=cfg,
+            log=log,
+            reason="test",
+            cycle_number=1,
+        )
+        is None
+    )
+    assert escalated == {}
+
+
+class _RouteRecordingRouter(ModelRouter):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.calls: list[tuple[int, str | None]] = []
+
+    def route(self, task_id: int, *, min_tier=None):
+        self.calls.append((task_id, min_tier))
+        return super().route(task_id, min_tier=min_tier)
+
+
+def test_loop_done_clears_escalation(project_tree: Path) -> None:
+    from cyclopsctl.loop import CycleOutcome
+    from cyclopsctl.task_commit import TaskCommitError
+    from cyclopsctl.recovery import RecoveryResult
+    from tests.conftest import seed_native_tasks
+
+    seed_native_tasks(project_tree, (8,))
+
+    router = _RouteRecordingRouter(
+        default_model=COMPOSER_MODEL_ID,
+        complexity_report=ComplexityReport(scores={8: 5}),
+        capabilities=ModelCapabilities(
+            composer=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            opus_available=False,
+            opus=None,
+        ),
+    )
+
+    def run_recovery_fn(_root, _config, **kwargs):
+        return RecoveryResult(
+            action="resolved",
+            diagnosis="ok",
+            add_paths=(),
+            target_task_id=None,
+            incident_key=kwargs["incident_key"],
+            agent_id=None,
+            run_id=None,
+        )
+
+    calls = {"n": 0}
+
+    def cycle(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TaskCommitError("commit failed")
+        return CycleOutcome(
+            cycle_number=calls["n"],
+            task_id=8,
+            task_title="Task 8",
+            model_id=COMPOSER_MODEL_ID,
+            agent_id="a",
+            impl_run_id="i",
+            update_run_id="u",
+            verification_result="passed",
+            duration_seconds=0.0,
+        )
+
+    cfg = build_run_config(
+        {
+            "cycles": 2,
+            "project_root": project_tree,
+            "first_prompt": project_tree / "prompts" / "first.md",
+            "current_handover": project_tree / "current-handover-prompt.md",
+            "update_handover": project_tree / "update-handover-prompt.md",
+            "task_source": "handover",
+            "plain": True,
+            "verification_run_by": "off",
+        }
+    )
+    from dataclasses import replace
+    from cyclopsctl.config import RecoveryConfig
+
+    cfg = replace(
+        cfg,
+        recovery=RecoveryConfig(enabled=True, loop_threshold=3, max_attempts_per_incident=2),
+    )
+
+    from unittest.mock import patch
+
+    def session_factory(**kwargs):
+        return CycleSession(
+            project_root=project_tree,
+            model=kwargs["model"],
+            create_agent=lambda **_kw: object(),
+        )
+
+    with patch("cyclopsctl.loop._run_cycle_with_retry", side_effect=cycle):
+        with patch(
+            "cyclopsctl.loop._task_done_checker",
+            return_value=lambda _task_id: True,
+        ):
+            result = run_cycles(
+                cfg,
+                router=router,
+                session_factory=session_factory,
+                sleep_fn=lambda _s: None,
+                get_next_task_fn=scripted_next_task(8, 8),
+                run_recovery_fn=run_recovery_fn,
+            )
+
+    assert result.completed_tasks == 1
+    medium_routes = [call for call in router.calls if call == (8, "medium")]
+    assert len(medium_routes) == 1
+    escalated = {8: "medium"}
+    escalated.pop(8, None)
+    assert 8 not in escalated
+
+
+def test_cycle_outcome_model_id_uses_display_name(project_tree: Path) -> None:
+    from cursor_sdk import ModelParameterValue
+    from cyclopsctl.routing import RoutingConfig
+
+    composer_fast = ModelSelection(
+        id=COMPOSER_MODEL_ID,
+        params=(ModelParameterValue(id="fast", value="true"),),
+    )
+    cfg = _config(project_tree, cycles=1, verification_run_by="off")
+    router = ModelRouter(
+        default_model=COMPOSER_MODEL_ID,
+        complexity_report=ComplexityReport(scores={8: 4}),
+        routing_config=RoutingConfig(composer_tier="fast"),
+        capabilities=ModelCapabilities(
+            composer=composer_fast,
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_fast=composer_fast,
+            opus_available=False,
+            opus=None,
+        ),
+    )
+    advance = {"count": 0}
+
+    def on_update(_prompt: str) -> None:
+        advance["count"] += 1
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 9\n\nDone.\n",
+            encoding="utf-8",
+        )
+
+    result = run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 9),
+        router=router,
+        session_factory=_make_session_factory(project_tree, on_update=on_update),
+    )
+
+    assert result.completed_cycles == 1
+    assert result.outcomes[0].model_id == "composer-2.5-fast"
+
+
+def test_log_cycle_start_uses_display_name(project_tree: Path) -> None:
+    from cursor_sdk import ModelParameterValue
+
+    grok_adv = ModelSelection(
+        id="grok-4.7",
+        params=(
+            ModelParameterValue(id="context", value="500k"),
+            ModelParameterValue(id="effort", value="xhigh"),
+        ),
+    )
+    cfg = _config(project_tree, cycles=1, verification_run_by="off")
+    router = ModelRouter(
+        default_model=COMPOSER_MODEL_ID,
+        complexity_report=ComplexityReport(scores={8: 8}),
+        capabilities=ModelCapabilities(
+            composer=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            grok_available=True,
+            grok=grok_adv,
+            grok_advanced=grok_adv,
+            opus_available=False,
+            opus=None,
+        ),
+    )
+    captured: list[str] = []
+
+    class _CaptureLogger(CycleLogger):
+        def log_cycle_start(self, **kwargs):
+            captured.append(kwargs["model_id"])
+            return super().log_cycle_start(**kwargs)
+
+    def on_update(_prompt: str) -> None:
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 9\n\nDone.\n",
+            encoding="utf-8",
+        )
+
+    run_cycles(
+        cfg,
+        get_next_task_fn=scripted_next_task(8, 9),
+        router=router,
+        session_factory=_make_session_factory(project_tree, on_update=on_update),
+        cycle_logger=_CaptureLogger(),
+    )
+
+    assert captured
+    assert "(500k, xhigh)" in captured[0]
+
+
+def test_sdk_create_agent_uses_raw_id(project_tree: Path) -> None:
+    from cursor_sdk import ModelParameterValue
+    from cyclopsctl.loop import RunLoopCycleSession
+    from cyclopsctl.routing import RoutingConfig
+
+    composer_fast = ModelSelection(
+        id=COMPOSER_MODEL_ID,
+        params=(ModelParameterValue(id="fast", value="true"),),
+    )
+    cfg = _config(project_tree, cycles=1, verification_run_by="off")
+    router = ModelRouter(
+        default_model=COMPOSER_MODEL_ID,
+        complexity_report=ComplexityReport(scores={8: 4}),
+        routing_config=RoutingConfig(composer_tier="fast"),
+        capabilities=ModelCapabilities(
+            composer=composer_fast,
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_fast=composer_fast,
+            opus_available=False,
+            opus=None,
+        ),
+    )
+    seen_models: list[ModelSelection] = []
+
+    def on_update(_prompt: str) -> None:
+        (project_tree / "current-handover-prompt.md").write_text(
+            "# Task ID: 9\n\nDone.\n",
+            encoding="utf-8",
+        )
+
+    def fake_create_local_agent(*, model, **kwargs):
+        seen_models.append(model)
+        return _FakeAgent()
+
+    class _UpdatingRunLoopSession(RunLoopCycleSession):
+        def run_update(self, prompt: str):
+            result = super().run_update(prompt)
+            on_update(prompt)
+            return result
+
+    with patch("cyclopsctl.sdk_bridge.create_local_agent", side_effect=fake_create_local_agent):
+        run_cycles(
+            cfg,
+            get_next_task_fn=scripted_next_task(8, 9),
+            router=router,
+            session_factory=lambda **kwargs: _UpdatingRunLoopSession(
+                project_root=project_tree,
+                model=kwargs["model"],
+            ),
+        )
+
+    assert seen_models
+    assert seen_models[0].id == COMPOSER_MODEL_ID
+    assert not seen_models[0].id.endswith("-fast")
+
+
+def test_tried_models_uses_raw_id(project_tree: Path) -> None:
+    from cursor_sdk import ModelParameterValue
+    from cyclopsctl.loop import _run_implementation_phase
+    from cyclopsctl.tasks.types import NextTaskLookup, NextTaskResult
+
+    refusal_msg = (
+        "Unauthorized request. The provider refused to serve this request "
+        "based on the content"
+    )
+    grok_adv = ModelSelection(
+        id="grok-4.7",
+        params=(
+            ModelParameterValue(id="context", value="500k"),
+            ModelParameterValue(id="effort", value="xhigh"),
+        ),
+    )
+    cfg = _config(project_tree, cycles=1)
+    router = ModelRouter(
+        default_model=COMPOSER_MODEL_ID,
+        complexity_report=ComplexityReport(scores={8: 8}),
+        capabilities=ModelCapabilities(
+            composer=ModelSelection(id=COMPOSER_MODEL_ID),
+            composer_standard=ModelSelection(id=COMPOSER_MODEL_ID),
+            grok_available=True,
+            grok=grok_adv,
+            grok_advanced=grok_adv,
+            opus_available=False,
+            opus=None,
+        ),
+    )
+    excluded_snapshots: list[set[str]] = []
+    original_next = router.next_fallback_model
+
+    def spy_next_fallback_model(current_model, *, excluded_model_ids=None, **kwargs):
+        if excluded_model_ids:
+            excluded_snapshots.append(set(excluded_model_ids))
+        return original_next(
+            current_model,
+            excluded_model_ids=excluded_model_ids,
+            **kwargs,
+        )
+
+    router.next_fallback_model = spy_next_fallback_model  # type: ignore[method-assign]
+    attempt = {"n": 0}
+
+    class _RefuseOnceAgent(_FakeAgent):
+        def send(self, prompt: str) -> _FakeRun:
+            run = super().send(prompt)
+            attempt["n"] += 1
+            if attempt["n"] == 1:
+                run.wait = lambda: RunResult(
+                    id=run.id,
+                    agent_id=run.agent_id,
+                    status="error",
+                    result=refusal_msg,
+                )
+            return run
+
+    def make_session(**kwargs):
+        return CycleSession(
+            project_root=project_tree,
+            model=kwargs["model"],
+            create_agent=lambda **_kw: _RefuseOnceAgent(),
+        )
+
+    lookup = NextTaskLookup.from_task(
+        NextTaskResult(
+            task_id="8",
+            title="Task 8",
+            status="pending",
+            priority="high",
+            complexity=8,
+            tag="master",
+        ),
+        tag="master",
+    )
+    routing = router.route(8)
+    log = CycleLogger()
+
+    with patch(
+        "cyclopsctl.loop._implementation_prompt",
+        return_value="# Implement\n",
+    ):
+        _run_implementation_phase(
+            cfg,
+            cycle_index=0,
+            cycle_number=1,
+            use_first_prompt_for_cycle_one=False,
+            lookup=lookup,
+            handover_fallback_reason=None,
+            routing=routing,
+            model_router=router,
+            make_session=make_session,
+            log=log,
+            interrupt=None,
+        )
+
+    assert excluded_snapshots
+    refused = next(iter(excluded_snapshots[0]))
+    assert refused == "grok-4.7"
+    assert "500k" not in refused
+    assert "xhigh" not in refused

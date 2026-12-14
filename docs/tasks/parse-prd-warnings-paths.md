@@ -11,6 +11,10 @@ The parse model returns a JSON object with:
 
 Existing placeholders are unchanged: `{{PRD_CONTENT}}`, `{{MAX_TASKS_SUFFIX}}`, `{{phase_rules}}`, `{{phase_field_rule}}`, `{{phase_output_clause}}`, `{{cloud_task_rules}}`, plus granularity and decomposition guidance.
 
+## `details` and topics
+
+The prompt tells the parse model not to paste project background into `details` when a topic file or a doc already holds it, and not to emit a `topics` field on tasks (topic attachment is cyclopsctl’s job after parse).
+
 ## `paths` on each task
 
 Each task lists repo-relative files the implementation may **create, change, or delete**, including tests. Prefer concrete files; use a directory only when the task owns everything under it. No globs or wildcards.
@@ -40,9 +44,9 @@ Warnings are diagnostic only. The model must still return the **full** `tasks` a
 
 ## Tests
 
-`tests/test_parse_prd_prompt.py` asserts the template retains phase, cloud, and granularity slots and includes warnings schema, paths rules, and do-not-warn cases. Rendered default prompt baseline: `tests/fixtures/parse_prd_prompt_baseline.txt` (via `render_parse_prd_prompt`).
+`tests/test_parse_prd_prompt.py` asserts the template retains phase, cloud, and granularity slots and includes warnings schema, paths rules, do-not-warn cases, and the bundled `agent-workflow.mdc` topic-workflow alignment. Rendered default prompt baseline: `tests/fixtures/parse_prd_prompt_baseline.txt` (via `render_parse_prd_prompt` with `mark_tasks=False`).
 
 ## See also
 
 - `docs/tasks/parse-prd.md` — full parse pipeline.
-- `docs/prd-parallel.md` — product spec for warnings, path validation, and operator flow (later tasks).
+- `docs/archive/prd-parallel.md` — product spec for warnings, path validation, and operator flow.

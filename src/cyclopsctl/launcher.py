@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Protocol
@@ -21,6 +22,7 @@ from cyclopsctl.doctor import (
 from cyclopsctl.errors import GENERAL_EXIT_CODE, PARSE_CANCELLED_EXIT_CODE
 from cyclopsctl.history import (
     StartupResolution,
+    handover_is_idle_queue,
     handover_ready_for_implementation,
     resolve_startup,
 )
@@ -29,12 +31,15 @@ from cyclopsctl.project_setup import (
     ATTACH_LAUNCH_INFO_MESSAGE,
     LaunchPrdChangeError,
     LaunchReadinessError,
+    ProjectSetupError,
     format_init_required_message,
     handover_needs_sync,
     handle_launch_prd_change,
     is_brownfield_attach_context,
     is_project_initialized_for_launch,
     load_last_parsed_prd,
+    resolve_project_setup_config,
+    run_project_setup,
 )
 from cyclopsctl.prompt import PromptError, parse_task_id, read_prompt_text
 from cyclopsctl.tasks.backend import TaskBackend, TaskBackendConfig, get_task_backend
@@ -132,12 +137,19 @@ class LaunchStatus:
     default_advanced_model: str = ""
     next_task_error: str | None = None
     active_tag: str | None = None
+    iteration_open: bool = False
 
 
-def suggest_cycles(pending_count: int | None) -> int:
-    """Suggest a cycle count from the pending queue size."""
+def suggest_cycles(pending_count: int | None, *, iteration_open: bool = False) -> int:
+    """Suggest a cycle count from the pending queue size.
+
+    An open scored loop defaults to the whole scaffold. The cap of 5 stays
+    for a queue that is not waiting on that loop.
+    """
     if pending_count is None or pending_count < 1:
         return 1
+    if iteration_open:
+        return pending_count
     return min(pending_count, DEFAULT_SUGGESTED_CYCLES_CAP)
 
 
@@ -458,6 +470,236 @@ def maybe_repair_handover_at_launch(
     return config, refreshed, message
 
 
+def _report_entries_by_task_id(report_path: Path | None) -> dict[int, tuple[bool, str]]:
+    """Return ``{task_id: (has_tier_or_score, task_title)}`` from a complexity report."""
+    if report_path is None or not report_path.is_file():
+        return {}
+    try:
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    rows = payload.get("complexityAnalysis")
+    if not isinstance(rows, list):
+        return {}
+    result: dict[int, tuple[bool, str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_id = row.get("taskId")
+        if raw_id is None or isinstance(raw_id, bool):
+            continue
+        try:
+            task_id = int(str(raw_id).strip())
+        except ValueError:
+            continue
+        tier = row.get("modelTier")
+        has_tier = isinstance(tier, str) and tier.strip().lower() in {"low", "medium", "high"}
+        score = row.get("complexityScore")
+        has_score = isinstance(score, int) and not isinstance(score, bool)
+        title = str(row.get("taskTitle") or "").strip()
+        result[task_id] = (has_tier or has_score, title)
+    return result
+
+
+def unscored_pending_task_ids(
+    project_root: Path,
+    *,
+    tag: str | None = None,
+    complexity_report: Path | None = None,
+) -> tuple[str | None, list[int], bool]:
+    """Inspect active-tag pending tasks for missing tier/complexity classification.
+
+    Returns ``(active_tag, unscored_ids, can_hydrate_from_tasks)``:
+    - ``unscored_ids`` lists non-done/non-cancelled task IDs that have neither a
+      task-level ``modelTier``/``complexity`` nor a matching entry in the tag's
+      complexity report (ignoring stale global report rows whose title mismatches).
+    - ``can_hydrate_from_tasks`` is True when the per-tag report file is missing
+      but every task already carries a valid ``modelTier`` so the report can be
+      materialized deterministically with zero LLM calls.
+    """
+    from cyclopsctl.tasks.parse_prd import build_report_from_parsed_tasks
+    from cyclopsctl.tasks.store import TaskStore, TaskStoreError
+
+    store = TaskStore(project_root, backend="native")
+    try:
+        active_tag = tag or store.current_tag()
+        tasks = store.load_tag_tasks(active_tag)
+    except (TaskStoreError, OSError, ValueError):
+        return None, [], False
+
+    pending = [
+        task
+        for task in tasks
+        if isinstance(task, dict)
+        and str(task.get("status", "")).strip() not in {"done", "cancelled", "deferred"}
+    ]
+    if not pending:
+        return active_tag, [], False
+
+    per_tag_path = store.tag_complexity_report_path(active_tag)
+    using_per_tag = per_tag_path.is_file()
+    report_path = per_tag_path if using_per_tag else complexity_report
+    report_entries = _report_entries_by_task_id(report_path)
+
+    unscored: list[int] = []
+    for task in pending:
+        raw_id = task.get("id")
+        if raw_id is None or isinstance(raw_id, bool):
+            continue
+        try:
+            task_id = int(str(raw_id).strip())
+        except ValueError:
+            continue
+        tier = task.get("modelTier")
+        task_has_tier = isinstance(tier, str) and tier.strip().lower() in {"low", "medium", "high"}
+        task_has_score = task.get("complexity") is not None
+        if task_has_tier or task_has_score:
+            continue
+
+        entry = report_entries.get(task_id)
+        if entry is not None:
+            has_classification, report_title = entry
+            task_title = str(task.get("title") or "").strip()
+            title_matches = (
+                using_per_tag
+                or not report_title
+                or not task_title
+                or report_title == task_title
+            )
+            if has_classification and title_matches:
+                continue
+        unscored.append(task_id)
+
+    can_hydrate = (
+        not using_per_tag
+        and not unscored
+        and build_report_from_parsed_tasks(tasks, tag=active_tag) is not None
+    )
+    return active_tag, unscored, can_hydrate
+
+
+def maybe_ensure_complexity_analysis_at_launch(
+    config: LaunchConfig,
+    status: LaunchStatus,
+    *,
+    tag: str | None = None,
+    interactive: bool,
+    assume_yes: bool,
+    prompts: LaunchPrompts | None = None,
+    analyze_model: str | None = None,
+    analyze_fn: Callable[..., bool] | None = None,
+    env: dict[str, str] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    bridge_manager: Callable | None = None,
+) -> tuple[LaunchConfig, LaunchStatus]:
+    """Ensure the active tag has tier/complexity coverage before starting a run.
+
+    - When tasks already have ``modelTier`` but the per-tag report file is missing,
+      writes the per-tag report deterministically (zero LLM calls).
+    - When pending tasks have no tier/complexity classification at all, runs
+      ``analyze-complexity`` automatically without prompting. Raises
+      ``LaunchReadinessError`` if analysis fails or tasks remain unscored.
+    """
+    _ = (interactive, assume_yes, prompts)
+    if status.pending_count is None or status.pending_count < 1:
+        return config, status
+
+    effective_tag = tag if tag is not None else config.tag
+    active_tag, unscored, can_hydrate = unscored_pending_task_ids(
+        config.project_root,
+        tag=effective_tag,
+        complexity_report=config.complexity_report,
+    )
+    if not active_tag:
+        return config, status
+
+    from cyclopsctl.tasks.store import TaskStore
+
+    store = TaskStore(config.project_root, backend="native")
+    if can_hydrate:
+        try:
+            from cyclopsctl.tasks.parse_prd import build_report_from_parsed_tasks
+
+            tasks = store.load_tag_tasks(active_tag)
+            report = build_report_from_parsed_tasks(tasks, tag=active_tag)
+            if report is not None:
+                store.save_complexity_report(report, tag=active_tag)
+                per_tag_path = store.tag_complexity_report_path(active_tag)
+                updated_config = replace(config, complexity_report=per_tag_path)
+                refreshed = gather_launch_status(
+                    updated_config,
+                    env=env,
+                    which=which,
+                    bridge_manager=bridge_manager,
+                )
+                return updated_config, refreshed
+        except Exception as exc:
+            raise LaunchReadinessError(
+                f"Could not write per-tag tier report for tag {active_tag!r}: {exc}"
+            ) from exc
+        return config, status
+
+    if not unscored:
+        return config, status
+
+    print(
+        f"cyclopsctl: tag {active_tag!r} has {len(unscored)} unscored task(s); "
+        "running analyze-complexity automatically...",
+        file=sys.stderr,
+    )
+
+    try:
+        from cyclopsctl.tasks.analyze import (
+            AnalyzeComplexityConfig,
+            analyze_complexity_with_cursor,
+        )
+
+        runner = analyze_fn or analyze_complexity_with_cursor
+        runner(
+            config.project_root,
+            tag=active_tag,
+            config=AnalyzeComplexityConfig(
+                skip_if_exists=False,
+                analyze_model=analyze_model,
+            ),
+        )
+    except Exception as exc:
+        raise LaunchReadinessError(
+            f"Automatic complexity analysis failed for tag {active_tag!r}: {exc}. "
+            f"Refusing to launch without complexity/tier scores."
+        ) from exc
+
+    per_tag_path = store.tag_complexity_report_path(active_tag)
+    updated_config = (
+        replace(config, complexity_report=per_tag_path)
+        if per_tag_path.is_file()
+        else config
+    )
+    _, remaining_unscored, _ = unscored_pending_task_ids(
+        config.project_root,
+        tag=active_tag,
+        complexity_report=updated_config.complexity_report,
+    )
+    if remaining_unscored:
+        ids_preview = ", ".join(str(tid) for tid in remaining_unscored[:10])
+        if len(remaining_unscored) > 10:
+            ids_preview += f", ... (+{len(remaining_unscored) - 10} more)"
+        raise LaunchReadinessError(
+            f"Tag {active_tag!r} still has {len(remaining_unscored)} unscored task(s) "
+            f"(IDs: {ids_preview}) after analyze-complexity; refusing to launch."
+        )
+
+    refreshed = gather_launch_status(
+        updated_config,
+        env=env,
+        which=which,
+        bridge_manager=bridge_manager,
+    )
+    return updated_config, refreshed
+
+
 @dataclass(frozen=True)
 class RoutingLaunchDefaults:
     """Default routing choices shown / applied at launch."""
@@ -566,13 +808,22 @@ def gather_launch_status(
     if active_tag is None and next_task is not None:
         active_tag = next_task.tag
 
+    iteration_open = False
+    if active_tag:
+        try:
+            from cyclopsctl.iteration import objective_is_open
+
+            iteration_open = objective_is_open(config.project_root, active_tag)
+        except Exception:
+            iteration_open = False
+
     return LaunchStatus(
         config=config,
         checks=checks,
         handover_task_id=handover_task_id,
         next_task=next_task,
         pending_count=pending_count,
-        suggested_cycles=suggest_cycles(pending_count),
+        suggested_cycles=suggest_cycles(pending_count, iteration_open=iteration_open),
         resume_available=history_resume_applies(startup, active_tag),
         profile_names=tuple(discover_profile_names(config)),
         default_composer_tier=routing_defaults.composer_tier,
@@ -582,6 +833,7 @@ def gather_launch_status(
         default_advanced_model=routing_defaults.advanced_model,
         next_task_error=next_task_error,
         active_tag=active_tag,
+        iteration_open=iteration_open,
     )
 
 
@@ -610,7 +862,9 @@ def build_run_argv(config: LaunchConfig, choices: LaunchChoices) -> list[str]:
                 str(config.complexity_report),
             ]
         )
-        if not handover_ready_for_implementation(config.current_handover):
+        if not handover_ready_for_implementation(
+            config.current_handover
+        ) and not handover_is_idle_queue(config.project_root, config.current_handover):
             argv.extend(["--first-prompt", str(config.first_prompt)])
     if choices.profile:
         argv.extend(["--profile", choices.profile])
@@ -798,10 +1052,53 @@ def _tier_from_choice_index(index: int) -> str:
     return "fast" if index == 1 else "standard"
 
 
-def _format_cycles_confirm_message(cycles: int, handover_task_id: int | None) -> str:
-    cycle_label = "cycle" if cycles == 1 else "cycles"
-    message = f"Start {cycles} {cycle_label}"
-    if handover_task_id is not None:
+def _task_budget_label(count: int) -> str:
+    if count == 1:
+        return "1 task"
+    return f"{count} task(s)"
+
+
+def _scaffold_task_budget_label(count: int) -> str:
+    if count == 1:
+        return "1 scaffold task"
+    return f"{count} scaffold task(s)"
+
+
+def _cycle_count_prompt(status: LaunchStatus) -> str:
+    """Ask for a task budget, and name the scaffold when a scored loop is open."""
+    pending = getattr(status, "pending_count", None)
+    if getattr(status, "iteration_open", False) and isinstance(pending, int) and pending > 0:
+        return (
+            "How many scaffold tasks to complete "
+            f"(pending scaffold: {pending}; these tasks are the scaffold)"
+        )
+    if getattr(status, "iteration_open", False):
+        return (
+            "How many tasks to complete "
+            "(scaffold is finished; the scored loop starts next)"
+        )
+    return "How many tasks to complete"
+
+
+def _format_cycles_confirm_message(
+    cycles: int,
+    handover_task_id: int | None,
+    *,
+    pending_count: int | None = None,
+    iteration_open: bool = False,
+) -> str:
+    if iteration_open and isinstance(pending_count, int) and pending_count > 0:
+        scaffold_label = _scaffold_task_budget_label(cycles)
+        if cycles >= pending_count:
+            return f"Start {scaffold_label}, then the scored loop?"
+        return (
+            f"Start {scaffold_label}? "
+            "The scored loop waits until the scaffold is finished."
+        )
+    if iteration_open:
+        return f"Start the scored loop ({_task_budget_label(cycles)})?"
+    message = f"Start {_task_budget_label(cycles)}"
+    if isinstance(handover_task_id, int) and handover_task_id > 0:
         message = f"{message} on task {handover_task_id}"
     return f"{message}?"
 
@@ -839,7 +1136,7 @@ def prompt_launch_choices(
     )
 
     cycles = ask.ask_int(
-        "Number of cycles",
+        _cycle_count_prompt(status),
         default=status.suggested_cycles,
         minimum=1,
     )
@@ -880,6 +1177,8 @@ def prompt_launch_choices(
         _format_cycles_confirm_message(
             cycles,
             getattr(status, "handover_task_id", None),
+            pending_count=getattr(status, "pending_count", None),
+            iteration_open=bool(getattr(status, "iteration_open", False)),
         ),
         default=True,
     ):
@@ -1014,6 +1313,8 @@ def resolve_launch_choices(
             _format_cycles_confirm_message(
                 resolved.cycles,
                 getattr(status, "handover_task_id", None),
+                pending_count=getattr(status, "pending_count", None),
+                iteration_open=bool(getattr(status, "iteration_open", False)),
             ),
             default=True,
         )
@@ -1077,6 +1378,22 @@ def _prompt_new_tag_name(default: str, prompts: LaunchPrompts) -> str | None:
     return resolved if resolved else default
 
 
+def _missing_objective_dispatch(status: LaunchStatus) -> LaunchDispatch | None:
+    """Stop launch when a stored yes left no objective after the scaffold."""
+    if getattr(status, "pending_count", None) != 0:
+        return None
+    tag = getattr(status, "active_tag", None) or status.config.tag
+    if not tag:
+        return None
+    from cyclopsctl.iteration import missing_iteration_objective_message
+
+    message = missing_iteration_objective_message(status.config.project_root, tag)
+    if not message:
+        return None
+    print(f"cyclopsctl: error: {message}", file=sys.stderr)
+    return LaunchDispatch(action=None, argv=None, exit_code=2)
+
+
 def format_phase_complete_hint(tag: str | None) -> str:
     """Return a nudge to start a new phase when the current tag's queue is done."""
     tag_label = f" '{tag}'" if tag else ""
@@ -1086,6 +1403,102 @@ def format_phase_complete_hint(tag: str | None) -> str:
         "`cyclopsctl launch --prd <new-prd.md>` (keeps this tag's history), or "
         "browse phases with `cyclopsctl tasks tags`."
     )
+
+
+def _initialize_project_for_prd_at_launch(
+    config: LaunchConfig,
+    *,
+    resolved_prd: Path,
+    tag: str | None,
+    profile: str | None,
+    assume_yes: bool,
+    bootstrap_model: str | None,
+    parse_model: str | None,
+    analyze_model: str | None,
+    stdin_is_tty: bool | None,
+    allow_phases: bool | None,
+    mark_cloud: bool | None,
+    allow_iteration: bool | None,
+    plain: bool,
+    stderr_is_tty: bool | None,
+    env: dict[str, str] | None,
+    which: Callable[[str], str | None] | None,
+    bridge_manager: Callable | None,
+) -> tuple[LaunchConfig, LaunchStatus | None, LaunchDispatch | None]:
+    """Initialize and parse an explicit ``--prd`` when launch runs before tasks exist."""
+    from cyclopsctl.tasks.parse_prd import PARSE_CANCELLED_USER_MESSAGE, ParseCancelled
+
+    try:
+        setup_config = resolve_project_setup_config(
+            project_root=config.project_root,
+            tag=tag,
+            prd_path=resolved_prd,
+            config_path=config.config_path,
+            current_handover=config.current_handover,
+            complexity_report=config.complexity_report,
+            ai_context=config.ai_context,
+            profile=profile,
+            assume_yes=assume_yes,
+            confirm_parse=False,
+            bootstrap_model=bootstrap_model,
+            parse_model=parse_model,
+            analyze_model=analyze_model,
+            allow_phases=allow_phases,
+            mark_cloud=mark_cloud,
+            allow_iteration=allow_iteration,
+        )
+        setup_result = run_project_setup(
+            setup_config,
+            backend=_resolve_launch_backend(config),
+            env=env,
+            stdin_is_tty=stdin_is_tty,
+        )
+    except ParseCancelled:
+        print(PARSE_CANCELLED_USER_MESSAGE, file=sys.stderr)
+        return config, None, LaunchDispatch(
+            action=LaunchAction.RUN,
+            argv=None,
+            exit_code=PARSE_CANCELLED_EXIT_CODE,
+        )
+    except ProjectSetupError as exc:
+        print(f"cyclopsctl: error: {exc}", file=sys.stderr)
+        return config, None, LaunchDispatch(
+            action=LaunchAction.RUN,
+            argv=None,
+            exit_code=GENERAL_EXIT_CODE,
+        )
+
+    if setup_result.repairs:
+        print(f"Applied: {', '.join(setup_result.repairs)}", file=sys.stderr)
+
+    updated_config_path = config.config_path
+    if updated_config_path is None:
+        default_toml = config.project_root / "cyclopsctl.toml"
+        if default_toml.is_file():
+            updated_config_path = default_toml
+
+    updated_config = LaunchConfig(
+        project_root=config.project_root,
+        first_prompt=config.first_prompt,
+        current_handover=config.current_handover,
+        update_handover=config.update_handover,
+        complexity_report=config.complexity_report,
+        ai_context=config.ai_context,
+        config_path=updated_config_path,
+        task_backend=config.task_backend,
+        tag=setup_result.tag,
+        plain=config.plain,
+        state_file=config.state_file,
+        history_file=config.history_file,
+    )
+    refreshed_status = gather_launch_status(
+        updated_config,
+        env=env,
+        which=which,
+        bridge_manager=bridge_manager,
+    )
+    print_launch_status(refreshed_status, plain=plain, stderr_is_tty=stderr_is_tty)
+    return updated_config, refreshed_status, None
 
 
 def _apply_prd_change_at_launch(
@@ -1099,6 +1512,7 @@ def _apply_prd_change_at_launch(
     plain: bool,
     stderr_is_tty: bool | None,
     prd_path: Path | None = None,
+    profile: str | None = None,
     bootstrap_model: str | None = None,
     parse_model: str | None = None,
     analyze_model: str | None = None,
@@ -1106,6 +1520,9 @@ def _apply_prd_change_at_launch(
     allow_phases: bool | None = None,
     mark_cloud: bool | None = None,
     allow_iteration: bool | None = None,
+    env: dict[str, str] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    bridge_manager: Callable | None = None,
 ) -> tuple[LaunchConfig, LaunchStatus | None, LaunchDispatch | None]:
     """
     Run PRD-change detection for launch RUN actions.
@@ -1113,25 +1530,12 @@ def _apply_prd_change_at_launch(
     Returns ``(config, status, None)`` on success. When ``status`` is not None the
     caller should use it instead of re-gathering. Returns early ``LaunchDispatch``
     when launch must stop. ``prd_path`` overrides the default ``prd.md`` so an
-    explicit ``--prd new-file.md`` starts a fresh phase tag.
+    explicit ``--prd new-file.md`` initializes a project without tasks or starts
+    a fresh phase tag when tasks already exist.
     """
     from cyclopsctl.tasks.parse_prd import ParseCancelled
 
-    if not is_project_initialized_for_launch(
-        config.project_root,
-        current_handover=config.current_handover,
-        update_handover=config.update_handover,
-        ai_context=config.ai_context,
-        tag=config.tag,
-    ):
-        message = format_init_required_message(config.project_root)
-        print(f"cyclopsctl: {message}", file=sys.stderr)
-        return config, None, LaunchDispatch(
-            action=LaunchAction.RUN,
-            argv=None,
-            exit_code=1,
-        )
-
+    resolved_prd: Path | None = None
     if prd_path is not None:
         resolved_prd = prd_path
         if not resolved_prd.is_absolute():
@@ -1143,7 +1547,43 @@ def _apply_prd_change_at_launch(
                 argv=None,
                 exit_code=GENERAL_EXIT_CODE,
             )
-    else:
+
+    if not is_project_initialized_for_launch(
+        config.project_root,
+        current_handover=config.current_handover,
+        update_handover=config.update_handover,
+        ai_context=config.ai_context,
+        tag=config.tag,
+    ):
+        if resolved_prd is not None:
+            return _initialize_project_for_prd_at_launch(
+                config,
+                resolved_prd=resolved_prd,
+                tag=tag,
+                profile=profile,
+                assume_yes=assume_yes,
+                bootstrap_model=bootstrap_model,
+                parse_model=parse_model,
+                analyze_model=analyze_model,
+                stdin_is_tty=stdin_is_tty,
+                allow_phases=allow_phases,
+                mark_cloud=mark_cloud,
+                allow_iteration=allow_iteration,
+                plain=plain,
+                stderr_is_tty=stderr_is_tty,
+                env=env,
+                which=which,
+                bridge_manager=bridge_manager,
+            )
+        message = format_init_required_message(config.project_root)
+        print(f"cyclopsctl: {message}", file=sys.stderr)
+        return config, None, LaunchDispatch(
+            action=LaunchAction.RUN,
+            argv=None,
+            exit_code=1,
+        )
+
+    if prd_path is None:
         # Bare launch tracks the PRD that produced the current tag (falling back
         # to prd.md), so a renamed phase file does not look like an attach repo.
         last = load_last_parsed_prd(config.project_root)
@@ -1237,6 +1677,104 @@ def _apply_prd_change_at_launch(
     return updated_config, refreshed_status, None
 
 
+def maybe_offer_upgrade_at_launch(
+    config: LaunchConfig,
+    *,
+    interactive: bool,
+    assume_yes: bool,
+    no_upgrade_prompt: bool = False,
+    prompts: LaunchPrompts | None = None,
+    stdout_or_stderr=None,
+) -> bool:
+    """Offer to apply a pending project upgrade before an interactive run.
+
+    Returns True only when the operator confirmed and ``apply_project_upgrade`` ran.
+    """
+    if no_upgrade_prompt:
+        return False
+
+    from cyclopsctl.upgrade import (
+        ProjectMetadataError,
+        apply_project_upgrade,
+        assess_project_upgrade,
+    )
+
+    stream = sys.stderr if stdout_or_stderr is None else stdout_or_stderr
+    try:
+        plan = assess_project_upgrade(config.project_root)
+    except ProjectMetadataError as exc:
+        print(f"cyclopsctl: warning: {exc}", file=stream)
+        return False
+
+    if plan.newer_than_installed:
+        print(
+            f"cyclopsctl: warning: project uses layout v{plan.recorded_layout_version}, "
+            f"newer than installed layout v{plan.current_layout_version}",
+            file=stream,
+        )
+        return False
+
+    if not plan.needs_upgrade:
+        return False
+
+    from_ = (
+        plan.recorded_layout_version
+        if plan.recorded_layout_version is not None
+        else "?"
+    )
+    to = plan.current_layout_version
+    n = len(plan.pending)
+    hint = (
+        f"cyclopsctl: project upgrade available (layout v{from_} -> v{to}, {n} pending) "
+        f"— run `cyclopsctl upgrade`"
+    )
+
+    if not interactive or assume_yes:
+        print(hint, file=stream)
+        return False
+
+    from cyclopsctl.phases.operator import agent_session_active
+    from cyclopsctl.status import cyclopsctl_run_active
+
+    if cyclopsctl_run_active(config.project_root) or agent_session_active():
+        print(
+            "cyclopsctl: a run or agent session is active — "
+            "run `cyclopsctl upgrade` when it finishes",
+            file=stream,
+        )
+        return False
+
+    if plan.pending:
+        ids = ", ".join(item.migration_id for item in plan.pending)
+        print(f"Pending migrations: {ids}", file=stream)
+        for item in plan.pending:
+            paths = ", ".join(item.affected_paths) if item.affected_paths else "(no paths)"
+            print(f"  {item.migration_id}: {paths}", file=stream)
+    else:
+        print(
+            f"Pending project upgrade: layout v{from_} -> v{to}",
+            file=stream,
+        )
+
+    ask = prompts or _DefaultLaunchPrompts()
+    if not ask.ask_confirm("Run project upgrade now?", default=False):
+        return False
+
+    try:
+        result = apply_project_upgrade(config.project_root)
+    except (ProjectMetadataError, OSError) as exc:
+        print(f"cyclopsctl: project upgrade failed: {exc}", file=stream)
+        return False
+    applied_ids = ", ".join(item.migration_id for item in result.applied) or "(none)"
+    backups = [path for item in result.applied for path in item.backup_paths]
+    backup_text = ", ".join(backups) if backups else "(none)"
+    print(
+        f"Applied project upgrade: {applied_ids}; backups: {backup_text}",
+        file=stream,
+    )
+    return True
+
+
 def run_launch(
     config: LaunchConfig,
     *,
@@ -1258,6 +1796,7 @@ def run_launch(
     doctor_fix: bool | None = None,
     no_new_tag: bool = False,
     assume_yes: bool = False,
+    no_upgrade_prompt: bool = False,
     bootstrap_model: str | None = None,
     parse_model: str | None = None,
     analyze_model: str | None = None,
@@ -1364,6 +1903,20 @@ def run_launch(
             exit_code=0,
         )
 
+    if maybe_offer_upgrade_at_launch(
+        display_config,
+        interactive=interactive,
+        assume_yes=assume_yes,
+        no_upgrade_prompt=no_upgrade_prompt,
+        prompts=prompts,
+    ):
+        status = gather_launch_status(
+            display_config,
+            env=env,
+            which=which,
+            bridge_manager=bridge_manager,
+        )
+
     display_config, prd_status, prd_dispatch = _apply_prd_change_at_launch(
         display_config,
         tag=tag if tag is not None else display_config.tag,
@@ -1374,6 +1927,7 @@ def run_launch(
         plain=use_plain,
         stderr_is_tty=stderr_is_tty,
         prd_path=prd,
+        profile=profile,
         bootstrap_model=bootstrap_model,
         parse_model=parse_model,
         analyze_model=analyze_model,
@@ -1381,6 +1935,9 @@ def run_launch(
         allow_phases=allow_phases,
         mark_cloud=mark_cloud,
         allow_iteration=allow_iteration,
+        env=env,
+        which=which,
+        bridge_manager=bridge_manager,
     )
     if prd_dispatch is not None:
         return prd_dispatch
@@ -1399,9 +1956,40 @@ def run_launch(
 
     effective_tag = tag if tag is not None else display_config.tag
 
+    try:
+        display_config, status = maybe_ensure_complexity_analysis_at_launch(
+            display_config,
+            status,
+            tag=effective_tag,
+            interactive=interactive,
+            assume_yes=assume_yes,
+            prompts=prompts,
+            analyze_model=analyze_model,
+            env=env,
+            which=which,
+            bridge_manager=bridge_manager,
+        )
+    except LaunchReadinessError as exc:
+        print(f"cyclopsctl: error: {exc}", file=sys.stderr)
+        return LaunchDispatch(
+            action=resolved_action,
+            argv=None,
+            exit_code=GENERAL_EXIT_CODE,
+        )
+
+    missing_objective = _missing_objective_dispatch(status)
+    if missing_objective is not None:
+        return missing_objective
+
     if getattr(status, "pending_count", None) == 0:
         hint_tag = effective_tag or getattr(status, "active_tag", None)
-        print(format_phase_complete_hint(hint_tag), file=sys.stderr)
+        if getattr(status, "iteration_open", False):
+            print(
+                "cyclopsctl: scaffold is finished and the scored loop is still pending.",
+                file=sys.stderr,
+            )
+        else:
+            print(format_phase_complete_hint(hint_tag), file=sys.stderr)
 
     try:
         if interactive and cycles is None:

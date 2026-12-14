@@ -65,8 +65,9 @@ def project_tree(tmp_path: Path) -> Path:
         "# Update\n\n## Cyclopsctl owns status and commits\n"
         "- **Do not** run `cyclopsctl tasks set-status`.\n"
         "- **Do not** run `git commit`.\n\n"
-        "Append CHANGELOG.md after the task.\n"
-        "Update README.md only when user-facing behavior changed.\n",
+        "Append one entry to `CHANGELOG.md` after the task.\n"
+        "Update `README.md` only when user-facing behavior changed.\n"
+        "Edit `ai-context/topics/<id>.md` when the handover says to.\n",
         encoding="utf-8",
     )
     (root / "ai-context.md").write_text(
@@ -242,6 +243,8 @@ def test_suggest_cycles():
     assert suggest_cycles(0) == 1
     assert suggest_cycles(3) == 3
     assert suggest_cycles(9) == 5
+    assert suggest_cycles(9, iteration_open=True) == 9
+    assert suggest_cycles(0, iteration_open=True) == 1
 
 
 def test_check_update_handover_and_ai_context(project_tree: Path):
@@ -307,6 +310,24 @@ def test_build_run_argv_includes_first_prompt_when_handover_not_ready(
     argv = build_run_argv(config, choices)
     assert "--first-prompt" in argv
     assert str(config.first_prompt) in argv
+
+
+def test_build_run_argv_skips_first_prompt_for_idle_queue(project_tree: Path):
+    (project_tree / "current-handover-prompt.md").write_text(
+        "# Task ID: 0\n\nQueue complete.\n",
+        encoding="utf-8",
+    )
+    config = _launch_config(project_tree)
+    choices = LaunchChoices(
+        cycles=1,
+        plain=False,
+        strict_handover=False,
+        fresh=False,
+        resume=False,
+        tag=None,
+    )
+    argv = build_run_argv(config, choices)
+    assert "--first-prompt" not in argv
 
 
 def test_build_run_argv_with_config_file(project_tree: Path, tmp_path: Path):
@@ -401,11 +422,52 @@ def test_prompt_launch_choices_mocked():
         fable_enabled=True,
     )
     assert prompts.prompts_seen == [
-        "Number of cycles",
+        "How many tasks to complete",
         "Composer tier for complexity 1-5",
         "Grok tier for complexity 6-8",
         _format_cycles_confirm_message(3, 14),
     ]
+
+
+def test_prompt_launch_choices_names_scaffold_when_iteration_is_open():
+    config = LaunchConfig(
+        project_root=Path("/tmp/project"),
+        first_prompt=Path("/tmp/project/first.md"),
+        current_handover=Path("/tmp/project/current.md"),
+        update_handover=Path("/tmp/project/update.md"),
+        complexity_report=Path("/tmp/project/report.json"),
+        ai_context=Path("/tmp/project/ai-context.md"),
+        tag="master",
+    )
+    launch_status = type(
+        "S",
+        (),
+        {
+            "config": config,
+            "suggested_cycles": 10,
+            "resume_available": False,
+            "handover_task_id": 1,
+            "pending_count": 10,
+            "iteration_open": True,
+        },
+    )()
+    prompts = FakePrompts(cycles=10)
+    choices = prompt_launch_choices(launch_status, prompts=prompts)
+    assert choices is not None
+    assert choices.cycles == 10
+    assert prompts.prompts_seen[0] == (
+        "How many scaffold tasks to complete "
+        "(pending scaffold: 10; these tasks are the scaffold)"
+    )
+    assert prompts.prompts_seen[-1] == "Start 10 scaffold task(s), then the scored loop?"
+
+
+def test_confirm_message_omits_task_zero():
+    assert _format_cycles_confirm_message(1, 0) == "Start 1 task?"
+    assert (
+        _format_cycles_confirm_message(4, 1, pending_count=10, iteration_open=True)
+        == "Start 4 scaffold task(s)? The scored loop waits until the scaffold is finished."
+    )
 
 
 def test_prompt_launch_choices_respects_no_fable_flag():
@@ -826,6 +888,13 @@ def test_run_launch_tty_only_prompts_for_cycles(project_tree: Path):
     ), patch(
         "cyclopsctl.launcher._apply_prd_change_at_launch",
         return_value=(_launch_config(project_tree), None, None),
+    ), patch(
+        "cyclopsctl.upgrade.assess_project_upgrade",
+        return_value=type(
+            "Plan",
+            (),
+            {"newer_than_installed": False, "needs_upgrade": False},
+        )(),
     ):
         mock_gather.return_value = type(
             "S",
@@ -861,7 +930,7 @@ def test_run_launch_tty_only_prompts_for_cycles(project_tree: Path):
     assert dispatch.argv is not None
     assert "--cycles" in dispatch.argv and "4" in dispatch.argv
     assert prompts.prompts_seen == [
-        "Number of cycles",
+        "How many tasks to complete",
         "Composer tier for complexity 1-5",
         "Grok tier for complexity 6-8",
         _format_cycles_confirm_message(4, 14),
@@ -1276,3 +1345,511 @@ def test_handle_launch_prd_change_passes_allow_iteration_to_resolver(
     )
     assert len(pipeline_configs) == 1
     assert pipeline_configs[0].allow_iteration is False
+
+
+def test_unscored_pending_task_ids_detects_stale_global_collision(project_tree: Path):
+    from cyclopsctl.launcher import unscored_pending_task_ids
+    from cyclopsctl.tasks.store import TaskStore
+
+    store = TaskStore(project_tree)
+    store.save_tag_tasks(
+        [{"id": 14, "title": "Different phase task", "status": "pending", "dependencies": []}],
+        tag="phase-two",
+        merge=False,
+    )
+    store.set_current_tag("phase-two")
+    # Global report has taskId 14 from a completely different phase/title
+    global_report = project_tree / ".cyclopsctl" / "reports" / "complexity-report.json"
+    global_report.write_text(
+        '{"complexityAnalysis": [{"taskId": 14, "taskTitle": "Old phase task", "modelTier": "low"}]}',
+        encoding="utf-8",
+    )
+
+    tag, unscored, can_hydrate = unscored_pending_task_ids(
+        project_tree,
+        tag="phase-two",
+        complexity_report=global_report,
+    )
+    assert tag == "phase-two"
+    assert unscored == [14]
+    assert can_hydrate is False
+
+
+def test_maybe_ensure_complexity_analysis_hydrates_missing_per_tag_report(project_tree: Path):
+    from cyclopsctl.launcher import (
+        gather_launch_status,
+        maybe_ensure_complexity_analysis_at_launch,
+    )
+    from cyclopsctl.tasks.store import TaskStore, tag_complexity_report_path
+
+    store = TaskStore(project_tree)
+    store.save_tag_tasks(
+        [
+            {
+                "id": 1,
+                "title": "Hydrated task",
+                "status": "pending",
+                "dependencies": [],
+                "modelTier": "high",
+                "tierReason": "Complex concurrency",
+            }
+        ],
+        tag="hydrate-tag",
+        merge=False,
+    )
+    store.set_current_tag("hydrate-tag")
+    cfg = _launch_config(project_tree, tag="hydrate-tag")
+    status = gather_launch_status(cfg)
+
+    per_tag = tag_complexity_report_path(project_tree, "hydrate-tag")
+    assert not per_tag.is_file()
+
+    updated_cfg, _ = maybe_ensure_complexity_analysis_at_launch(
+        cfg,
+        status,
+        tag="hydrate-tag",
+        interactive=False,
+        assume_yes=False,
+    )
+    assert per_tag.is_file()
+    assert updated_cfg.complexity_report == per_tag
+
+
+def test_maybe_ensure_complexity_analysis_runs_automatically_without_prompting(
+    project_tree: Path,
+):
+    from cyclopsctl.launcher import (
+        gather_launch_status,
+        maybe_ensure_complexity_analysis_at_launch,
+    )
+    from cyclopsctl.tasks.store import TaskStore, tag_complexity_report_path
+
+    store = TaskStore(project_tree)
+    store.save_tag_tasks(
+        [{"id": 1, "title": "Unscored task", "status": "pending", "dependencies": []}],
+        tag="unscored-tag",
+        merge=False,
+    )
+    store.set_current_tag("unscored-tag")
+    cfg = _launch_config(project_tree, tag="unscored-tag")
+    status = gather_launch_status(cfg)
+
+    called: list[str] = []
+
+    def fake_analyze(root: Path, *, tag: str | None = None, config=None) -> bool:
+        called.append(str(tag))
+        TaskStore(root).save_complexity_report(
+            {"complexityAnalysis": [{"taskId": 1, "taskTitle": "Unscored task", "modelTier": "medium"}]},
+            tag=tag,
+        )
+        return True
+
+    prompts = FakePrompts(confirm=False)
+    updated_cfg, _ = maybe_ensure_complexity_analysis_at_launch(
+        cfg,
+        status,
+        tag="unscored-tag",
+        interactive=True,
+        assume_yes=False,
+        prompts=prompts,
+        analyze_fn=fake_analyze,
+    )
+    assert called == ["unscored-tag"]
+    assert prompts.prompts_seen == []
+    assert updated_cfg.complexity_report == tag_complexity_report_path(project_tree, "unscored-tag")
+
+
+def test_maybe_ensure_complexity_analysis_runs_non_interactive_and_fails_if_still_unscored(
+    project_tree: Path, capsys
+):
+    from cyclopsctl.launcher import (
+        gather_launch_status,
+        maybe_ensure_complexity_analysis_at_launch,
+    )
+    from cyclopsctl.project_setup import LaunchReadinessError
+    from cyclopsctl.tasks.store import TaskStore
+
+    store = TaskStore(project_tree)
+    store.save_tag_tasks(
+        [{"id": 1, "title": "Unscored task", "status": "pending", "dependencies": []}],
+        tag="unscored-tag-2",
+        merge=False,
+    )
+    store.set_current_tag("unscored-tag-2")
+    cfg = _launch_config(project_tree, tag="unscored-tag-2")
+    status = gather_launch_status(cfg)
+
+    called: list[str] = []
+    with pytest.raises(LaunchReadinessError, match="still has 1 unscored task"):
+        maybe_ensure_complexity_analysis_at_launch(
+            cfg,
+            status,
+            tag="unscored-tag-2",
+            interactive=False,
+            assume_yes=False,
+            analyze_fn=lambda *a, **kw: called.append("ran") or True,
+        )
+    captured = capsys.readouterr()
+    assert called == ["ran"]
+    assert "running analyze-complexity automatically" in captured.err
+
+
+def test_maybe_ensure_complexity_analysis_raises_when_analyze_fails(project_tree: Path):
+    from cyclopsctl.launcher import (
+        gather_launch_status,
+        maybe_ensure_complexity_analysis_at_launch,
+    )
+    from cyclopsctl.project_setup import LaunchReadinessError
+    from cyclopsctl.tasks.store import TaskStore
+
+    store = TaskStore(project_tree)
+    store.save_tag_tasks(
+        [{"id": 1, "title": "Unscored task", "status": "pending", "dependencies": []}],
+        tag="unscored-tag-fail",
+        merge=False,
+    )
+    store.set_current_tag("unscored-tag-fail")
+    cfg = _launch_config(project_tree, tag="unscored-tag-fail")
+    status = gather_launch_status(cfg)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("bridge unavailable")
+
+    with pytest.raises(LaunchReadinessError, match="Automatic complexity analysis failed"):
+        maybe_ensure_complexity_analysis_at_launch(
+            cfg,
+            status,
+            tag="unscored-tag-fail",
+            interactive=True,
+            assume_yes=False,
+            analyze_fn=boom,
+        )
+
+
+class _StdinBomb:
+    def __getattr__(self, name: str):
+        raise AssertionError(f"unexpected stdin access: {name}")
+
+
+def _pending_upgrade_plan(root: Path):
+    from cyclopsctl.upgrade import MigrationDetection, UpgradePlan
+
+    return UpgradePlan(
+        project_root=root,
+        initialized=True,
+        current_layout_version=3,
+        recorded_layout_version=1,
+        installed_cyclopsctl_version="1.2.0",
+        recorded_cyclopsctl_version="1.0.0",
+        metadata_present=True,
+        newer_than_installed=False,
+        pending=(
+            MigrationDetection(
+                migration_id="layout-v2",
+                target_layout_version=2,
+                summary="layout",
+                affected_paths=("ai-context.md",),
+            ),
+        ),
+        advisories=(),
+    )
+
+
+def _upgrade_result(plan):
+    from cyclopsctl.upgrade import MigrationApplyResult, UpgradeResult
+
+    return UpgradeResult(
+        plan=plan,
+        applied=(
+            MigrationApplyResult(
+                migration_id="layout-v2",
+                changed_paths=("ai-context.md",),
+                backup_paths=(".cyclopsctl/backups/ai-context.md",),
+            ),
+        ),
+        metadata_written=True,
+        layout_version_after=3,
+        cyclopsctl_version_after="1.2.0",
+    )
+
+
+def _launch_status_stub(root: Path):
+    config = _launch_config(root)
+    return type(
+        "S",
+        (),
+        {
+            "config": config,
+            "checks": _passing_launch_checks(),
+            "handover_task_id": 14,
+            "next_task": NextTaskLookup.from_task(
+                NextTaskResult(
+                    task_id="14",
+                    title="Launcher",
+                    status=None,
+                    priority=None,
+                    complexity=None,
+                    tag=None,
+                )
+            ),
+            "pending_count": 2,
+            "suggested_cycles": 2,
+            "resume_available": False,
+            "next_task_error": None,
+            "profile_names": (),
+            "default_composer_tier": "standard",
+            "default_opus_enabled": True,
+            "iteration_open": False,
+        },
+    )()
+
+
+def _patch_launch_side_effects(root: Path):
+    status = _launch_status_stub(root)
+    return (
+        patch("cyclopsctl.launcher.gather_launch_status", return_value=status),
+        patch(
+            "cyclopsctl.launcher.maybe_repair_handover_at_launch",
+            side_effect=lambda config, status, **kwargs: (config, status, None),
+        ),
+        patch(
+            "cyclopsctl.launcher._apply_prd_change_at_launch",
+            return_value=(_launch_config(root), None, None),
+        ),
+        patch(
+            "cyclopsctl.launcher.maybe_ensure_complexity_analysis_at_launch",
+            side_effect=lambda config, status, **kwargs: (config, status),
+        ),
+    )
+
+
+def _inactive_operator_session(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "cyclopsctl.status.cyclopsctl_run_active",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        "cyclopsctl.phases.operator.agent_session_active",
+        lambda *args, **kwargs: False,
+    )
+
+
+def _accept_cycle_confirm(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "cyclopsctl.launcher._DefaultLaunchPrompts.ask_confirm",
+        lambda self, prompt, default=False: True,
+    )
+
+
+def test_upgrade_prompt_decline_continues_launch(project_tree: Path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", _StdinBomb())
+    _inactive_operator_session(monkeypatch)
+    _accept_cycle_confirm(monkeypatch)
+    plan = _pending_upgrade_plan(project_tree)
+    prompts = FakePrompts(confirm=False)
+    gather, repair, prd, complexity = _patch_launch_side_effects(project_tree)
+    with gather as mock_gather, repair, prd, complexity, patch(
+        "cyclopsctl.upgrade.assess_project_upgrade", return_value=plan
+    ) as mock_assess, patch("cyclopsctl.upgrade.apply_project_upgrade") as mock_apply:
+        dispatch = run_launch(
+            _launch_config(project_tree),
+            action="run",
+            cycles=1,
+            stdin_is_tty=True,
+            stderr_is_tty=False,
+            prompts=prompts,
+        )
+
+    captured = capsys.readouterr()
+    assert dispatch.exit_code == 0
+    assert dispatch.argv is not None
+    assert prompts.prompts_seen == ["Run project upgrade now?"]
+    mock_assess.assert_called_once()
+    mock_apply.assert_not_called()
+    assert mock_gather.call_count == 1
+    assert "layout-v2" in captured.err
+    assert "ai-context.md" in captured.err
+
+
+def test_upgrade_prompt_confirm_applies_and_regathers_status(
+    project_tree: Path, monkeypatch, capsys
+):
+    monkeypatch.setattr(sys, "stdin", _StdinBomb())
+    _inactive_operator_session(monkeypatch)
+    _accept_cycle_confirm(monkeypatch)
+    plan = _pending_upgrade_plan(project_tree)
+    prompts = FakePrompts(confirm=True)
+    gather, repair, prd, complexity = _patch_launch_side_effects(project_tree)
+    with gather as mock_gather, repair, prd, complexity, patch(
+        "cyclopsctl.upgrade.assess_project_upgrade", return_value=plan
+    ), patch(
+        "cyclopsctl.upgrade.apply_project_upgrade", return_value=_upgrade_result(plan)
+    ) as mock_apply:
+        dispatch = run_launch(
+            _launch_config(project_tree),
+            action="run",
+            cycles=1,
+            stdin_is_tty=True,
+            stderr_is_tty=False,
+            prompts=prompts,
+        )
+
+    captured = capsys.readouterr()
+    assert dispatch.exit_code == 0
+    assert dispatch.argv is not None
+    mock_apply.assert_called_once_with(project_tree.resolve())
+    assert mock_gather.call_count == 2
+    assert "Applied project upgrade: layout-v2" in captured.err
+    assert ".cyclopsctl/backups/ai-context.md" in captured.err
+
+
+def test_upgrade_non_interactive_prints_hint_without_stdin(
+    project_tree: Path, monkeypatch, capsys
+):
+    monkeypatch.setattr(sys, "stdin", _StdinBomb())
+    _inactive_operator_session(monkeypatch)
+    plan = _pending_upgrade_plan(project_tree)
+    gather, repair, prd, complexity = _patch_launch_side_effects(project_tree)
+    with gather, repair, prd, complexity, patch(
+        "cyclopsctl.upgrade.assess_project_upgrade", return_value=plan
+    ), patch("cyclopsctl.upgrade.apply_project_upgrade") as mock_apply:
+        dispatch = run_launch(
+            _launch_config(project_tree),
+            action="run",
+            cycles=1,
+            stdin_is_tty=False,
+            stderr_is_tty=False,
+        )
+
+    captured = capsys.readouterr()
+    assert dispatch.argv is not None
+    mock_apply.assert_not_called()
+    assert (
+        "cyclopsctl: project upgrade available (layout v1 -> v3, 1 pending) "
+        "— run `cyclopsctl upgrade`"
+    ) in captured.err
+
+
+def test_upgrade_assume_yes_never_reads_stdin(project_tree: Path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", _StdinBomb())
+    _inactive_operator_session(monkeypatch)
+    plan = _pending_upgrade_plan(project_tree)
+    prompts = FakePrompts(confirm=True)
+    gather, repair, prd, complexity = _patch_launch_side_effects(project_tree)
+    with gather, repair, prd, complexity, patch(
+        "cyclopsctl.upgrade.assess_project_upgrade", return_value=plan
+    ), patch("cyclopsctl.upgrade.apply_project_upgrade") as mock_apply:
+        dispatch = run_launch(
+            _launch_config(project_tree),
+            action="run",
+            cycles=1,
+            assume_yes=True,
+            stdin_is_tty=True,
+            stderr_is_tty=False,
+            prompts=prompts,
+        )
+
+    captured = capsys.readouterr()
+    assert dispatch.argv is not None
+    mock_apply.assert_not_called()
+    assert prompts.prompts_seen == []
+    assert "project upgrade available" in captured.err
+
+
+def test_upgrade_no_upgrade_prompt_skips_entirely(project_tree: Path, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", _StdinBomb())
+    _accept_cycle_confirm(monkeypatch)
+    gather, repair, prd, complexity = _patch_launch_side_effects(project_tree)
+    with gather, repair, prd, complexity, patch(
+        "cyclopsctl.upgrade.assess_project_upgrade"
+    ) as mock_assess:
+        dispatch = run_launch(
+            _launch_config(project_tree),
+            action="run",
+            cycles=1,
+            stdin_is_tty=True,
+            stderr_is_tty=False,
+            no_upgrade_prompt=True,
+            prompts=FakePrompts(confirm=True),
+        )
+
+    assert dispatch.argv is not None
+    mock_assess.assert_not_called()
+
+
+def test_upgrade_doctor_and_models_skip_the_check(project_tree: Path):
+    gather, repair, prd, complexity = _patch_launch_side_effects(project_tree)
+    with gather, repair, prd, complexity, patch(
+        "cyclopsctl.upgrade.assess_project_upgrade"
+    ) as mock_assess:
+        doctor = run_launch(
+            _launch_config(project_tree),
+            action="doctor",
+            stdin_is_tty=True,
+            stderr_is_tty=False,
+            prompts=FakePrompts(confirm=True),
+        )
+        models = run_launch(
+            _launch_config(project_tree),
+            action="models",
+            stdin_is_tty=True,
+            stderr_is_tty=False,
+            prompts=FakePrompts(confirm=True),
+        )
+
+    assert doctor.action == LaunchAction.DOCTOR
+    assert models.action == LaunchAction.MODELS
+    mock_assess.assert_not_called()
+
+
+def test_upgrade_active_run_or_agent_skips_prompt(
+    project_tree: Path, monkeypatch, capsys
+):
+    monkeypatch.setattr(sys, "stdin", _StdinBomb())
+    _accept_cycle_confirm(monkeypatch)
+    plan = _pending_upgrade_plan(project_tree)
+    prompts = FakePrompts(confirm=True)
+    gather, repair, prd, complexity = _patch_launch_side_effects(project_tree)
+
+    def _launch(*, run_active: bool, agent_active: bool) -> str:
+        monkeypatch.setattr(
+            "cyclopsctl.status.cyclopsctl_run_active",
+            lambda *args, **kwargs: run_active,
+        )
+        monkeypatch.setattr(
+            "cyclopsctl.phases.operator.agent_session_active",
+            lambda *args, **kwargs: agent_active,
+        )
+        with gather, repair, prd, complexity, patch(
+            "cyclopsctl.upgrade.assess_project_upgrade", return_value=plan
+        ), patch("cyclopsctl.upgrade.apply_project_upgrade") as mock_apply:
+            dispatch = run_launch(
+                _launch_config(project_tree),
+                action="run",
+                cycles=1,
+                stdin_is_tty=True,
+                stderr_is_tty=False,
+                prompts=prompts,
+            )
+        assert dispatch.argv is not None
+        mock_apply.assert_not_called()
+        captured = capsys.readouterr()
+        return captured.err
+
+    run_err = _launch(run_active=True, agent_active=False)
+    assert "active" in run_err
+    assert prompts.prompts_seen == []
+
+    agent_err = _launch(run_active=False, agent_active=True)
+    assert "active" in agent_err
+    assert prompts.prompts_seen == []
+
+
+def test_launch_parser_accepts_no_upgrade_prompt():
+    from cyclopsctl.cli import _build_parser
+
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["launch", "--no-upgrade-prompt", "--action", "run", "--cycles", "1"]
+    )
+    assert args.no_upgrade_prompt is True

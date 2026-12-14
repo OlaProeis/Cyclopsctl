@@ -383,7 +383,7 @@ def test_e2e_success_stops_after_configured_cycles(project_tree: Path, monkeypat
 
     captured = capsys.readouterr()
     assert code == 0
-    assert "Completed 2 verified cycle(s)" in captured.err
+    assert "Completed 2 task(s)" in captured.err
     assert "Run summary" in captured.err
     assert "Task ID" in captured.err
 

@@ -6,10 +6,10 @@
 
 | `FailureClass` | Value | When |
 |----------------|-------|------|
-| `INFRA_TRANSIENT` | `infra_transient` | Host pressure, a transient bridge or transport drop, or `OSError` / `TimeoutError` / `subprocess.TimeoutExpired` |
+| `INFRA_TRANSIENT` | `infra_transient` | Host pressure, `SdkBridgeError`, a transient bridge or transport drop, or `OSError` / `TimeoutError` / `subprocess.TimeoutExpired` |
 | `TASK_EXECUTION` | `task_execution` | Path breach, task commit, parallel checkout, verification, and handover failures, plus any other `AgentRunError` |
 | `ORCHESTRATOR_INTERNAL` | `orchestrator_internal` | Any other `Exception` (`AttributeError`, `KeyError`, `TypeError`, `ValueError`, `RuntimeError`, and so on) |
-| `OPERATOR_REQUIRED` | `operator_required` | Config, preflight, phase definition, parse cancel, blocked queue, and agent billing, non-transient startup, or unrecoverable auth |
+| `OPERATOR_REQUIRED` | `operator_required` | Config, `EnvLoadError`, preflight, phase definition, `TaskSelectionError`, parse cancel, blocked queue, and agent billing, non-transient startup, or unrecoverable auth |
 
 `TimeoutError` is an `OSError`, so the stdlib branch covers both.
 

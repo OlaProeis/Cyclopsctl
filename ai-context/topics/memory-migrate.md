@@ -1,7 +1,7 @@
 ---
 id: memory-migrate
-description: Shared ai-context policy-form migration helpers
-paths: src/cyclopsctl/memory_migrate.py, src/cyclopsctl/memory_cli.py, tests/test_migrate.py
+description: Policy-form migrate helper
+paths: src/cyclopsctl/memory_migrate.py
 tags: memory
 ---
 

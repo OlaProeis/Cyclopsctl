@@ -150,9 +150,33 @@ def is_backend_rejection_code(code: str | None) -> bool:
     return any(hint in lowered for hint in _BACKEND_REJECTION_HINTS)
 
 
+_PROVIDER_CONTENT_REFUSAL_HINTS: tuple[str, ...] = (
+    "refused to serve this request",
+    "based on the content",
+    "content policy",
+    "content filter",
+    "safety policy",
+    "safety filter",
+    "blocked by safety",
+)
+
+
+def is_provider_content_refusal_code(code: str | None) -> bool:
+    """Whether text names an upstream provider content or safety refusal.
+
+    Such failures need a different model/provider, not the same-agent continue
+    path. Unknown or empty input yields ``False``.
+    """
+    if not code:
+        return False
+    lowered = code.lower()
+    return any(hint in lowered for hint in _PROVIDER_CONTENT_REFUSAL_HINTS)
+
+
 __all__ = [
     "bridge_state_root",
     "configure_bridge_state_root",
     "is_backend_rejection_code",
+    "is_provider_content_refusal_code",
     "lookup_run_error_code",
 ]

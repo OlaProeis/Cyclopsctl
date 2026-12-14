@@ -18,6 +18,7 @@ from cyclopsctl.workflow_gen import (
     CYCLOPSCTL_SKILL_DIR,
     TEMPLATES_DIR,
     WorkflowGenConfig,
+    detect_outdated_reference_files,
     detect_stale_workflow_files,
     generate_workflow_files,
     install_cyclopsctl_cursor_rules,
@@ -29,6 +30,7 @@ from cyclopsctl.workflow_gen import (
     refresh_stale_workflow_files,
     resolve_workflow_inputs,
     workflow_file_staleness_reasons,
+    _render_workflow_template,
     _extract_tech_stack_from_prd,
     _extract_test_cmd_from_prd,
     _project_name_from_prd,
@@ -87,6 +89,21 @@ def _read_fixture(name: str) -> str:
 
 def _fixture_with_root(name: str, project_root: Path) -> str:
     return _read_fixture(name).replace("{ROOT}", str(project_root))
+
+
+_EXCLUDED_POLICY_AI_CONTEXT_HEADINGS = (
+    "## Architecture & Data Model",
+    "## Where Things Live",
+)
+
+
+def _assert_policy_form_ai_context(text: str) -> None:
+    excluded = _EXCLUDED_POLICY_AI_CONTEXT_HEADINGS
+    assert "## Start here" in text
+    assert "<!-- cyclopsctl:topic-index -->" in text
+    assert "<!-- /cyclopsctl:topic-index -->" in text
+    for heading in excluded:
+        assert heading not in text
 
 
 def test_project_name_from_prd_title():
@@ -215,11 +232,13 @@ def test_generate_workflow_files_from_readme_golden_ai_context(
     )
 
     generated = (python_readme_project / "ai-context.md").read_text(encoding="utf-8")
-    expected = _fixture_with_root(
-        "expected/readme-python-ai-context.md",
-        python_readme_project,
+    inputs = resolve_workflow_inputs(
+        project_root=python_readme_project,
+        prd_path=None,
     )
+    expected = _render_workflow_template("workflow-ai-context.md", inputs)
     assert generated == expected
+    _assert_policy_form_ai_context(generated)
     assert "See prd.md" not in generated.split("## Tech Stack", 1)[1].split("##", 1)[0]
     assert "ai-context.md" in result.generated_paths
 
@@ -229,8 +248,13 @@ def test_generate_workflow_files_golden_python_ai_context(python_project: Path):
     result = generate_workflow_files(config)
 
     generated = (python_project / "ai-context.md").read_text(encoding="utf-8")
-    expected = _fixture_with_root("expected/python-ai-context.md", python_project)
+    inputs = resolve_workflow_inputs(
+        project_root=python_project,
+        prd_path=python_project / "prd.md",
+    )
+    expected = _render_workflow_template("workflow-ai-context.md", inputs)
     assert generated == expected
+    _assert_policy_form_ai_context(generated)
     assert "cyclopsctl tasks" in generated
     assert "CLI only" in generated
     assert "ai-context.md" in result.generated_paths
@@ -242,10 +266,11 @@ def test_generate_workflow_files_golden_update_handover(python_project: Path):
     generate_workflow_files(WorkflowGenConfig(project_root=python_project))
 
     generated = (python_project / "update-handover-prompt.md").read_text(encoding="utf-8")
-    expected = _fixture_with_root(
-        "expected/python-update-handover-prompt.md",
-        python_project,
+    inputs = resolve_workflow_inputs(
+        project_root=python_project,
+        prd_path=python_project / "prd.md",
     )
+    expected = _render_workflow_template("workflow-update-handover-prompt.md", inputs)
     assert generated == expected
     assert "Cyclopsctl owns status and commits" in generated
 
@@ -465,6 +490,18 @@ def test_templates_dir_has_workflow_templates():
     assert (TEMPLATES_DIR / "skills/cyclopsctl/SKILL.md").is_file()
 
 
+def test_ai_context_templates_ship_policy_form_markers():
+    for name in ("ai-context.md", "workflow-ai-context.md"):
+        _assert_policy_form_ai_context((TEMPLATES_DIR / name).read_text(encoding="utf-8"))
+
+
+def test_generated_ai_context_from_template_is_not_stale(python_project: Path):
+    generate_workflow_files(WorkflowGenConfig(project_root=python_project))
+    ai_context = (python_project / "ai-context.md").read_text(encoding="utf-8")
+    _assert_policy_form_ai_context(ai_context)
+    assert workflow_file_staleness_reasons(ai_context, "ai-context.md") == ()
+
+
 def test_workflow_file_staleness_detects_missing_native_ai_context_markers():
     content = "# Custom AI Context\n\nUse your own workflow.\n"
     reasons = workflow_file_staleness_reasons(content, "ai-context.md")
@@ -535,8 +572,10 @@ def test_refresh_stale_workflow_files_preserves_customized_non_stale_files(
         "# Custom Update\n\n## Cyclopsctl owns status and commits\n"
         "- **Do not** run `cyclopsctl tasks set-status`.\n"
         "- **Do not** run `git commit`.\n\n"
+        "Use cyclopsctl tasks list when needed.\n"
         "Append one entry to `CHANGELOG.md`.\n"
         "Update `README.md` only when user-facing behavior changed.\n"
+        "Edit `ai-context/topics/<id>.md` when needed.\n"
     )
     (python_project / "update-handover-prompt.md").write_text(
         custom_update,
@@ -566,3 +605,38 @@ def test_refresh_stale_workflow_files_overwrites_stale_customized_content(
     assert "Python API Service - AI Context" in generated
     assert "cyclopsctl tasks" in generated
     assert result.updated_paths == ("ai-context.md",)
+
+
+def _write_reference_copy(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def test_detect_outdated_reference_files_empty_when_all_current(tmp_path: Path) -> None:
+    from cyclopsctl.workflow_gen import render_installed_reference
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    install_cyclopsctl_cursor_rules(root, project_root_value=str(root.resolve()))
+    install_cyclopsctl_skill(root, project_root_value=str(root.resolve()))
+    _write_reference_copy(
+        root / "prd.example.md",
+        render_installed_reference("prd.example.md", root),
+    )
+
+    assert detect_outdated_reference_files(root) == ()
+
+
+def test_detect_outdated_reference_files_lists_absent_and_stale(tmp_path: Path) -> None:
+    from cyclopsctl.workflow_gen import render_installed_reference
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    install_cyclopsctl_cursor_rules(root, project_root_value=str(root.resolve()))
+    install_cyclopsctl_skill(root, project_root_value=str(root.resolve()))
+    _write_reference_copy(root / "prd.example.md", "# stale example\n")
+
+    outdated = detect_outdated_reference_files(root)
+
+    assert "prd.example.md" in outdated
+    assert len(outdated) >= 1

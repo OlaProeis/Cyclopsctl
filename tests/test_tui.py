@@ -524,6 +524,43 @@ def test_begin_maintenance_dashboard_renders_single_column_view():
     assert "Implementation" not in rendered
 
 
+def test_begin_context_review_dashboard_renders_single_column_view_and_heartbeat():
+    now = [100.0]
+    state = RunDashboardState()
+    logger = RichCycleLogger(state=state, _monotonic=lambda: now[0])
+    logger.begin_context_review_dashboard(
+        10,
+        10,
+        10,
+        "2 finding(s): over-budget, index",
+        model_id="composer-2.5",
+    )
+    logger.set_context_review_agent("agent-review-123")
+    logger.append_activity("edit · ai-context/topics/upgrade.md")
+    rendered = _render_to_text(state, now=100.0)
+    assert "Cycle 10/10" in rendered
+    assert "Context review" in rendered
+    assert "End-of-run context review" in rendered
+    assert "2 finding(s): over-budget, index" in rendered
+    assert "composer-2.5" in rendered
+    assert "agent-review-123" in rendered
+    assert "context-review" in rendered
+    assert "End-of-run context review agent" in rendered
+    assert "edit · ai-context/topics/upgrade.md" in rendered
+    assert "Resolve next task" not in rendered
+    assert "Implementation" not in rendered
+
+    # Heartbeat activates once the context review agent goes quiet past the idle threshold.
+    assert render_heartbeat(state, now=125.0) is not None
+
+    logger.end_context_review_dashboard(ok=True)
+    assert render_heartbeat(state, now=140.0) is None
+    assert state.context_review_step_status is StepStatus.DONE
+
+    logger.end_context_review_dashboard(ok=False)
+    assert state.context_review_step_status is StepStatus.FAILED
+
+
 def test_plain_logger_emits_suite_events_to_jsonl(tmp_path: Path):
     jsonl = tmp_path / "cycles.jsonl"
     logger = CycleLogger(jsonl_path=jsonl)

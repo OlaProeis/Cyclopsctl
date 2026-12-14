@@ -18,7 +18,7 @@
 3. Raises `ProjectMetadataError` if `plan.newer_than_installed` is `True`, without writing any files.
 4. Returns `UpgradeResult(..., applied=(), metadata_written=False)` when the directory is uninitialized or already current on both layout version and `cyclopsctlVersion`.
 5. When `not plan.needs_upgrade` and only `cyclopsctlVersion` differs, rewrites `.cyclopsctl/project.json` preserving `_extra`, `layout_version`, and `applied_migrations`, and returns `metadata_written=True, applied=()`.
-6. Otherwise iterates `MIGRATIONS`, re-checking `migration.detect(project_root)` on the current on-disk state before calling `migration.apply(project_root)` so downstream steps see post-migration files.
+6. Otherwise iterates `MIGRATIONS`, re-checking `migration.detect(project_root)` on the current on-disk state before calling `migration.apply(project_root)` so downstream steps see post-migration files. If a later migration raises, any earlier migrations that already succeeded are persisted into `.cyclopsctl/project.json`'s `appliedMigrations` **without** bumping `layoutVersion` to `CURRENT_LAYOUT_VERSION`, and `ProjectMetadataError` is raised cleanly.
 7. Deduplicates `applied_migrations` (preserving existing order and unknown `_extra` keys) and atomically writes `.cyclopsctl/project.json` at `CURRENT_LAYOUT_VERSION` via `save_project_metadata`.
 
 ## Import Boundary

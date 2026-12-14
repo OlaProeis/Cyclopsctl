@@ -736,7 +736,9 @@ def _install_pipeline_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     def fake_capability(*_args: object, **_kwargs: object) -> object:
-        return SimpleNamespace(allow_phases=False, mark_cloud=False)
+        return SimpleNamespace(
+            allow_phases=False, mark_cloud=False, allow_iteration=False
+        )
 
     monkeypatch.setattr(
         "cyclopsctl.tasks.bootstrap_model.resolve_bootstrap_tasks_settings",
@@ -802,6 +804,59 @@ def test_decline_after_new_tag_restores_store(
     )
     assert state_doc["currentTag"] == "master"
     assert not (project_root / LAST_PARSED_PRD_REL).is_file()
+
+
+def test_failed_parse_of_a_new_tag_drops_the_copied_tasks(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    master_tasks = [_task(1, title="Already done", status="done")]
+    _seed_tasks_store(project_root, current_tag="master", tags={"master": master_tasks})
+    _install_pipeline_stubs(monkeypatch)
+
+    handover = project_root / "current-handover-prompt.md"
+    handover.write_text("# stub\n", encoding="utf-8")
+    report = project_root / ".cyclopsctl" / "reports" / "complexity-report.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    ai_context = project_root / "ai-context.md"
+    ai_context.write_text("# AI\n", encoding="utf-8")
+
+    backend = NativeTaskBackend()
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("bridge read failed")
+
+    backend.parse_prd = _boom  # type: ignore[method-assign]
+
+    config = NewTagPipelineConfig(
+        current_handover=handover,
+        complexity_report=report,
+        ai_context=ai_context,
+        backend=backend,
+        stdin_is_tty=False,
+        assume_yes=True,
+    )
+    state = NewTagPipelineState(create_tag=True)
+
+    with pytest.raises(RuntimeError, match="bridge read failed"):
+        run_new_tag_pipeline(
+            project_root,
+            project_root / "prd.md",
+            "task-context",
+            None,
+            config,
+            state,
+        )
+
+    stored = json.loads(
+        (project_root / ".cyclopsctl" / "tasks" / "tasks.json").read_text(encoding="utf-8")
+    )
+    assert "task-context" not in stored
+    assert stored["master"]["tasks"][0]["title"] == "Already done"
+    state_doc = json.loads(
+        (project_root / ".cyclopsctl" / "tasks" / "state.json").read_text(encoding="utf-8")
+    )
+    assert state_doc["currentTag"] == "master"
 
 
 def test_decline_while_reparse_existing_tag_keeps_tag(

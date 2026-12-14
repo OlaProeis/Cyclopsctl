@@ -10,15 +10,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from cursor_sdk import LocalAgentOptions, ModelSelection
+
+from cyclopsctl.runner import sdk_supports_tools
 from cyclopsctl.sdk_bridge import (
     ManagedBridge,
     SdkBridgeError,
     bridge_env_configured,
+    create_local_agent,
     ensure_sdk_bridge,
     launch_bridge_for_windows,
     managed_sdk_bridge,
     needs_windows_bridge_bootstrap,
 )
+from cyclopsctl.loop import RunLoopCycleSession
+from cyclopsctl.parallel_schedule import run_loop_setting_sources
 
 
 READY_LINE = (
@@ -646,6 +652,180 @@ def test_cli_bootstrap_uses_managed_bridge(project_tree: Path, monkeypatch: pyte
     assert code == 0
     mock_bridge.assert_called_once_with(project_tree.resolve())
     mock_bootstrap.assert_called_once()
+
+
+class _FakeAgent:
+    def __init__(self, agent_id: str = "agent-test") -> None:
+        self.agent_id = agent_id
+
+
+def test_sdk_supports_tools_false_when_agent_options_lacks_tools():
+    import types
+
+    fake_module = types.ModuleType("cursor_sdk")
+    fake_module.AgentOptions = type("AgentOptions", (), {})
+    with patch.dict("sys.modules", {"cursor_sdk": fake_module}):
+        assert sdk_supports_tools() is False
+
+
+def test_sdk_supports_tools_true_when_agent_options_has_tools():
+    import types
+
+    class AgentOptions:
+        tools = None
+
+    fake_module = types.ModuleType("cursor_sdk")
+    fake_module.AgentOptions = AgentOptions
+    with patch.dict("sys.modules", {"cursor_sdk": fake_module}):
+        assert sdk_supports_tools() is True
+
+
+def test_sdk_supports_tools_lazy_imports_cursor_sdk_on_call():
+    import builtins
+    import types
+
+    from cyclopsctl import runner as runner_module
+
+    class AgentOptions:
+        tools = None
+
+    fake_module = types.ModuleType("cursor_sdk")
+    fake_module.AgentOptions = AgentOptions
+    imports: list[str] = []
+    real_import = builtins.__import__
+
+    def tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "cursor_sdk":
+            imports.append(name)
+            return fake_module
+        return real_import(name, globals, locals, fromlist, level)
+
+    with patch("builtins.__import__", side_effect=tracking_import):
+        assert runner_module.sdk_supports_tools() is True
+    assert imports == ["cursor_sdk"]
+
+
+def test_create_local_agent_omits_tools_by_default(tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    def fake_create(**kwargs: object) -> _FakeAgent:
+        captured.update(kwargs)
+        return _FakeAgent()
+
+    model = ModelSelection(id="composer-2.5")
+    create_local_agent(
+        model=model,
+        project_root=tmp_path,
+        create_agent=fake_create,
+    )
+
+    assert "tools" not in captured
+    assert "disallowed_tools" not in captured
+    assert "options" not in captured
+
+
+def test_create_local_agent_forwards_tools(tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    def fake_create(**kwargs: object) -> _FakeAgent:
+        captured.update(kwargs)
+        return _FakeAgent()
+
+    model = ModelSelection(id="composer-2.5")
+    with patch("cyclopsctl.runner.sdk_supports_tools", return_value=True):
+        create_local_agent(
+            model=model,
+            project_root=tmp_path,
+            create_agent=fake_create,
+            tools=["read"],
+        )
+
+    assert captured.get("options") == {"tools": ["read"]}
+
+
+def test_create_local_agent_omits_setting_sources_by_default(tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    def fake_create(**kwargs: object) -> _FakeAgent:
+        captured.update(kwargs)
+        return _FakeAgent()
+
+    model = ModelSelection(id="composer-2.5")
+    agent = create_local_agent(
+        model=model,
+        project_root=tmp_path,
+        create_agent=fake_create,
+    )
+
+    assert agent.agent_id == "agent-test"
+    local = captured["local"]
+    assert isinstance(local, LocalAgentOptions)
+    assert local.cwd == str(tmp_path)
+    assert local.setting_sources is None
+
+
+def test_create_local_agent_forwards_empty_setting_sources(tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    def fake_create(**kwargs: object) -> _FakeAgent:
+        captured.update(kwargs)
+        return _FakeAgent()
+
+    model = ModelSelection(id="composer-2.5")
+    create_local_agent(
+        model=model,
+        project_root=tmp_path,
+        create_agent=fake_create,
+        setting_sources=[],
+    )
+
+    local = captured["local"]
+    assert isinstance(local, LocalAgentOptions)
+    assert local.setting_sources == []
+
+
+def test_run_loop_implementation_passes_empty_setting_sources(tmp_path: Path):
+    seen: list[list[str] | None] = []
+
+    class _FakeAgentImpl:
+        agent_id = "agent-loop"
+        closed = False
+
+        def send(self, _prompt: str):
+            from cursor_sdk import RunResult
+
+            class _Run:
+                id = "run-1"
+                agent_id = "agent-loop"
+
+                def wait(self) -> RunResult:
+                    return RunResult(
+                        id=self.id,
+                        agent_id=self.agent_id,
+                        status="finished",
+                    )
+
+            return _Run()
+
+        def close(self) -> None:
+            self.closed = True
+
+    def fake_create(**kwargs: object) -> _FakeAgentImpl:
+        local = kwargs.get("local")
+        if isinstance(local, LocalAgentOptions):
+            seen.append(local.setting_sources)
+        return _FakeAgentImpl()
+
+    session = RunLoopCycleSession(
+        model=ModelSelection(id="composer-2.5"),
+        project_root=tmp_path,
+        agent_setting_sources=run_loop_setting_sources(),
+        create_agent=fake_create,
+    )
+    session.start_implementation("implement task")
+
+    assert seen == [[]]
+    session.close()
 
 
 def test_cli_bootstrap_sync_handover_skips_managed_bridge(

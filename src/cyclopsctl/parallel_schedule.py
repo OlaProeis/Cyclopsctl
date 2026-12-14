@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+
+def run_loop_setting_sources() -> list[str]:
+    """``setting_sources`` for run-loop agents (empty list blocks cursor rules)."""
+    return []
+
 import json
 import os
 import shutil
@@ -15,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from cyclopsctl.git_summary import RunFn
+from cyclopsctl.subprocess_util import run_text
 from cyclopsctl.prompt import (
     AiContextAttachment,
     HandoverTestBudget,
@@ -33,6 +39,7 @@ from cyclopsctl.task_commit import (
     _normalize_task_paths,
     capture_porcelain,
     commit_baseline_path,
+    TaskCommitError,
     commit_staged_plan,
     delete_commit_baseline,
     ensure_commit_baseline,
@@ -355,6 +362,7 @@ def render_parallel_worktree_handover(
     from cyclopsctl.bootstrap import (
         _complexity_for_task,
         _detect_git_branch,
+        _hydrate_model_tier_from_report,
         _replace_complexity,
         _tech_stack_from_existing_handover,
         _verification_command_from_existing_handover,
@@ -378,6 +386,7 @@ def render_parallel_worktree_handover(
         ) from exc
 
     report = load_complexity_report(report_path)
+    task_detail = _hydrate_model_tier_from_report(task_detail, report)
     complexity = _complexity_for_task(report, task_detail)
     if complexity is not None and task_detail.complexity != complexity:
         task_detail = _replace_complexity(task_detail, complexity)
@@ -460,6 +469,21 @@ def compose_parallel_worktree_implementation_prompt(
             task=task_for_facts,
             show_task_fn=show_task_fn or get_task_show_detail,
         )
+    topic_ids: list[str] | None = None
+    if detail is not None:
+        topic_ids = _resolve_and_store_member_topics(
+            main_project_root,
+            task_id=task_id,
+            tag=tag,
+            paths=list(detail.paths or []),
+            title=detail.title or "",
+            description=detail.description or "",
+            details=detail.details or "",
+            ai_context_path=ai_context_path,
+        )
+        from cyclopsctl.loop import upsert_attached_topics_section
+
+        body = upsert_attached_topics_section(body, topic_ids)
     return compose_agent_prompt(
         body,
         ai_context_path,
@@ -467,7 +491,66 @@ def compose_parallel_worktree_implementation_prompt(
         max_chars=max_chars,
         attach_ai_context=attach_ai_context,
         facts_section=facts_section,
+        topic_ids=topic_ids if attach_ai_context else None,
     )
+
+
+def _resolve_and_store_member_topics(
+    project_root: Path,
+    *,
+    task_id: int,
+    tag: str | None,
+    paths: list[str],
+    title: str,
+    description: str,
+    details: str,
+    ai_context_path: Path,
+) -> list[str]:
+    """Resolve this member's topic ids and persist them on that task only."""
+    from cyclopsctl.config import MemoryConfig
+    from cyclopsctl.tasks.store import assign_task_topics
+    from cyclopsctl.topics import resolve_topics
+
+    memory = MemoryConfig()
+    topics_dir = ai_context_path.parent / "ai-context" / "topics"
+    selected, _dropped = resolve_topics(
+        paths,
+        title,
+        description,
+        details,
+        topics_dir,
+        memory.topics_per_task,
+        memory.topic_max_chars,
+        memory.topics_max_chars,
+        task_id=str(task_id),
+    )
+    assign_task_topics(project_root, task_id, selected, tag=tag)
+    return selected
+
+
+def _stored_member_topic_ids(
+    project_root: Path,
+    task_id: int,
+    tag: str | None,
+) -> list[str] | None:
+    from cyclopsctl.tasks.models import load_task_record
+    from cyclopsctl.tasks.store import TaskStore, TaskStoreError
+
+    try:
+        records = TaskStore(project_root).load_tag_tasks(tag or "")
+    except TaskStoreError:
+        return None
+    for record in records:
+        raw_id = record.get("id")
+        if raw_id is None or str(raw_id) != str(task_id):
+            continue
+        if "topics" not in record:
+            return None
+        try:
+            return load_task_record(record).topics
+        except ValueError:
+            return None
+    return None
 
 
 def _parallel_worktree_rules_block(task: Mapping[str, Any] | Any) -> str:
@@ -527,14 +610,7 @@ def _default_git_run_fn(
     cwd: Path,
     timeout: float = 120.0,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        args,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    return run_text(args, cwd=str(cwd), timeout=timeout)
 
 
 def _git_toplevel(directory: Path, run_fn: RunFn) -> Path | None:
@@ -756,6 +832,40 @@ def worktree_paths_changed_since(
     return tuple(sorted(paths))
 
 
+def discard_ignored_worktree_changes(
+    worktree: Path,
+    baseline: str,
+    paths: Sequence[str],
+    runner: RunFn,
+) -> None:
+    """Restore handover files, secrets, and orchestrator state in a worktree.
+
+    Untracked handover backups are deleted. A failed checkout of a path that
+    was never in ``baseline`` deletes the worktree file.
+    """
+    from cyclopsctl.task_commit import is_ignored_worktree_noise
+
+    if not baseline:
+        return
+    for raw in paths:
+        path = raw.replace("\\", "/").strip().strip("/")
+        if not path or not is_ignored_worktree_noise(path):
+            continue
+        try:
+            completed = runner(
+                ["git", "checkout", baseline, "--", path],
+                cwd=worktree,
+                timeout=60.0,
+            )
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            completed = None
+        if completed is not None and completed.returncode == 0:
+            continue
+        target = worktree / path
+        if target.is_file() or target.is_symlink():
+            target.unlink(missing_ok=True)
+
+
 def parallel_worktree_path_breaches(
     worktree: Path,
     task_paths: list[str] | None,
@@ -776,6 +886,19 @@ def parallel_worktree_path_breaches(
         return ()
     changed = worktree_paths_changed_since(worktree, commit, run_fn=run_fn)
     return worktree_path_breaches(changed, task_paths)
+
+
+def release_parallel_record(project_root: Path, tag: str, task_id: int) -> bool:
+    """Delete one parallel record. The worktree directory is left in place.
+
+    Used when ``max_agents`` is 1 so a leftover worktree cannot pull the task
+    back onto the parallel path.
+    """
+    path = parallel_record_path(project_root, tag, task_id)
+    if not path.is_file():
+        return False
+    path.unlink()
+    return True
 
 
 def load_parallel_record(
@@ -820,6 +943,7 @@ def write_parallel_record_phase(
         baseline = current.get("baselineCommit")
         if isinstance(baseline, str) and baseline.strip():
             payload["baselineCommit"] = baseline.strip()
+        payload.pop("resumeVerify", None)
     if extra:
         payload.update(extra)
     if phase == PARALLEL_PHASE_IMPLEMENTING:
@@ -920,6 +1044,7 @@ def _verify_one_worktree(
     base_env: Mapping[str, str] | None,
     run_command: Callable[..., Any],
     stop_requested: Callable[[], bool] | None,
+    on_phase: Callable[[str, str, str], None] | None = None,
 ) -> tuple[Any, bool]:
     """Run the suite, one flake retry, then verify-fix, all with worktree cwd.
 
@@ -929,7 +1054,12 @@ def _verify_one_worktree(
 
     env = worktree_subprocess_env(worktree, base_env)
 
+    def _emit(phase: str, detail: str = "") -> None:
+        if on_phase is not None:
+            on_phase(str(task_id), phase, detail)
+
     def _invoke(log_path: Path) -> Any:
+        _emit("verifying", log_path.name)
         return run_command(
             command,
             project_root=worktree,
@@ -959,6 +1089,7 @@ def _verify_one_worktree(
             attempt=attempt,
             max_attempts=max_fix_attempts,
         )
+        _emit("verify-fix", "")
         handle.run_verify_fix(prompt)
         result = _invoke(
             parallel_verification_log_path(
@@ -1047,14 +1178,11 @@ def _apply_patch(main: Path, patch: str) -> bool:
         if check:
             args.append("--check")
         try:
-            completed = subprocess.run(
+            completed = run_text(
                 args,
-                cwd=main,
-                input=patch,
-                capture_output=True,
-                text=True,
+                cwd=str(main),
+                input_text=patch,
                 timeout=60.0,
-                check=False,
             )
         except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
             return False
@@ -1065,7 +1193,7 @@ def _apply_patch(main: Path, patch: str) -> bool:
 
 def _patch_already_applied(main: Path, patch: str) -> bool:
     try:
-        completed = subprocess.run(
+        completed = run_text(
             [
                 "git",
                 "apply",
@@ -1074,12 +1202,9 @@ def _patch_already_applied(main: Path, patch: str) -> bool:
                 "--whitespace=nowarn",
                 "--ignore-whitespace",
             ],
-            cwd=main,
-            input=patch,
-            capture_output=True,
-            text=True,
+            cwd=str(main),
+            input_text=patch,
             timeout=60.0,
-            check=False,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return False
@@ -1166,6 +1291,7 @@ def land_ready_worktrees(
     task_ids: Sequence[int],
     task_paths_for: TaskPathsFn | None = None,
     git_run_fn: RunFn | None = None,
+    on_phase: Callable[[str, str, str], None] | None = None,
 ) -> None:
     """Copy each ready-to-land worktree diff onto the main checkout.
 
@@ -1203,10 +1329,22 @@ def land_ready_worktrees(
         if patch is None or not _apply_patch(root, patch):
             _restore_main_paths(root, selected, runner)
             _park_conflict(root, tag=tag, task_id=task_id, worktree=worktree, paths=selected)
+            if on_phase is not None:
+                on_phase(
+                    str(task_id),
+                    PARALLEL_PHASE_PARKED,
+                    PARALLEL_PARK_REASON_CONFLICT + "\n" + "\n".join(selected),
+                )
             continue
         if not _copy_untracked(worktree, root, copied):
             _restore_main_paths(root, selected, runner)
             _park_conflict(root, tag=tag, task_id=task_id, worktree=worktree, paths=selected)
+            if on_phase is not None:
+                on_phase(
+                    str(task_id),
+                    PARALLEL_PHASE_PARKED,
+                    PARALLEL_PARK_REASON_CONFLICT + "\n" + "\n".join(selected),
+                )
 
 
 UpdateFn = Callable[[int, str], None]
@@ -1215,6 +1353,38 @@ UpdateFn = Callable[[int, str], None]
 def parallel_main_update_prompt(update_body: str) -> str:
     """Normal update prompt plus the main-checkout bookkeeping line."""
     return f"{update_body.rstrip()}\n\n{PARALLEL_UPDATE_MAIN_LINE}\n"
+
+
+def compose_parallel_main_update_prompt(
+    update_body: str,
+    *,
+    project_root: Path,
+    task_id: int,
+    tag: str | None = None,
+    ai_context_path: Path | None = None,
+    attach_ai_context: bool = True,
+) -> str:
+    """Update prompt for a new main-checkout session.
+
+    The worktree implementation agent is already closed, so this session needs
+    its own copy of policy and that task's topic bodies. The update block names
+    topic ids and does not repeat their bodies.
+    """
+    from cyclopsctl.loop import compose_update_phase_message
+
+    topic_ids = _stored_member_topic_ids(project_root, task_id, tag)
+    message = compose_update_phase_message(
+        parallel_main_update_prompt(update_body),
+        topic_ids,
+    )
+    context_path = ai_context_path or (project_root / "ai-context.md")
+    composed, _attachment = compose_agent_prompt(
+        message,
+        context_path,
+        attach_ai_context=attach_ai_context,
+        topic_ids=topic_ids,
+    )
+    return composed
 
 
 def _absorb_porcelain(baseline: str, current: str, absorb: set[str]) -> str:
@@ -1339,6 +1509,7 @@ def finish_landed_tasks(
     commit_per_task: bool = True,
     record_flake_facts: bool = True,
     git_run_fn: RunFn | None = None,
+    on_phase: Callable[[str, str, str], None] | None = None,
 ) -> None:
     """Update, commit, and clear each task whose diff landed on the main checkout.
 
@@ -1352,7 +1523,6 @@ def finish_landed_tasks(
 
     root = project_root.resolve()
     runner = git_run_fn or _default_git_run_fn
-    prompt = parallel_main_update_prompt(update_body)
     skipped_dirty: set[str] = set()
     parked: list[int] = []
     failed: list[int] = []
@@ -1368,7 +1538,27 @@ def finish_landed_tasks(
             continue
         if record.get("phase") != PARALLEL_PHASE_READY_TO_LAND:
             continue
-        update_fn(task_id, prompt)
+
+        def _emit(phase: str, detail: str = "") -> None:
+            if on_phase is not None:
+                on_phase(str(task_id), phase, detail)
+
+        _emit("update", "")
+        try:
+            update_fn(
+                task_id,
+                compose_parallel_main_update_prompt(
+                    update_body,
+                    project_root=root,
+                    task_id=task_id,
+                    tag=tag,
+                    attach_ai_context=True,
+                ),
+            )
+        except Exception:
+            _emit("update", "failed")
+            failed.append(task_id)
+            continue
         raw_worktree = record.get("worktreePath")
         worktree = (
             Path(raw_worktree)
@@ -1407,19 +1597,27 @@ def finish_landed_tasks(
                 failed.append(task_id)
                 commit_failed = True
             elif plan.stage_paths:
-                completed = commit_staged_plan(root, plan, run_fn=runner)
-                if completed.returncode != 0:
-                    detail = (completed.stderr or completed.stdout or "").strip()
-                    print(detail or f"Task {task_id}: git commit failed", file=sys.stderr)
+                try:
+                    completed = commit_staged_plan(root, plan, run_fn=runner)
+                except TaskCommitError as exc:
+                    print(str(exc), file=sys.stderr)
                     failed.append(task_id)
                     commit_failed = True
+                else:
+                    if completed.returncode != 0:
+                        detail = (completed.stderr or completed.stdout or "").strip()
+                        print(detail or f"Task {task_id}: git commit failed", file=sys.stderr)
+                        failed.append(task_id)
+                        commit_failed = True
         if commit_failed:
+            _emit("update", "failed")
             continue
         try:
             set_task_status(root, str(task_id), DONE_STATUS, tag=tag)
         except Exception as exc:
             print(f"Task {task_id}: could not mark done: {exc}", file=sys.stderr)
             failed.append(task_id)
+            _emit("update", "failed")
             continue
         if record_flake_facts and record.get("flakeRetry"):
             record_runtime_fact(
@@ -1439,6 +1637,10 @@ def finish_landed_tasks(
         parallel_record_path(root, tag, task_id).unlink(missing_ok=True)
         if baseline_path.is_file():
             delete_commit_baseline(baseline_path)
+        if skip_commit:
+            _emit("done", "not committing")
+        else:
+            _emit("done", "")
 
     if parked or failed:
         raise ParallelBatchIncompleteError(parked=tuple(parked), failed=tuple(failed))
@@ -1502,6 +1704,70 @@ def prepare_parallel_resume(
     return "none"
 
 
+def _resume_kind_after_ignored_breach(
+    project_root: Path,
+    *,
+    tag: str,
+    task_id: int,
+    status: str | None,
+    task_paths_for: TaskPathsFn | None,
+) -> str | None:
+    """Resume verification when a park was only handover or orchestrator noise.
+
+    Returns ``verify`` after reverting those paths, or ``None`` so the normal
+    resume classification runs. A real path breach still re-implements.
+    """
+    if (status or "").strip().lower() != "in-progress":
+        return None
+    record = load_parallel_record(project_root, tag, task_id)
+    if record is None:
+        return None
+    if record.get("phase") != PARALLEL_PHASE_PARKED:
+        return None
+    if record.get("reason") != PARALLEL_PARK_REASON_BREACH:
+        return None
+    from cyclopsctl.task_commit import is_ignored_worktree_noise
+
+    raw_breaches = record.get("breachPaths")
+    if isinstance(raw_breaches, list):
+        for raw in raw_breaches:
+            if not isinstance(raw, str):
+                return None
+            path = raw.replace("\\", "/").strip().strip("/")
+            if path and not is_ignored_worktree_noise(path):
+                return None
+    elif raw_breaches is not None:
+        return None
+    worktree = _record_worktree(project_root, record, task_id)
+    if not worktree.is_dir():
+        return None
+    raw_baseline = record.get("baselineCommit")
+    baseline = raw_baseline.strip() if isinstance(raw_baseline, str) else ""
+    if not baseline:
+        return None
+    runner = _default_git_run_fn
+    changed = worktree_paths_changed_since(worktree, baseline, run_fn=runner)
+    discard_ignored_worktree_changes(worktree, baseline, changed, runner)
+    task_paths = task_paths_for(task_id) if task_paths_for is not None else None
+    remaining = parallel_worktree_path_breaches(
+        worktree,
+        task_paths if isinstance(task_paths, list) else None,
+        baseline_commit=baseline,
+        run_fn=runner,
+    )
+    if remaining:
+        return None
+    write_parallel_record_phase(
+        project_root,
+        tag=tag,
+        task_id=task_id,
+        phase=PARALLEL_PHASE_IMPLEMENTING,
+        worktree_path=worktree,
+        extra={"resumeVerify": True},
+    )
+    return "verify"
+
+
 def resume_parallel_record(
     project_root: Path,
     *,
@@ -1524,6 +1790,7 @@ def resume_parallel_record(
     max_memory_bytes: int | None = None,
     max_process_memory_bytes: int | None = None,
     stop_requested: Callable[[], bool] | None = None,
+    run_command: Callable[..., Any] | None = None,
 ) -> str:
     """Continue one in-progress parallel record from the phase it already reached.
 
@@ -1532,18 +1799,26 @@ def resume_parallel_record(
     ``ParallelBatchIncompleteError``. A missing worktree deletes the record and,
     when ``run_main`` is set, runs that normal main-checkout implementation.
     """
-    kind = prepare_parallel_resume(
+    kind = _resume_kind_after_ignored_breach(
         project_root,
         tag=tag,
         task_id=task_id,
         status=status,
+        task_paths_for=task_paths_for,
     )
+    if kind is None:
+        kind = prepare_parallel_resume(
+            project_root,
+            tag=tag,
+            task_id=task_id,
+            status=status,
+        )
     if kind == "main" and run_main is not None:
         run_main()
         return kind
     if kind in {"none", "main"}:
         return kind
-    if kind == "implement":
+    if kind in {"implement", "verify"}:
         if start_agent is None:
             raise ParallelWorktreeError(
                 f"parallel resume for task {task_id} needs an implementation agent"
@@ -1563,6 +1838,7 @@ def resume_parallel_record(
             max_process_memory_bytes=max_process_memory_bytes,
             stop_requested=stop_requested,
             task_paths_for=task_paths_for,
+            run_command=run_command,
         )
     land_ready_worktrees(
         project_root,
@@ -1609,6 +1885,7 @@ def run_parallel_worktree_batch(
     update_fn: Callable[[int], None] | None = None,
     task_paths_for: TaskPathsFn | None = None,
     git_run_fn: GitRunFn | None = None,
+    on_phase: Callable[[str, str, str], None] | None = None,
 ) -> tuple[ParallelVerifyOutcome, ...]:
     """Start batch agents together, then verify each finished worktree alone.
 
@@ -1617,6 +1894,10 @@ def run_parallel_worktree_batch(
     ``stop`` cancels the other agents, reverts records to ``implementing``, and
     raises ``VerificationFailedError``. ``continue`` finishes the other
     verifications and marks a red task ``ready-to-land`` with ``skipCommit``.
+
+    ``on_phase`` receives ``(task_id, phase, detail)`` when a member enters
+    implementing, waiting to verify, verifying, verify-fix, ready-to-land, or
+    parked. ``None`` reports nothing. This function does not emit an update phase.
     """
     del apply_fn, update_fn  # landing and the update phase are a later step
     from cyclopsctl.verification import VerificationFailedError, run_verification_command
@@ -1681,6 +1962,10 @@ def run_parallel_worktree_batch(
         raw = task_paths_for(task_id)
         return raw if isinstance(raw, list) else None
 
+    def _emit(task_id: int, phase: str, detail: str = "") -> None:
+        if on_phase is not None:
+            on_phase(str(task_id), phase, detail)
+
     def _finish(task_id: int, handle: ParallelAgentHandle) -> None:
         if cancel_all.is_set():
             return
@@ -1690,6 +1975,23 @@ def run_parallel_worktree_batch(
             worktree = _worktree_for(task_id)
             record = load_parallel_record(root, tag, task_id)
             task_paths = _resolve_task_paths(task_id)
+            baseline_commit = ""
+            if record is not None:
+                raw_baseline = record.get("baselineCommit")
+                if isinstance(raw_baseline, str):
+                    baseline_commit = raw_baseline.strip()
+            if baseline_commit:
+                changed = worktree_paths_changed_since(
+                    worktree,
+                    baseline_commit,
+                    run_fn=git_run_fn,
+                )
+                discard_ignored_worktree_changes(
+                    worktree,
+                    baseline_commit,
+                    changed,
+                    git_run_fn or _default_git_run_fn,
+                )
             breaches = parallel_worktree_path_breaches(
                 worktree,
                 task_paths,
@@ -1712,6 +2014,11 @@ def run_parallel_worktree_batch(
                         "reason": PARALLEL_PARK_REASON_BREACH,
                         "breachPaths": list(breaches),
                     },
+                )
+                _emit(
+                    task_id,
+                    PARALLEL_PHASE_PARKED,
+                    "breach\n" + "\n".join(breaches),
                 )
                 outcomes[task_id] = ParallelVerifyOutcome(
                     task_id=task_id,
@@ -1739,6 +2046,7 @@ def run_parallel_worktree_batch(
                     base_env=base_env,
                     run_command=invoke,
                     stop_requested=stop_requested,
+                    on_phase=on_phase,
                 )
                 if result is not None and getattr(result, "interrupted", False):
                     cancel_all.set()
@@ -1776,6 +2084,10 @@ def run_parallel_worktree_batch(
                 worktree_path=_worktree_for(task_id),
                 extra=extra or None,
             )
+            ready_detail = (
+                "verify-failed" if passed is False and on_failure == "continue" else ""
+            )
+            _emit(task_id, PARALLEL_PHASE_READY_TO_LAND, ready_detail)
             outcomes[task_id] = ParallelVerifyOutcome(
                 task_id=task_id,
                 ready_to_land=True,
@@ -1786,6 +2098,7 @@ def run_parallel_worktree_batch(
     def _worker(task_id: int) -> None:
         record = load_parallel_record(root, tag, task_id)
         if record is not None and record.get("phase") == PARALLEL_PHASE_READY_TO_LAND:
+            _emit(task_id, PARALLEL_PHASE_READY_TO_LAND, "")
             outcomes[task_id] = ParallelVerifyOutcome(
                 task_id=task_id,
                 ready_to_land=True,
@@ -1796,6 +2109,8 @@ def run_parallel_worktree_batch(
         if cancel_all.is_set():
             return
         worktree = _worktree_for(task_id)
+        resume_verify = bool(record and record.get("resumeVerify"))
+        _emit(task_id, PARALLEL_PHASE_IMPLEMENTING, "")
         try:
             handle = start_agent(task_id, worktree)
         except BaseException as exc:
@@ -1804,9 +2119,18 @@ def run_parallel_worktree_batch(
         with handles_lock:
             handles[task_id] = handle
         try:
-            if not cancel_all.is_set():
+            if resume_verify and not cancel_all.is_set():
+                write_parallel_record_phase(
+                    root,
+                    tag=tag,
+                    task_id=task_id,
+                    phase=PARALLEL_PHASE_IMPLEMENTING,
+                    worktree_path=worktree,
+                )
+            elif not cancel_all.is_set():
                 handle.wait()
             if not cancel_all.is_set():
+                _emit(task_id, "waiting to verify", "")
                 _finish(task_id, handle)
         except BaseException as exc:
             agent_errors.append(exc)

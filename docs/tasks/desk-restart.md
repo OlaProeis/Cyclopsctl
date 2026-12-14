@@ -7,6 +7,7 @@
 ```text
 SetupOutcome(status: Literal["ok", "deferred", "failed"] = "ok", error: str = "")
 compute_remaining_cycles(target, task_store_reader) -> int
+build_row_run_argv(project_root, row, cycles) -> list[str]
 replace_argv_for_restart(argv, remaining, *, plain=False) -> list[str]
 write_restart_context(desk_dir, new_run_id, *, previous_run_id, attempt, ...) -> Path
 handle_restart_request(
@@ -43,10 +44,12 @@ All counters live on `Row` / `ManualRun` in `queue.json` and survive desk reload
 3. **Fingerprint loop breaker:** Two consecutive identical non-empty `failure_fingerprint` values without `done` growth halt as `failed` (`repeated failure fingerprint (<fp>)`) and clear the pipeline.
 4. **Restart cap:** At `restarts_used >= desk_config.max_restarts_without_progress` (default 3), halt as `crashed` (`restart limit without progress`) and clear the pipeline.
 
-## Native-crash `--plain` and restart context
+## Native-crash `--plain`, routing preservation, dirty-file protection, and restart context
 
-- When a missing-result crash has Windows exit code `0xC0000005` / `0xC0000409` or `.cyclopsctl/logs/crash.log` was modified after `last_spawn_at`, `replace_argv_for_restart` appends `--plain` if `[desk] plain_on_native_crash = true`.
-- Before calling `spawn_run_child`, `handle_restart_request` atomically writes `.cyclopsctl/desk/restart-context/<new-run-id>.json` with `previous_run_id`, `attempt`, `reason`, `error_type`, `failure_class`, `task_id`, and `native_crash`.
+- **Routing flags preserved:** Both initial row launches (`desk_session._run_argv`) and restart argv construction (`_row_restart_argv`) call shared `build_row_run_argv(project_root, row, cycles)` so restarts keep `--composer-tier`, `--grok-tier`, and `--no-fable`.
+- **Pre-existing dirty files protected on path-breach recovery:** When `recover_failed_run` (`failure_recovery.py`) runs without an explicit `run_start_porcelain` snapshot, it reads `run_start_porcelain` from `desk_dir/runs/<run-id>.json` (recorded at run startup by `cli._open_desk_integration`) so Desk path-breach restores never revert operator edits that predated the run.
+- **Native-crash `--plain`:** When a missing-result crash has Windows exit code `0xC0000005` / `0xC0000409` or `.cyclopsctl/logs/crash.log` was modified after `last_spawn_at`, `replace_argv_for_restart` appends `--plain` if `[desk] plain_on_native_crash = true`. `desk_session` forwards the polled child `exit_code`, `result`, and `last_spawn_at` into outcome handling and writes `.cyclopsctl/desk/restart-context/<new-run-id>.json` before spawning the replacement child.
+- **Restart context:** Before calling `spawn_run_child`, `handle_restart_request` atomically writes `.cyclopsctl/desk/restart-context/<new-run-id>.json` with `previous_run_id`, `attempt`, `reason`, `error_type`, `failure_class`, `task_id`, and `native_crash`.
 
 ## Tests
 

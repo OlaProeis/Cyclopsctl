@@ -36,4 +36,4 @@ Returns `False` for normal production source (for example `src/cyclopsctl/loop.p
 
 - Stage plan overview: `local-task-stage-plan.md`
 - Post-update breach behavior: `path-breach-repair.md`
-- Verification-health PRD: `prd-verification-health.md`
+- Verification-health PRD: `docs/archive/prd-verification-health.md`

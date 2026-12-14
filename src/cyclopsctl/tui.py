@@ -120,12 +120,13 @@ def _parse_agent_plan_status(raw: str) -> AgentPlanItemStatus:
     return AgentPlanItemStatus.PENDING
 
 
-def _agent_plan_icon(status: AgentPlanItemStatus) -> str:
-    if status is AgentPlanItemStatus.COMPLETED:
+def _agent_plan_icon(status: AgentPlanItemStatus | str) -> str:
+    resolved = status if isinstance(status, AgentPlanItemStatus) else _parse_agent_plan_status(status)
+    if resolved is AgentPlanItemStatus.COMPLETED:
         return "[green]✓[/green]"
-    if status is AgentPlanItemStatus.IN_PROGRESS:
+    if resolved is AgentPlanItemStatus.IN_PROGRESS:
         return "[yellow]●[/yellow]"
-    if status is AgentPlanItemStatus.CANCELLED:
+    if resolved is AgentPlanItemStatus.CANCELLED:
         return "[dim strike]✗[/dim strike]"
     return "[dim]○[/dim]"
 
@@ -424,14 +425,118 @@ def _coerce_parallel_member(raw: ParallelPaneMember | Mapping[str, Any]) -> Para
     )
 
 
-@dataclass
-class RunDashboardState:
-    """Mutable dashboard state updated by RichCycleLogger."""
+@dataclass(frozen=True)
+class PlanItemSnapshot:
+    """Immutable copy of one TodoWrite plan item."""
+
+    id: str
+    content: str
+    status: str = AgentPlanItemStatus.PENDING.value
+
+
+@dataclass(frozen=True)
+class PaneSnapshot:
+    """Immutable copy of one split-dashboard pane and its member metadata."""
+
+    member_id: int
+    member_title: str
+    member_model: str
+    phase: str = "implementing"
+    detail: str = ""
+    log_name: str = ""
+    last_activity_monotonic: float | None = None
+    phase_started_monotonic: float | None = None
+    verify_started_monotonic: float | None = None
+    activity_lines: tuple[str, ...] = ()
+    agent_plan_items: tuple[PlanItemSnapshot, ...] = ()
+
+
+@dataclass(frozen=True)
+class DashboardSnapshot:
+    """Deeply immutable copy of RunDashboardState for lock-free Rich rendering."""
 
     cycle_number: int = 0
     total_cycles: int = 0
     next_task_id: int | None = None
     next_task_title: str = ""
+    model_id: str = ""
+    phase: str = "idle"
+    agent_id: str = ""
+    run_id: str = ""
+    impl_status: str = ""
+    update_status: str = ""
+    verification_result: str = ""
+    verification_detail: str = ""
+    cloud_cycle: bool = False
+    cloud_checks: tuple[tuple[bool, str], ...] = ()
+    operator_warnings: tuple[str, ...] = ()
+    activity_lines: tuple[str, ...] = ()
+    agent_plan_items: tuple[PlanItemSnapshot, ...] = ()
+    queue_completed_ids: tuple[int, ...] = ()
+    queue_current_task_id: int | None = None
+    queue_pending_ids: tuple[int, ...] = ()
+    queue_total_pending: int = 0
+    queue_upcoming_cap: int = DEFAULT_QUEUE_STRIP_UPCOMING_CAP
+    step_status: tuple[tuple[str, str], ...] = ()
+    last_activity_monotonic: float | None = None
+    phase_started_monotonic: float | None = None
+    complexity_warning: str = ""
+    suite_command: str = ""
+    suite_log_name: str = ""
+    suite_attempt: int = 0
+    suite_run_kind: str = "initial"
+    suite_tier: str = "full"
+    suite_targeted_files: int = 0
+    suite_started_monotonic: float | None = None
+    suite_result: str = ""
+    maintenance_anomaly_kind: str = ""
+    maintenance_completed_cycles: int = 0
+    context_review_findings: str = ""
+    context_review_completed_cycles: int = 0
+    context_review_step_status: str = StepStatus.RUNNING.value
+    parallel_active: bool = False
+    parallel_completed_cycles: int = 0
+    parallel_verification_due: bool = False
+    parallel_panes: tuple[PaneSnapshot, ...] = ()
+    clean_main_task_ids: tuple[int, ...] = ()
+    clean_main_completed_cycles: int = 0
+
+    @property
+    def suite_seen(self) -> bool:
+        return bool(self.suite_command)
+
+
+def _snapshot_cloud_checks(checks: Sequence[Any]) -> tuple[tuple[bool, str], ...]:
+    if not checks:
+        return ()
+    from cyclopsctl.cloud_executor import format_precondition_check
+
+    result: list[tuple[bool, str]] = []
+    for check in checks:
+        ok = bool(getattr(check, "ok", False))
+        if ok:
+            text = str(getattr(check, "name", ""))
+        else:
+            text = str(format_precondition_check(check))
+        result.append((ok, text))
+    return tuple(result)
+
+
+@dataclass
+class RunDashboardState:
+    """Mutable dashboard state updated by RichCycleLogger."""
+
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    cycle_number: int = 0
+    total_cycles: int = 0
+    next_task_id: int | None = None
+    next_task_title: str = ""
+    # Human-readable label from ``format_model_display_name`` (TUI/logs), not the SDK id.
     model_id: str = ""
     phase: str = "idle"
     agent_id: str = ""
@@ -456,8 +561,16 @@ class RunDashboardState:
     suite_command: str = ""
     suite_log_name: str = ""
     suite_attempt: int = 0
+    suite_run_kind: str = "initial"
+    suite_tier: str = "full"
+    suite_targeted_files: int = 0
     suite_started_monotonic: float | None = None
     suite_result: str = ""
+    maintenance_anomaly_kind: str = ""
+    maintenance_completed_cycles: int = 0
+    context_review_findings: str = ""
+    context_review_completed_cycles: int = 0
+    context_review_step_status: StepStatus = StepStatus.RUNNING
     # Split batch view. Inactive until begin_parallel; render stays single-column.
     parallel_active: bool = False
     parallel_members: list[ParallelPaneMember] = field(default_factory=list)
@@ -468,6 +581,119 @@ class RunDashboardState:
     clean_main_task_ids: list[int] = field(default_factory=list)
     clean_main_completed_cycles: int = 0
 
+    def snapshot(self) -> DashboardSnapshot:
+        """Return a deeply immutable snapshot of the current dashboard state."""
+        with self._lock:
+            plan_items = tuple(
+                PlanItemSnapshot(
+                    id=str(item.id),
+                    content=str(item.content),
+                    status=item.status.value
+                    if isinstance(item.status, AgentPlanItemStatus)
+                    else str(item.status),
+                )
+                for item in self.agent_plan.items
+            )
+            panes: list[PaneSnapshot] = []
+            for member in self.parallel_members:
+                pane = self.parallel_panes.get(member.id)
+                if pane is None:
+                    panes.append(
+                        PaneSnapshot(
+                            member_id=int(member.id),
+                            member_title=str(member.title),
+                            member_model=str(member.model),
+                        )
+                    )
+                else:
+                    pane_plan = tuple(
+                        PlanItemSnapshot(
+                            id=str(item.id),
+                            content=str(item.content),
+                            status=item.status.value
+                            if isinstance(item.status, AgentPlanItemStatus)
+                            else str(item.status),
+                        )
+                        for item in pane.agent_plan.items
+                    )
+                    panes.append(
+                        PaneSnapshot(
+                            member_id=int(member.id),
+                            member_title=str(member.title),
+                            member_model=str(member.model),
+                            phase=str(pane.phase),
+                            detail=str(pane.detail),
+                            log_name=str(pane.log_name),
+                            last_activity_monotonic=pane.last_activity_monotonic,
+                            phase_started_monotonic=pane.phase_started_monotonic,
+                            verify_started_monotonic=pane.verify_started_monotonic,
+                            activity_lines=tuple(str(line) for line in pane.activity_lines),
+                            agent_plan_items=pane_plan,
+                        )
+                    )
+            steps = tuple(
+                (
+                    str(key),
+                    status.value if isinstance(status, StepStatus) else str(status),
+                )
+                for key, status in self.step_status.items()
+            )
+            return DashboardSnapshot(
+                cycle_number=int(self.cycle_number),
+                total_cycles=int(self.total_cycles),
+                next_task_id=None if self.next_task_id is None else int(self.next_task_id),
+                next_task_title=str(self.next_task_title),
+                model_id=str(self.model_id),
+                phase=str(self.phase),
+                agent_id=str(self.agent_id),
+                run_id=str(self.run_id),
+                impl_status=str(self.impl_status),
+                update_status=str(self.update_status),
+                verification_result=str(self.verification_result),
+                verification_detail=str(self.verification_detail),
+                cloud_cycle=bool(self.cloud_cycle),
+                cloud_checks=_snapshot_cloud_checks(self.cloud_checks),
+                operator_warnings=tuple(str(w) for w in self.operator_warnings),
+                activity_lines=tuple(str(line) for line in self.activity_lines),
+                agent_plan_items=plan_items,
+                queue_completed_ids=tuple(int(i) for i in self.queue_strip.completed_ids),
+                queue_current_task_id=(
+                    None
+                    if self.queue_strip.current_task_id is None
+                    else int(self.queue_strip.current_task_id)
+                ),
+                queue_pending_ids=tuple(int(i) for i in self.queue_strip.pending_ids),
+                queue_total_pending=int(self.queue_strip.total_pending),
+                queue_upcoming_cap=int(self.queue_strip.upcoming_cap),
+                step_status=steps,
+                last_activity_monotonic=self.last_activity_monotonic,
+                phase_started_monotonic=self.phase_started_monotonic,
+                complexity_warning=str(self.complexity_warning),
+                suite_command=str(self.suite_command),
+                suite_log_name=str(self.suite_log_name),
+                suite_attempt=int(self.suite_attempt),
+                suite_run_kind=str(self.suite_run_kind),
+                suite_tier=str(self.suite_tier),
+                suite_targeted_files=int(self.suite_targeted_files),
+                suite_started_monotonic=self.suite_started_monotonic,
+                suite_result=str(self.suite_result),
+                maintenance_anomaly_kind=str(self.maintenance_anomaly_kind),
+                maintenance_completed_cycles=int(self.maintenance_completed_cycles),
+                context_review_findings=str(self.context_review_findings),
+                context_review_completed_cycles=int(self.context_review_completed_cycles),
+                context_review_step_status=(
+                    self.context_review_step_status.value
+                    if isinstance(self.context_review_step_status, StepStatus)
+                    else str(self.context_review_step_status)
+                ),
+                parallel_active=bool(self.parallel_active),
+                parallel_completed_cycles=int(self.parallel_completed_cycles),
+                parallel_verification_due=bool(self.parallel_verification_due),
+                parallel_panes=tuple(panes),
+                clean_main_task_ids=tuple(int(i) for i in self.clean_main_task_ids),
+                clean_main_completed_cycles=int(self.clean_main_completed_cycles),
+            )
+
     def begin_clean_main(
         self,
         cycle_number: int,
@@ -476,13 +702,76 @@ class RunDashboardState:
         task_ids: Sequence[int],
     ) -> None:
         """Single-column view while the dirty-checkout cleanup agent runs."""
-        self.cycle_number = cycle_number
-        self.total_cycles = total_cycles
-        self.clean_main_completed_cycles = completed_cycles
-        self.clean_main_task_ids = [int(task_id) for task_id in task_ids]
-        self.phase = "clean-main"
-        now = time.monotonic()
-        self.begin_active_phase(now)
+        with self._lock:
+            self.cycle_number = cycle_number
+            self.total_cycles = total_cycles
+            self.clean_main_completed_cycles = completed_cycles
+            self.clean_main_task_ids = [int(task_id) for task_id in task_ids]
+            self.phase = "clean-main"
+            now = time.monotonic()
+            self.begin_active_phase(now)
+
+    def begin_maintenance(
+        self,
+        cycle_number: int,
+        total_cycles: int,
+        completed_cycles: int,
+        anomaly_kind: str,
+    ) -> None:
+        """Single-column view while the run-health maintenance agent runs."""
+        with self._lock:
+            self.cycle_number = cycle_number
+            self.total_cycles = total_cycles
+            self.maintenance_completed_cycles = completed_cycles
+            self.maintenance_anomaly_kind = anomaly_kind
+            self.phase = "maintenance"
+            self.clear_activity()
+            self.clear_agent_plan()
+            now = time.monotonic()
+            self.begin_active_phase(now)
+
+    def begin_context_review(
+        self,
+        cycle_number: int,
+        total_cycles: int,
+        completed_cycles: int,
+        findings_summary: str,
+        *,
+        model_id: str = "",
+    ) -> None:
+        """Single-column view while the end-of-run context review agent runs."""
+        with self._lock:
+            self.parallel_active = False
+            self.cycle_number = cycle_number
+            self.total_cycles = total_cycles
+            self.context_review_completed_cycles = completed_cycles
+            self.context_review_findings = findings_summary
+            self.context_review_step_status = StepStatus.RUNNING
+            self.phase = "context-review"
+            if model_id:
+                self.model_id = model_id
+            self.agent_id = ""
+            self.run_id = ""
+            self.impl_status = ""
+            self.update_status = ""
+            self.verification_result = ""
+            self.verification_detail = ""
+            self.clear_suite()
+            self.clear_activity()
+            self.clear_agent_plan()
+            now = time.monotonic()
+            self.begin_active_phase(now)
+
+    def set_context_review_agent(self, agent_id: str) -> None:
+        """Record the active context review agent id on the dashboard."""
+        with self._lock:
+            self.agent_id = agent_id
+
+    def end_context_review(self, *, ok: bool = True) -> None:
+        """Mark the end-of-run context review step done or failed."""
+        with self._lock:
+            self.context_review_step_status = StepStatus.DONE if ok else StepStatus.FAILED
+            self.end_active_phase()
 
     def begin_parallel(
         self,
@@ -494,78 +783,101 @@ class RunDashboardState:
         verification_due: bool,
     ) -> None:
         """Turn on the split layout for one batch. Progress stays at ``completed_cycles``."""
-        self.parallel_active = True
-        self.cycle_number = cycle_number
-        self.total_cycles = total_cycles
-        self.parallel_completed_cycles = completed_cycles
-        self.parallel_members = [_coerce_parallel_member(member) for member in members]
-        self.parallel_verification_due = verification_due
-        self.parallel_panes = {
-            member.id: ParallelPaneState() for member in self.parallel_members
-        }
-        self.parallel_queue = queue
-        if queue is not None:
-            self.queue_strip.apply_snapshot(queue)
-        self.clean_main_task_ids = []
-        self.clean_main_completed_cycles = 0
-        self.clear_activity()
-        self.clear_agent_plan()
+        with self._lock:
+            self.parallel_active = True
+            self.cycle_number = cycle_number
+            self.total_cycles = total_cycles
+            self.parallel_completed_cycles = completed_cycles
+            self.parallel_members = [_coerce_parallel_member(member) for member in members]
+            self.parallel_verification_due = verification_due
+            self.parallel_panes = {
+                member.id: ParallelPaneState() for member in self.parallel_members
+            }
+            self.parallel_queue = queue
+            if queue is not None:
+                self.queue_strip.apply_snapshot(queue)
+            self.clean_main_task_ids = []
+            self.clean_main_completed_cycles = 0
+            self.clear_activity()
+            self.clear_agent_plan()
 
     def end_parallel(self) -> None:
         """Clear batch panes and restore the idle single-column dashboard."""
-        self.parallel_active = False
-        self.parallel_members = []
-        self.parallel_completed_cycles = 0
-        self.parallel_verification_due = False
-        self.parallel_panes = {}
-        self.parallel_queue = None
-        self.cycle_number = 0
-        self.total_cycles = 0
-        self.next_task_id = None
-        self.next_task_title = ""
-        self.model_id = ""
-        self.phase = "idle"
-        self.queue_strip = TaskQueueStripState()
+        with self._lock:
+            self.parallel_active = False
+            self.parallel_members = []
+            self.parallel_completed_cycles = 0
+            self.parallel_verification_due = False
+            self.parallel_panes = {}
+            self.parallel_queue = None
+            self.cycle_number = 0
+            self.total_cycles = 0
+            self.next_task_id = None
+            self.next_task_title = ""
+            self.model_id = ""
+            self.phase = "idle"
+            self.queue_strip = TaskQueueStripState()
 
     def begin_suite(
-        self, *, command: str, log_name: str, attempt: int, now: float
+        self,
+        *,
+        command: str,
+        log_name: str,
+        attempt: int,
+        run_kind: str = "initial",
+        tier: str = "full",
+        targeted_files: int = 0,
+        now: float,
     ) -> None:
         """Mark the start of a cyclopsctl-run verification command."""
-        self.suite_command = command
-        self.suite_log_name = log_name
-        self.suite_attempt = attempt
-        self.suite_started_monotonic = now
-        self.suite_result = ""
+        with self._lock:
+            self.suite_command = command
+            self.suite_log_name = log_name
+            self.suite_attempt = attempt
+            self.suite_run_kind = run_kind
+            self.suite_tier = tier
+            self.suite_targeted_files = targeted_files
+            self.suite_started_monotonic = now
+            self.suite_result = ""
 
     def end_suite(self, result: str) -> None:
-        self.suite_started_monotonic = None
-        self.suite_result = result
+        with self._lock:
+            self.suite_started_monotonic = None
+            self.suite_result = result
 
     def clear_suite(self) -> None:
-        self.suite_command = ""
-        self.suite_log_name = ""
-        self.suite_attempt = 0
-        self.suite_started_monotonic = None
-        self.suite_result = ""
+        with self._lock:
+            self.suite_command = ""
+            self.suite_log_name = ""
+            self.suite_attempt = 0
+            self.suite_run_kind = "initial"
+            self.suite_tier = "full"
+            self.suite_targeted_files = 0
+            self.suite_started_monotonic = None
+            self.suite_result = ""
 
     @property
     def suite_seen(self) -> bool:
         """True once cyclopsctl-run verification started in this cycle."""
-        return bool(self.suite_command)
+        with self._lock:
+            return bool(self.suite_command)
 
     def note_activity(self, now: float) -> None:
         """Record the monotonic time of the most recent agent activity."""
-        self.last_activity_monotonic = now
+        with self._lock:
+            self.last_activity_monotonic = now
 
     def begin_active_phase(self, now: float) -> None:
         """Mark the start of an active SDK run phase for heartbeat tracking."""
-        self.phase_started_monotonic = now
-        self.last_activity_monotonic = now
+        with self._lock:
+            self.phase_started_monotonic = now
+            self.last_activity_monotonic = now
 
     def end_active_phase(self) -> None:
         """Clear heartbeat tracking once an active run phase finishes."""
-        self.phase_started_monotonic = None
-        self.last_activity_monotonic = None
+        with self._lock:
+            self.phase_started_monotonic = None
+            self.last_activity_monotonic = None
 
     def set_member_phase(self, task_id: int, phase: str, detail: str = "") -> None:
         """Set one pane's phase and the detail string for that transition.
@@ -576,24 +888,27 @@ class RunDashboardState:
         ``failed``. ``ready-to-land`` with ``verify-failed`` keeps the verification
         step failed while the phase stays ``ready-to-land``.
         """
-        pane = self.parallel_panes.get(int(task_id))
-        if pane is None:
-            return
-        now = time.monotonic()
-        pane.phase = phase
-        pane.detail = detail
-        pane.last_activity_monotonic = now
-        pane.phase_started_monotonic = now
-        if phase == "verifying" and detail:
-            pane.log_name = detail
-        if phase in {"verifying", "verify-fix"}:
-            pane.verify_started_monotonic = now
+        with self._lock:
+            pane = self.parallel_panes.get(int(task_id))
+            if pane is None:
+                return
+            now = time.monotonic()
+            pane.phase = phase
+            pane.detail = detail
+            pane.last_activity_monotonic = now
+            pane.phase_started_monotonic = now
+            if phase == "verifying" and detail:
+                pane.log_name = detail
+            if phase in {"verifying", "verify-fix"}:
+                pane.verify_started_monotonic = now
 
     def clear_activity(self) -> None:
-        self.activity_lines.clear()
+        with self._lock:
+            self.activity_lines.clear()
 
     def clear_agent_plan(self) -> None:
-        self.agent_plan.clear()
+        with self._lock:
+            self.agent_plan.clear()
 
     def append_activity(
         self,
@@ -601,17 +916,19 @@ class RunDashboardState:
         *,
         max_lines: int = DEFAULT_ACTIVITY_BUFFER_SIZE,
     ) -> None:
-        _append_activity_to_buffer(self.activity_lines, line, max_lines=max_lines)
+        with self._lock:
+            _append_activity_to_buffer(self.activity_lines, line, max_lines=max_lines)
 
     def append_member_activity(self, task_id: int, line: str) -> None:
         """Record one activity line inside a split pane; never touches the single-column buffer."""
-        if not self.parallel_active:
-            return
-        pane = self.parallel_panes.get(int(task_id))
-        if pane is None:
-            return
-        _append_activity_to_buffer(pane.activity_lines, line)
-        pane.last_activity_monotonic = time.monotonic()
+        with self._lock:
+            if not self.parallel_active:
+                return
+            pane = self.parallel_panes.get(int(task_id))
+            if pane is None:
+                return
+            _append_activity_to_buffer(pane.activity_lines, line)
+            pane.last_activity_monotonic = time.monotonic()
 
     def set_member_plan(
         self,
@@ -621,27 +938,31 @@ class RunDashboardState:
         merge: bool,
     ) -> None:
         """Apply a TodoWrite plan inside one split pane; never touches the shared plan list."""
-        if not self.parallel_active:
-            return
-        pane = self.parallel_panes.get(int(task_id))
-        if pane is None:
-            return
-        pane.agent_plan.apply_todo_write(plan, merge=merge)
-        pane.last_activity_monotonic = time.monotonic()
+        with self._lock:
+            if not self.parallel_active:
+                return
+            pane = self.parallel_panes.get(int(task_id))
+            if pane is None:
+                return
+            pane.agent_plan.apply_todo_write(plan, merge=merge)
+            pane.last_activity_monotonic = time.monotonic()
 
     def reset_steps(self) -> None:
-        for key, _ in STEP_DEFINITIONS:
-            self.step_status[key] = StepStatus.PENDING
+        with self._lock:
+            for key, _ in STEP_DEFINITIONS:
+                self.step_status[key] = StepStatus.PENDING
 
     def set_step(self, key: str, status: StepStatus) -> None:
-        if key in self.step_status:
-            self.step_status[key] = status
+        with self._lock:
+            if key in self.step_status:
+                self.step_status[key] = status
 
     def mark_interrupted(self) -> None:
-        self.phase = "interrupted"
-        for key, _ in STEP_DEFINITIONS:
-            if self.step_status[key] is StepStatus.RUNNING:
-                self.step_status[key] = StepStatus.PENDING
+        with self._lock:
+            self.phase = "interrupted"
+            for key, _ in STEP_DEFINITIONS:
+                if self.step_status[key] is StepStatus.RUNNING:
+                    self.step_status[key] = StepStatus.PENDING
 
 
 @dataclass
@@ -666,34 +987,42 @@ class RichCycleLogger(CycleLogger):
     def note_run_warning(self, message: str) -> None:
         """Keep one operator warning on the dashboard until a cloud check list replaces it."""
         text = message.strip()
-        if text and text not in self.state.operator_warnings:
-            self.state.operator_warnings.append(text)
+        if not text:
+            return
+        changed = False
+        with self.state._lock:
+            if text not in self.state.operator_warnings:
+                self.state.operator_warnings.append(text)
+                changed = True
+        if changed:
             self._refresh()
 
     def note_cloud_checks(self, checks: Sequence[Any]) -> None:
         """Show every cloud precondition, with failures as yellow warnings."""
         from cyclopsctl.cloud_executor import format_precondition_check
 
-        self.state.cloud_checks = list(checks)
-        failed = [check for check in checks if not getattr(check, "ok", False)]
-        self.state.operator_warnings = [format_precondition_check(check) for check in failed]
-        if failed:
-            self.state.set_step("cloud_preconditions", StepStatus.FAILED)
-            first = failed[0]
-            detail = str(getattr(first, "detail", "") or "")
-            advice = str(getattr(first, "advice", "") or "")
-            self.state.verification_detail = f"{detail}; {advice}" if advice else detail
-        else:
-            self.state.set_step("cloud_preconditions", StepStatus.DONE)
-            self.state.set_step("cloud_agent", StepStatus.RUNNING)
-            self.state.verification_detail = ""
+        with self.state._lock:
+            self.state.cloud_checks = list(checks)
+            failed = [check for check in checks if not getattr(check, "ok", False)]
+            self.state.operator_warnings = [format_precondition_check(check) for check in failed]
+            if failed:
+                self.state.set_step("cloud_preconditions", StepStatus.FAILED)
+                first = failed[0]
+                detail = str(getattr(first, "detail", "") or "")
+                advice = str(getattr(first, "advice", "") or "")
+                self.state.verification_detail = f"{detail}; {advice}" if advice else detail
+            else:
+                self.state.set_step("cloud_preconditions", StepStatus.DONE)
+                self.state.set_step("cloud_agent", StepStatus.RUNNING)
+                self.state.verification_detail = ""
         self._refresh()
 
     def append_activity(self, line: str) -> None:
         """Record one agent activity line and refresh the dashboard when due."""
-        self.state.append_activity(line)
         now = self._monotonic()
-        self.state.note_activity(now)
+        with self.state._lock:
+            self.state.append_activity(line)
+            self.state.note_activity(now)
         self._maybe_refresh_activity(now=now)
 
     def apply_plan_update(
@@ -702,9 +1031,10 @@ class RichCycleLogger(CycleLogger):
         merge: bool,
     ) -> None:
         """Apply a TodoWrite update and refresh the dashboard when due."""
-        self.state.agent_plan.apply_todo_write(todos, merge=merge)
         now = self._monotonic()
-        self.state.note_activity(now)
+        with self.state._lock:
+            self.state.agent_plan.apply_todo_write(todos, merge=merge)
+            self.state.note_activity(now)
         self._maybe_refresh_activity(now=now)
 
     def _maybe_refresh_activity(self, *, now: float | None = None) -> None:
@@ -732,35 +1062,38 @@ class RichCycleLogger(CycleLogger):
         timestamp: Any = None,
         queue_snapshot: TaskQueueSnapshot | None = None,
     ) -> Any:
-        self.state.cycle_number = cycle_number
-        self.state.total_cycles = total_cycles
-        self.state.next_task_id = next_task_id
-        self.state.next_task_title = next_task_title
-        self.state.model_id = model_id
-        self.state.agent_id = ""
-        self.state.run_id = ""
-        self.state.impl_status = ""
-        self.state.update_status = ""
-        self.state.verification_result = ""
-        self.state.verification_detail = ""
-        self.state.cloud_checks = []
-        self.state.cloud_cycle = model_id == "cloud"
-        self.state.clear_suite()
-        self.state.clear_activity()
-        self.state.clear_agent_plan()
-        if queue_snapshot is not None:
-            self.state.queue_strip.apply_snapshot(queue_snapshot)
-        self._last_activity_refresh = -self.activity_refresh_interval
-        self.state.reset_steps()
-        self.state.set_step("resolve", StepStatus.DONE)
-        if model_id == "cloud":
-            self.state.phase = "cloud"
-            self.state.set_step("cloud_preconditions", StepStatus.RUNNING)
-            self.state.begin_active_phase(self._monotonic())
-        else:
-            self.state.phase = "implementation"
-            self.state.set_step("implementation", StepStatus.RUNNING)
-            self.state.begin_active_phase(self._monotonic())
+        now = self._monotonic()
+        with self.state._lock:
+            self.state.cycle_number = cycle_number
+            self.state.total_cycles = total_cycles
+            self.state.next_task_id = next_task_id
+            self.state.next_task_title = next_task_title
+            # ``model_id`` is already a display string when sent from ``loop.log_cycle_start``.
+            self.state.model_id = model_id
+            self.state.agent_id = ""
+            self.state.run_id = ""
+            self.state.impl_status = ""
+            self.state.update_status = ""
+            self.state.verification_result = ""
+            self.state.verification_detail = ""
+            self.state.cloud_checks = []
+            self.state.cloud_cycle = model_id == "cloud"
+            self.state.clear_suite()
+            self.state.clear_activity()
+            self.state.clear_agent_plan()
+            if queue_snapshot is not None:
+                self.state.queue_strip.apply_snapshot(queue_snapshot)
+            self._last_activity_refresh = -self.activity_refresh_interval
+            self.state.reset_steps()
+            self.state.set_step("resolve", StepStatus.DONE)
+            if model_id == "cloud":
+                self.state.phase = "cloud"
+                self.state.set_step("cloud_preconditions", StepStatus.RUNNING)
+                self.state.begin_active_phase(now)
+            else:
+                self.state.phase = "implementation"
+                self.state.set_step("implementation", StepStatus.RUNNING)
+                self.state.begin_active_phase(now)
         self._refresh()
         return super().log_cycle_start(
             cycle_number=cycle_number,
@@ -784,21 +1117,24 @@ class RichCycleLogger(CycleLogger):
         status: str,
         timestamp: Any = None,
     ) -> None:
-        self.state.agent_id = agent_id
-        self.state.run_id = run_id
-        if phase == "implementation":
-            self.state.phase = "snapshot"
-            self.state.impl_status = status
-            self.state.set_step("implementation", StepStatus.DONE)
-            self.state.set_step("snapshot", StepStatus.RUNNING)
-        elif phase == "verify-fix":
-            # The agent's fix follow-up is done; cyclopsctl re-runs the suite next.
-            self.state.phase = "verification"
-        elif phase == "update":
-            self.state.phase = "verify"
-            self.state.update_status = status
-            self.state.set_step("update", StepStatus.DONE)
-        self.state.end_active_phase()
+        with self.state._lock:
+            self.state.agent_id = agent_id
+            self.state.run_id = run_id
+            if phase == "implementation":
+                self.state.phase = "snapshot"
+                self.state.impl_status = status
+                self.state.set_step("implementation", StepStatus.DONE)
+                self.state.set_step("snapshot", StepStatus.RUNNING)
+            elif phase == "verify-fix":
+                # The agent's fix follow-up is done; cyclopsctl re-runs the suite next.
+                self.state.phase = "verification"
+            elif phase == "maintenance":
+                self.state.impl_status = status
+            elif phase == "update":
+                self.state.phase = "verify"
+                self.state.update_status = status
+                self.state.set_step("update", StepStatus.DONE)
+            self.state.end_active_phase()
         self._refresh()
         super().log_run_complete(
             cycle_number=cycle_number,
@@ -818,20 +1154,28 @@ class RichCycleLogger(CycleLogger):
         attempt: int,
         log_path: Path,
         timeout_minutes: int,
+        run_kind: str = "initial",
+        tier: str = "full",
+        targeted_files: int = 0,
         timestamp: Any = None,
     ) -> None:
         # Verification runs between implementation and the handover snapshot,
         # so undo the "snapshot next" guess made when implementation finished.
-        self.state.phase = "verification"
-        self.state.set_step("snapshot", StepStatus.PENDING)
-        self.state.set_step("suite", StepStatus.RUNNING)
-        self.state.begin_suite(
-            command=command,
-            log_name=log_path.name,
-            attempt=attempt,
-            now=self._monotonic(),
-        )
-        self.state.end_active_phase()
+        now = self._monotonic()
+        with self.state._lock:
+            self.state.phase = "verification"
+            self.state.set_step("snapshot", StepStatus.PENDING)
+            self.state.set_step("suite", StepStatus.RUNNING)
+            self.state.begin_suite(
+                command=command,
+                log_name=log_path.name,
+                attempt=attempt,
+                run_kind=run_kind,
+                tier=tier,
+                targeted_files=targeted_files,
+                now=now,
+            )
+            self.state.end_active_phase()
         self._refresh()
         super().log_suite_start(
             cycle_number=cycle_number,
@@ -839,6 +1183,7 @@ class RichCycleLogger(CycleLogger):
             attempt=attempt,
             log_path=log_path,
             timeout_minutes=timeout_minutes,
+            run_kind=run_kind,
             timestamp=timestamp,
         )
 
@@ -851,18 +1196,25 @@ class RichCycleLogger(CycleLogger):
         detail: str,
         log_path: Path,
         elapsed_seconds: float | None = None,
+        run_kind: str = "initial",
+        expect_fix: bool = False,
         timestamp: Any = None,
     ) -> None:
-        self.state.end_suite(detail)
-        if passed:
-            self.state.set_step("suite", StepStatus.DONE)
-            self.state.phase = "snapshot"
-            self.state.set_step("snapshot", StepStatus.RUNNING)
-        else:
-            # Stays RUNNING while a fix follow-up + re-run may follow; the
-            # step label shows the failure so the operator sees what is going on.
-            self.state.phase = "verify-fix"
-            self.state.begin_active_phase(self._monotonic())
+        now = self._monotonic()
+        with self.state._lock:
+            self.state.end_suite(detail)
+            if passed:
+                self.state.set_step("suite", StepStatus.DONE)
+                self.state.phase = "snapshot"
+                self.state.set_step("snapshot", StepStatus.RUNNING)
+            elif expect_fix:
+                # Stays RUNNING while a fix follow-up + re-run may follow; the
+                # step label shows the failure so the operator sees what is going on.
+                self.state.phase = "verify-fix"
+                self.state.begin_active_phase(now)
+            else:
+                # Flake re-run or other orchestrator retry; keep the verification phase.
+                self.state.phase = "verification"
         self._refresh()
         super().log_suite_result(
             cycle_number=cycle_number,
@@ -871,6 +1223,8 @@ class RichCycleLogger(CycleLogger):
             detail=detail,
             log_path=log_path,
             elapsed_seconds=elapsed_seconds,
+            run_kind=run_kind,
+            expect_fix=expect_fix,
             timestamp=timestamp,
         )
 
@@ -887,18 +1241,20 @@ class RichCycleLogger(CycleLogger):
         captured_at: Any = None,
         timestamp: Any = None,
     ) -> None:
-        if label == "before":
-            # Verification that ended red with no fix budget left still hands
-            # over to the update phase ([verification] on_failure = "continue").
-            if self.state.step_status.get("suite") is StepStatus.RUNNING:
-                self.state.set_step("suite", StepStatus.DONE)
-            self.state.phase = "update"
-            self.state.set_step("update", StepStatus.RUNNING)
-            self.state.begin_active_phase(self._monotonic())
-        elif label == "after":
-            self.state.set_step("snapshot", StepStatus.DONE)
-            self.state.set_step("verify", StepStatus.RUNNING)
-            self.state.phase = "verify"
+        now = self._monotonic()
+        with self.state._lock:
+            if label == "before":
+                # Verification that ended red with no fix budget left still hands
+                # over to the update phase ([verification] on_failure = "continue").
+                if self.state.step_status.get("suite") is StepStatus.RUNNING:
+                    self.state.set_step("suite", StepStatus.DONE)
+                self.state.phase = "update"
+                self.state.set_step("update", StepStatus.RUNNING)
+                self.state.begin_active_phase(now)
+            elif label == "after":
+                self.state.set_step("snapshot", StepStatus.DONE)
+                self.state.set_step("verify", StepStatus.RUNNING)
+                self.state.phase = "verify"
         self._refresh()
         super().log_handover_snapshot(
             cycle_number=cycle_number,
@@ -924,11 +1280,12 @@ class RichCycleLogger(CycleLogger):
         after_hash: str,
         timestamp: Any = None,
     ) -> None:
-        self.state.verification_result = result
-        self.state.phase = "complete"
-        self.state.set_step("verify", StepStatus.DONE)
-        if before_task_id is not None and result.lower() in {"passed", "pass", "ok", "success"}:
-            self.state.queue_strip.mark_task_completed(before_task_id)
+        with self.state._lock:
+            self.state.verification_result = result
+            self.state.phase = "complete"
+            self.state.set_step("verify", StepStatus.DONE)
+            if before_task_id is not None and result.lower() in {"passed", "pass", "ok", "success"}:
+                self.state.queue_strip.mark_task_completed(before_task_id)
         self._refresh()
         super().log_verification_result(
             cycle_number=cycle_number,
@@ -943,24 +1300,25 @@ class RichCycleLogger(CycleLogger):
 
     def log_cycle(self, record: CycleLogRecord) -> None:
         if record.model_id == "cloud":
-            self.state.phase = "complete"
-            self.state.verification_result = record.verification_result
-            self.state.agent_id = record.agent_id
-            self.state.run_id = record.impl_run_id
-            self.state.impl_status = record.impl_status
-            self.state.end_active_phase()
-            if record.verification_result == "cloud":
-                self.state.set_step("cloud_preconditions", StepStatus.DONE)
-                self.state.set_step("cloud_agent", StepStatus.DONE)
-                self.state.set_step("cloud_result", StepStatus.DONE)
-                self.state.operator_warnings = []
-            elif record.verification_result == "PreconditionFailure":
-                self.state.set_step("cloud_preconditions", StepStatus.FAILED)
-            elif record.verification_result == "remote_failure":
-                self.state.set_step("cloud_preconditions", StepStatus.DONE)
-                self.state.set_step("cloud_agent", StepStatus.FAILED)
-                if self.state.verification_detail:
-                    self.state.operator_warnings = [self.state.verification_detail]
+            with self.state._lock:
+                self.state.phase = "complete"
+                self.state.verification_result = record.verification_result
+                self.state.agent_id = record.agent_id
+                self.state.run_id = record.impl_run_id
+                self.state.impl_status = record.impl_status
+                self.state.end_active_phase()
+                if record.verification_result == "cloud":
+                    self.state.set_step("cloud_preconditions", StepStatus.DONE)
+                    self.state.set_step("cloud_agent", StepStatus.DONE)
+                    self.state.set_step("cloud_result", StepStatus.DONE)
+                    self.state.operator_warnings = []
+                elif record.verification_result == "PreconditionFailure":
+                    self.state.set_step("cloud_preconditions", StepStatus.FAILED)
+                elif record.verification_result == "remote_failure":
+                    self.state.set_step("cloud_preconditions", StepStatus.DONE)
+                    self.state.set_step("cloud_agent", StepStatus.FAILED)
+                    if self.state.verification_detail:
+                        self.state.operator_warnings = [self.state.verification_detail]
         self._refresh()
         super().log_cycle(record)
 
@@ -1017,6 +1375,47 @@ class RichCycleLogger(CycleLogger):
         )
         self._refresh()
 
+    def begin_maintenance_dashboard(
+        self,
+        cycle_number: int,
+        total_cycles: int,
+        completed_cycles: int,
+        anomaly_kind: str,
+    ) -> None:
+        self.state.begin_maintenance(
+            cycle_number,
+            total_cycles,
+            completed_cycles,
+            anomaly_kind,
+        )
+        self._refresh()
+
+    def begin_context_review_dashboard(
+        self,
+        cycle_number: int,
+        total_cycles: int,
+        completed_cycles: int,
+        findings_summary: str,
+        *,
+        model_id: str = "",
+    ) -> None:
+        self.state.begin_context_review(
+            cycle_number,
+            total_cycles,
+            completed_cycles,
+            findings_summary,
+            model_id=model_id,
+        )
+        self._refresh()
+
+    def set_context_review_agent(self, agent_id: str) -> None:
+        self.state.set_context_review_agent(agent_id)
+        self._refresh()
+
+    def end_context_review_dashboard(self, *, ok: bool = True) -> None:
+        self.state.end_context_review(ok=ok)
+        self._refresh()
+
 
 def _plain_cycle_logger_note_parallel_phase(
     self: CycleLogger,
@@ -1040,6 +1439,10 @@ CycleLogger.note_parallel_phase = _plain_cycle_logger_note_parallel_phase  # typ
 CycleLogger.begin_parallel_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
 CycleLogger.end_parallel_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
 CycleLogger.begin_clean_main_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
+CycleLogger.begin_maintenance_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
+CycleLogger.begin_context_review_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
+CycleLogger.set_context_review_agent = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
+CycleLogger.end_context_review_dashboard = _plain_cycle_logger_parallel_dashboard_noop  # type: ignore[method-assign]
 
 
 def activity_panel_content_width(console_width: int) -> int:
@@ -1083,17 +1486,16 @@ def render_activity_visual_lines(
     return wrapped
 
 
-def render_agent_plan_section(
-    state: AgentPlanState,
+def _render_agent_plan_items(
+    items: Sequence[PlanItemSnapshot | AgentPlanItem],
     *,
     max_visible: int = DEFAULT_AGENT_PLAN_MAX_VISIBLE,
 ) -> RenderableType | None:
-    """Build the Agent plan section, or ``None`` when no todos are present."""
-    if not state.items:
+    if not items:
         return None
 
-    visible = state.items[:max_visible]
-    overflow = len(state.items) - len(visible)
+    visible = items[:max_visible]
+    overflow = len(items) - len(visible)
 
     plan = Table(show_header=False, box=None, padding=(0, 1))
     plan.add_column(width=2)
@@ -1104,6 +1506,15 @@ def render_agent_plan_section(
         plan.add_row("", f"[dim]+{overflow} more[/dim]")
 
     return Group(Text("Agent plan", style="bold"), plan)
+
+
+def render_agent_plan_section(
+    state: AgentPlanState,
+    *,
+    max_visible: int = DEFAULT_AGENT_PLAN_MAX_VISIBLE,
+) -> RenderableType | None:
+    """Build the Agent plan section, or ``None`` when no todos are present."""
+    return _render_agent_plan_items(state.items, max_visible=max_visible)
 
 
 def render_idle_heartbeat(
@@ -1132,7 +1543,7 @@ def render_idle_heartbeat(
 
 
 def render_heartbeat(
-    state: RunDashboardState,
+    state: RunDashboardState | DashboardSnapshot,
     *,
     now: float | None = None,
     idle_threshold: float = HEARTBEAT_IDLE_THRESHOLD_SECONDS,
@@ -1143,57 +1554,86 @@ def render_heartbeat(
     new activity has arrived for at least ``idle_threshold`` seconds. This keeps
     a slow-but-alive run (e.g. a long test suite) from looking hung.
     """
+    snapshot = state.snapshot() if isinstance(state, RunDashboardState) else state
     active_phases = ACTIVE_RUN_PHASES
-    if state.phase == "clean-main":
-        active_phases = ACTIVE_RUN_PHASES | frozenset({"clean-main"})
+    if snapshot.phase in {"clean-main", "maintenance", "context-review"}:
+        active_phases = ACTIVE_RUN_PHASES | frozenset({snapshot.phase})
     return render_idle_heartbeat(
-        phase=state.phase,
+        phase=snapshot.phase,
         active_phases=active_phases,
-        last_activity_monotonic=state.last_activity_monotonic,
-        phase_started_monotonic=state.phase_started_monotonic,
+        last_activity_monotonic=snapshot.last_activity_monotonic,
+        phase_started_monotonic=snapshot.phase_started_monotonic,
         now=now,
         idle_threshold=idle_threshold,
     )
 
 
-def format_suite_step_label(state: RunDashboardState, *, now: float | None = None) -> str:
+def format_suite_step_label(
+    state: RunDashboardState | DashboardSnapshot,
+    *,
+    now: float | None = None,
+) -> str:
     """Label for the cyclopsctl-run verification step.
 
+    Distinguishes ``Targeted verification (<N> file(s))``,
+    ``Full verification (cyclopsctl)``, and ``Tag-final full verification``.
     A running suite shows its elapsed time and log file so a long
     ``cargo test`` never looks like a hung orchestrator; a finished one shows
     its verdict.
     """
-    label = "Full verification (cyclopsctl)"
-    if state.suite_attempt:
-        label += f" · re-run #{state.suite_attempt}"
-    if state.suite_started_monotonic is not None:
+    snapshot = state.snapshot() if isinstance(state, RunDashboardState) else state
+    tier = snapshot.suite_tier.strip().lower()
+    run_kind = snapshot.suite_run_kind.strip().lower()
+    if tier == "targeted" or run_kind == "targeted":
+        file_count = max(0, snapshot.suite_targeted_files)
+        label = f"Targeted verification ({file_count} file(s))"
+    elif tier in {"tag-final", "tag_final"} or run_kind in {"tag-final", "tag_final"}:
+        label = "Tag-final full verification"
+    else:
+        label = "Full verification (cyclopsctl)"
+    if run_kind == "flake":
+        label += " · flake re-run"
+    elif run_kind == "fix":
+        label += f" · fix #{snapshot.suite_attempt} re-run"
+    if snapshot.suite_started_monotonic is not None:
         current = time.monotonic() if now is None else now
-        label += f" · running {format_elapsed_short(current - state.suite_started_monotonic)}"
-    elif state.suite_result:
-        label += f" · {state.suite_result}"
-    if state.suite_log_name:
-        label += f" · {state.suite_log_name}"
+        label += f" · running {format_elapsed_short(current - snapshot.suite_started_monotonic)}"
+    elif snapshot.suite_result:
+        label += f" · {snapshot.suite_result}"
+    if snapshot.suite_log_name:
+        label += f" · {snapshot.suite_log_name}"
     return label
+
+
+def _render_cloud_checks_snapshot(
+    checks: Sequence[tuple[bool, str]],
+) -> RenderableType | None:
+    if not checks:
+        return None
+    table = Table(show_header=False, box=None, padding=(0, 1))
+    table.add_column(width=2)
+    table.add_column()
+    for ok, text in checks:
+        if ok:
+            table.add_row("[green]✓[/green]", Text(text))
+        else:
+            table.add_row("[red]✗[/red]", Text(text, style="yellow"))
+    return Group(Text("Cloud checks", style="bold"), table)
 
 
 def render_cloud_check_section(checks: Sequence[Any]) -> RenderableType | None:
     """Build the cloud precondition list, or ``None`` when there is nothing to show."""
-    if not checks:
-        return None
-    from cyclopsctl.cloud_executor import format_precondition_check
+    return _render_cloud_checks_snapshot(_snapshot_cloud_checks(checks))
 
-    table = Table(show_header=False, box=None, padding=(0, 1))
-    table.add_column(width=2)
-    table.add_column()
-    for check in checks:
-        if getattr(check, "ok", False):
-            table.add_row("[green]✓[/green]", Text(str(getattr(check, "name", ""))))
-        else:
-            table.add_row(
-                "[red]✗[/red]",
-                Text(format_precondition_check(check), style="yellow"),
-            )
-    return Group(Text("Cloud checks", style="bold"), table)
+
+def _queue_strip_state_from_snapshot(snapshot: DashboardSnapshot) -> TaskQueueStripState:
+    return TaskQueueStripState(
+        completed_ids=list(snapshot.queue_completed_ids),
+        current_task_id=snapshot.queue_current_task_id,
+        pending_ids=list(snapshot.queue_pending_ids),
+        total_pending=snapshot.queue_total_pending,
+        upcoming_cap=snapshot.queue_upcoming_cap,
+    )
 
 
 def _dashboard_content_width(console_width: int) -> int:
@@ -1211,7 +1651,7 @@ def _parked_detail(detail: str) -> tuple[str, list[str]]:
     return reason, paths
 
 
-def _pane_phase_text(pane: ParallelPaneState) -> Text:
+def _pane_phase_text(pane: PaneSnapshot) -> Text:
     text = Text(pane.phase)
     if pane.phase == "parked":
         reason, paths = _parked_detail(pane.detail)
@@ -1226,7 +1666,7 @@ def _pane_phase_text(pane: ParallelPaneState) -> Text:
     return text
 
 
-def _pane_suite_label(pane: ParallelPaneState, *, now: float | None) -> str:
+def _pane_suite_label(pane: PaneSnapshot, *, now: float | None) -> str:
     """Running verification label: elapsed since this pane entered the suite, plus the log name."""
     label = "Full verification (cyclopsctl)"
     if pane.phase in {"verifying", "verify-fix"} and pane.verify_started_monotonic is not None:
@@ -1238,7 +1678,7 @@ def _pane_suite_label(pane: ParallelPaneState, *, now: float | None) -> str:
 
 
 def _pane_step_rows(
-    pane: ParallelPaneState,
+    pane: PaneSnapshot,
     *,
     verification_due: bool,
     now: float | None,
@@ -1278,17 +1718,16 @@ def _pane_step_rows(
     return rows
 
 
-def _parallel_pane_heading(member: ParallelPaneMember, inner_width: int) -> Text:
+def _parallel_pane_heading(pane: PaneSnapshot, inner_width: int) -> Text:
     heading = Text(no_wrap=True, overflow="ellipsis")
-    heading.append(f"Task {member.id} — ", style="bold")
-    heading.append(member.title, style="bold")
+    heading.append(f"Task {pane.member_id} — ", style="bold")
+    heading.append(pane.member_title, style="bold")
     heading.truncate(max(inner_width, 4), overflow="ellipsis")
     return heading
 
 
 def _render_parallel_pane(
-    member: ParallelPaneMember,
-    pane: ParallelPaneState,
+    pane: PaneSnapshot,
     pane_width: int,
     *,
     verification_due: bool,
@@ -1298,7 +1737,7 @@ def _render_parallel_pane(
     meta = Table.grid(padding=(0, 2))
     meta.add_column(style="dim", no_wrap=True)
     meta.add_column(overflow="ellipsis")
-    meta.add_row("Model", member.model or "—")
+    meta.add_row("Model", pane.member_model or "—")
     meta.add_row("Phase", _pane_phase_text(pane))
 
     steps = Table(show_header=False, box=None, padding=(0, 1))
@@ -1308,13 +1747,13 @@ def _render_parallel_pane(
         steps.add_row(_step_icon(status), label)
 
     parts: list[RenderableType] = [
-        _parallel_pane_heading(member, inner_width),
+        _parallel_pane_heading(pane, inner_width),
         meta,
         Text(""),
         Text("Steps", style="bold"),
         steps,
     ]
-    agent_plan = render_agent_plan_section(pane.agent_plan)
+    agent_plan = _render_agent_plan_items(pane.agent_plan_items)
     if agent_plan is not None:
         parts.extend([Text(""), agent_plan])
     if pane.activity_lines:
@@ -1342,28 +1781,27 @@ def _render_parallel_pane(
 
 
 def _render_parallel_panes(
-    state: RunDashboardState,
+    snapshot: DashboardSnapshot,
     console_width: int,
     *,
     now: float | None,
 ) -> RenderableType:
     """One bordered pane per member: stacked below 110 columns, equal width at 110+."""
-    members = state.parallel_members
-    if not members:
+    pane_snapshots = snapshot.parallel_panes
+    if not pane_snapshots:
         return Text("")
     content_width = _dashboard_content_width(console_width)
     stack = console_width < PARALLEL_PANE_ROW_MIN_WIDTH
-    count = len(members)
+    count = len(pane_snapshots)
     pane_width = content_width if stack else max(12, content_width // count)
     panes = [
         _render_parallel_pane(
-            member,
-            state.parallel_panes.get(member.id, ParallelPaneState()),
+            pane,
             pane_width,
-            verification_due=state.parallel_verification_due,
+            verification_due=snapshot.parallel_verification_due,
             now=now,
         )
-        for member in members
+        for pane in pane_snapshots
     ]
     if stack or count == 1:
         return Group(*panes)
@@ -1375,17 +1813,17 @@ def _render_parallel_panes(
 
 
 def _render_parallel_dashboard(
-    state: RunDashboardState,
+    snapshot: DashboardSnapshot,
     *,
     console_width: int | None,
     now: float | None = None,
 ) -> RenderableType:
     """Split header, shared progress, warnings, queue strip, and empty panes."""
-    ids = ", ".join(str(member.id) for member in state.parallel_members)
+    ids = ", ".join(str(pane.member_id) for pane in snapshot.parallel_panes)
     header = Text.assemble(
         ("Cursor Cyclopsctl", "bold"),
         ("  ·  ", "dim"),
-        (f"Cycle {state.cycle_number}/{state.total_cycles}", "cyan"),
+        (f"Cycle {snapshot.cycle_number}/{snapshot.total_cycles}", "cyan"),
         ("  ·  ", "dim"),
         (f"Tasks {ids}", "bold"),
     )
@@ -1396,56 +1834,75 @@ def _render_parallel_dashboard(
         TaskProgressColumn(),
         expand=True,
     )
-    completed = max(0, state.parallel_completed_cycles)
+    completed = max(0, snapshot.parallel_completed_cycles)
     progress.add_task(
         "Overall progress",
-        total=max(state.total_cycles, 1),
-        completed=min(completed, max(state.total_cycles, 0)),
+        total=max(snapshot.total_cycles, 1),
+        completed=min(completed, max(snapshot.total_cycles, 0)),
     )
 
     sections: list[RenderableType] = [progress, Text("")]
-    if state.complexity_warning:
-        sections.extend([Text(state.complexity_warning, style="yellow"), Text("")])
-    if state.operator_warnings:
-        for warning in state.operator_warnings:
+    if snapshot.complexity_warning:
+        sections.extend([Text(snapshot.complexity_warning, style="yellow"), Text("")])
+    if snapshot.operator_warnings:
+        for warning in snapshot.operator_warnings:
             sections.append(Text(warning, style="yellow"))
         sections.append(Text(""))
-    member_ids = [member.id for member in state.parallel_members]
+    member_ids = [pane.member_id for pane in snapshot.parallel_panes]
     queue_strip = render_queue_strip_section(
-        state.queue_strip,
+        _queue_strip_state_from_snapshot(snapshot),
         current_ids=member_ids,
     )
     if queue_strip is not None:
         sections.extend([queue_strip, Text("")])
     width = 80 if console_width is None else console_width
-    sections.append(_render_parallel_panes(state, width, now=now))
+    sections.append(_render_parallel_panes(snapshot, width, now=now))
     return Panel(Group(*sections), title=header, border_style="blue")
 
 
 def render_dashboard(
-    state: RunDashboardState,
+    state: RunDashboardState | DashboardSnapshot,
     *,
     console_width: int | None = None,
     now: float | None = None,
 ) -> RenderableType:
-    """Build the Rich renderable for the current dashboard state."""
-    if state.parallel_active:
-        return _render_parallel_dashboard(state, console_width=console_width, now=now)
-    clean_main = state.phase == "clean-main"
+    """Build the Rich renderable for the current dashboard state from an immutable snapshot."""
+    snapshot = state.snapshot() if isinstance(state, RunDashboardState) else state
+    if snapshot.parallel_active:
+        return _render_parallel_dashboard(snapshot, console_width=console_width, now=now)
+    clean_main = snapshot.phase == "clean-main"
+    maintenance = snapshot.phase == "maintenance"
+    context_review = snapshot.phase == "context-review"
     if clean_main:
-        ids = ", ".join(str(task_id) for task_id in state.clean_main_task_ids)
+        ids = ", ".join(str(task_id) for task_id in snapshot.clean_main_task_ids)
         header = Text.assemble(
             ("Cursor Cyclopsctl", "bold"),
             ("  ·  ", "dim"),
-            (f"Cycle {state.cycle_number}/{state.total_cycles}", "cyan"),
+            (f"Cycle {snapshot.cycle_number}/{snapshot.total_cycles}", "cyan"),
             ("  ·  ", "dim"),
             (f"Tasks {ids}", "bold"),
+        )
+    elif maintenance:
+        header = Text.assemble(
+            ("Cursor Cyclopsctl", "bold"),
+            ("  ·  ", "dim"),
+            (f"Cycle {snapshot.cycle_number}/{snapshot.total_cycles}", "cyan"),
+            ("  ·  ", "dim"),
+            ("Run-health maintenance", "bold"),
+        )
+    elif context_review:
+        header = Text.assemble(
+            ("Cursor Cyclopsctl", "bold"),
+            ("  ·  ", "dim"),
+            (f"Cycle {snapshot.cycle_number}/{snapshot.total_cycles}", "cyan"),
+            ("  ·  ", "dim"),
+            ("Context review", "bold"),
         )
     else:
         header = Text.assemble(
             ("Cursor Cyclopsctl", "bold"),
             ("  ·  ", "dim"),
-            (f"Cycle {state.cycle_number}/{state.total_cycles}", "cyan"),
+            (f"Cycle {snapshot.cycle_number}/{snapshot.total_cycles}", "cyan"),
         )
 
     progress = Progress(
@@ -1455,114 +1912,139 @@ def render_dashboard(
         expand=True,
     )
     if clean_main:
-        completed = max(0, state.clean_main_completed_cycles)
+        completed = max(0, snapshot.clean_main_completed_cycles)
+    elif maintenance:
+        completed = max(0, snapshot.maintenance_completed_cycles)
+    elif context_review:
+        completed = max(0, snapshot.context_review_completed_cycles)
     else:
-        completed = max(0, state.cycle_number - 1)
-        if state.phase == "complete":
-            completed = state.cycle_number
+        completed = max(0, snapshot.cycle_number - 1)
+        if snapshot.phase == "complete":
+            completed = snapshot.cycle_number
     progress.add_task(
         "Overall progress",
-        total=max(state.total_cycles, 1),
-        completed=min(completed, max(state.total_cycles, 0)),
+        total=max(snapshot.total_cycles, 1),
+        completed=min(completed, max(snapshot.total_cycles, 0)),
     )
 
     task_line = Text()
     if clean_main:
-        ids = ", ".join(str(task_id) for task_id in state.clean_main_task_ids)
+        ids = ", ".join(str(task_id) for task_id in snapshot.clean_main_task_ids)
         task_line.append(f"Tasks {ids}", style="bold")
-    elif state.next_task_id is not None:
-        task_line.append(f"Task {state.next_task_id}", style="bold")
-        if state.next_task_title:
-            task_line.append(f" — {state.next_task_title}", style="dim")
+    elif maintenance:
+        task_line.append("Between-cycle maintenance", style="bold")
+        if snapshot.maintenance_anomaly_kind:
+            task_line.append(f" · {snapshot.maintenance_anomaly_kind}", style="dim")
+    elif context_review:
+        task_line.append("End-of-run context review", style="bold")
+        if snapshot.context_review_findings:
+            task_line.append(f" · {snapshot.context_review_findings}", style="dim")
+    elif snapshot.next_task_id is not None:
+        task_line.append(f"Task {snapshot.next_task_id}", style="bold")
+        if snapshot.next_task_title:
+            task_line.append(f" — {snapshot.next_task_title}", style="dim")
 
     meta = Table.grid(padding=(0, 2))
     meta.add_column(style="dim")
     meta.add_column()
-    meta.add_row("Model", state.model_id or "—")
-    meta.add_row("Phase", state.phase or "idle")
-    if state.agent_id:
-        meta.add_row("Agent", state.agent_id)
-    if state.run_id:
-        meta.add_row("Run", state.run_id)
-    if state.impl_status and not (
-        state.cloud_cycle and state.impl_status == state.verification_result
+    meta.add_row("Model", snapshot.model_id or "—")
+    meta.add_row("Phase", snapshot.phase or "idle")
+    if snapshot.agent_id:
+        meta.add_row("Agent", snapshot.agent_id)
+    if snapshot.run_id:
+        meta.add_row("Run", snapshot.run_id)
+    if snapshot.impl_status and not (
+        snapshot.cloud_cycle and snapshot.impl_status == snapshot.verification_result
     ):
-        meta.add_row("Impl status", state.impl_status)
-    if state.update_status:
-        meta.add_row("Update status", state.update_status)
-    if state.verification_result:
-        shown = state.verification_result
-        if state.verification_detail:
-            shown = f"{shown}: {state.verification_detail}"
+        meta.add_row("Impl status", snapshot.impl_status)
+    if snapshot.update_status:
+        meta.add_row("Update status", snapshot.update_status)
+    if snapshot.verification_result:
+        shown = snapshot.verification_result
+        if snapshot.verification_detail:
+            shown = f"{shown}: {snapshot.verification_detail}"
         meta.add_row("Verification", shown)
-    if state.suite_seen:
-        meta.add_row("Suite", state.suite_command)
+    if snapshot.suite_seen:
+        meta.add_row("Suite", snapshot.suite_command)
 
+    step_status_map = {
+        key: StepStatus(value) if value in StepStatus._value2member_map_ else StepStatus.PENDING
+        for key, value in snapshot.step_status
+    }
     steps = Table(show_header=False, box=None, padding=(0, 1))
     steps.add_column(width=2)
     steps.add_column()
     if clean_main:
         steps.add_row(_step_icon(StepStatus.RUNNING), "Clean main checkout")
+    elif maintenance:
+        steps.add_row(_step_icon(StepStatus.RUNNING), "Run-health maintenance agent")
+    elif context_review:
+        review_status = (
+            StepStatus(snapshot.context_review_step_status)
+            if snapshot.context_review_step_status in StepStatus._value2member_map_
+            else StepStatus.RUNNING
+        )
+        steps.add_row(_step_icon(review_status), "End-of-run context review agent")
     else:
         for key, label in STEP_DEFINITIONS:
-            if key in OPTIONAL_STEPS and not state.suite_seen:
+            if key in OPTIONAL_STEPS and not snapshot.suite_seen:
                 continue
-            if state.cloud_cycle and key in LOCAL_CYCLE_STEPS:
+            if snapshot.cloud_cycle and key in LOCAL_CYCLE_STEPS:
                 continue
-            if not state.cloud_cycle and key in CLOUD_CYCLE_STEPS:
+            if not snapshot.cloud_cycle and key in CLOUD_CYCLE_STEPS:
                 continue
-            status = state.step_status.get(key, StepStatus.PENDING)
+            status = step_status_map.get(key, StepStatus.PENDING)
             if key == "suite":
-                label = format_suite_step_label(state, now=now)
+                label = format_suite_step_label(snapshot, now=now)
             steps.add_row(_step_icon(status), label)
 
     sections: list[RenderableType] = [
         progress,
         Text(""),
     ]
-    if state.complexity_warning:
+    if snapshot.complexity_warning:
         sections.extend(
             [
-                Text(state.complexity_warning, style="yellow"),
+                Text(snapshot.complexity_warning, style="yellow"),
                 Text(""),
             ]
         )
-    if state.operator_warnings:
-        for warning in state.operator_warnings:
+    if snapshot.operator_warnings:
+        for warning in snapshot.operator_warnings:
             sections.append(Text(warning, style="yellow"))
         sections.append(Text(""))
-    heartbeat = render_heartbeat(state, now=now)
+    heartbeat = render_heartbeat(snapshot, now=now)
     if heartbeat is not None:
         sections.extend([heartbeat, Text("")])
-    queue_strip = render_queue_strip_section(state.queue_strip)
+    queue_strip = render_queue_strip_section(_queue_strip_state_from_snapshot(snapshot))
     if queue_strip is not None:
         sections.append(queue_strip)
         sections.append(Text(""))
-    if clean_main or state.next_task_id is not None:
+    if clean_main or maintenance or context_review or snapshot.next_task_id is not None:
         sections.extend([task_line, Text(""), meta, Text("")])
     else:
         sections.extend(
             [Text("Waiting for next task…", style="dim"), Text(""), meta, Text("")]
         )
-    cloud_checks = render_cloud_check_section(state.cloud_checks)
+    cloud_checks = _render_cloud_checks_snapshot(snapshot.cloud_checks)
     if cloud_checks is not None:
         sections.append(cloud_checks)
         sections.append(Text(""))
     sections.extend(
         [
-        Text("Steps", style="bold"),
-        steps,
+            Text("Steps", style="bold"),
+            steps,
         ]
     )
-    agent_plan = render_agent_plan_section(state.agent_plan)
+    agent_plan = _render_agent_plan_items(snapshot.agent_plan_items)
     if agent_plan is not None:
         sections.extend([Text(""), agent_plan])
 
-    if state.activity_lines:
+    if snapshot.activity_lines:
         activity_width = activity_panel_content_width(console_width or 80)
         activity = Text()
         for visual_line in render_activity_visual_lines(
-            state.activity_lines,
+            snapshot.activity_lines,
             width=activity_width,
         ):
             activity.append(visual_line)
@@ -1792,18 +2274,27 @@ class DashboardDisplay:
         get_renderable: Callable[[], RenderableType],
         refresh_per_second: float = HEARTBEAT_REFRESH_PER_SECOND,
         redirect_stdio: bool = True,
+        on_disable: Callable[[Exception], None] | None = None,
     ) -> None:
         self._console = console
         self._get_renderable = get_renderable
         self._refresh_per_second = refresh_per_second
         self._redirect_stdio = redirect_stdio
+        self._on_disable = on_disable
         self._lock = threading.RLock()
         self._lines: list[list[Segment]] | None = None
         self._started = False
+        self._disabled = False
         self._thread: _DashboardRefreshThread | None = None
         self._saved_stdout: TextIO | None = None
         self._saved_stderr: TextIO | None = None
         self._note = ""
+
+    @property
+    def live_disabled(self) -> bool:
+        """True once a repaint error disabled Live rendering."""
+        with self._lock:
+            return self._disabled
 
     def __enter__(self) -> "DashboardDisplay":
         self.start()
@@ -1817,13 +2308,14 @@ class DashboardDisplay:
             if self._started:
                 return
             self._started = True
+            self._disabled = False
             if self._redirect_stdio:
                 self._install_proxies()
         try:
             _enable_windows_vt(self._console)
             self._console.show_cursor(False)
             self.refresh()
-            if self._refresh_per_second > 0:
+            if self._refresh_per_second > 0 and not self.live_disabled:
                 thread = _DashboardRefreshThread(self, self._refresh_per_second)
                 self._thread = thread
                 thread.start()
@@ -1849,12 +2341,15 @@ class DashboardDisplay:
             finally:
                 with self._lock:
                     self._restore_proxies()
-                self._console.show_cursor(True)
+                try:
+                    self._console.show_cursor(True)
+                except Exception:
+                    pass
 
     def refresh(self) -> None:
         """Redraw changed lines. No terminal write when the frame is unchanged."""
         with self._lock:
-            if not self._started:
+            if not self._started or self._disabled:
                 return
             self._repaint()
 
@@ -1864,26 +2359,60 @@ class DashboardDisplay:
             message_lines = _message_lines(text)
             if not message_lines:
                 return
-            if not self._started:
-                payload = text if text.endswith("\n") else text + "\n"
-                self._console.file.write(payload)
-                self._console.file.flush()
+            if not self._started or self._disabled:
+                self._write_fallback(text)
                 return
             width = max(1, self._console.width - 1)
             self._note = _crop_plain(message_lines[-1], width)
             self._repaint()
 
-    def _repaint(self) -> None:
-        lines = self._render_lines()
-        previous = self._lines
-        if previous is not None and _frames_equal(previous, lines):
+    def _write_fallback(self, text: str) -> None:
+        stream = self._saved_stderr or self._console.file or sys.stderr
+        payload = text if text.endswith("\n") else text + "\n"
+        try:
+            stream.write(payload)
+            stream.flush()
+        except Exception:
+            pass
+
+    def _disable_live_on_error(self, exc: Exception) -> None:
+        if self._disabled:
             return
-        rows = _rows_to_update(previous, lines)
-        if self._console.legacy_windows:
-            self._repaint_legacy(previous is None, rows)
-        else:
-            self._repaint_ansi(previous is None, rows)
-        self._lines = lines
+        self._disabled = True
+        thread = self._thread
+        if thread is not None:
+            thread.request_stop()
+        self._restore_proxies()
+        try:
+            self._console.show_cursor(True)
+        except Exception:
+            pass
+        self._write_fallback(
+            f"[cyclopsctl] Live dashboard disabled after render error "
+            f"({type(exc).__name__}: {exc}); falling back to plain stderr."
+        )
+        if self._on_disable is not None:
+            try:
+                self._on_disable(exc)
+            except Exception:
+                pass
+
+    def _repaint(self) -> None:
+        if self._disabled:
+            return
+        try:
+            lines = self._render_lines()
+            previous = self._lines
+            if previous is not None and _frames_equal(previous, lines):
+                return
+            rows = _rows_to_update(previous, lines)
+            if self._console.legacy_windows:
+                self._repaint_legacy(previous is None, rows)
+            else:
+                self._repaint_ansi(previous is None, rows)
+            self._lines = lines
+        except Exception as exc:
+            self._disable_live_on_error(exc)
 
     def _repaint_ansi(self, first: bool, rows: list[tuple[int, list[Segment]]]) -> None:
         segments: list[Segment] = []
@@ -2054,15 +2583,19 @@ def managed_cycle_display(
         # terminal so a full-width line cannot wrap the cursor down.
         width = max(1, console.width - 1)
         return render_dashboard(
-            state,
+            state.snapshot(),
             console_width=width,
             now=time.monotonic(),
         )
+
+    def _on_live_disable(_exc: Exception) -> None:
+        rich_logger.suppress_plain_logs = False
 
     with DashboardDisplay(
         console=console,
         get_renderable=dashboard_renderable,
         refresh_per_second=HEARTBEAT_REFRESH_PER_SECOND,
+        on_disable=_on_live_disable,
     ) as live_ctx:
         live = live_ctx
         rich_logger.on_update = live_ctx.refresh
@@ -2171,6 +2704,10 @@ def _verification_style(result: str) -> str:
         return "[red]failed[/red]"
     if normalized in {"interrupted", "interrupt"}:
         return "[yellow]interrupted[/yellow]"
+    if normalized == "reopened":
+        return "[yellow]reopened[/yellow]"
+    if normalized == "recovered":
+        return "[cyan]recovered[/cyan]"
     if normalized == "dry-run":
         return "[cyan]dry-run[/cyan]"
     if normalized in {"preconditionfailure", "remote_failure"}:

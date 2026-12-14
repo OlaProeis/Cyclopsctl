@@ -852,6 +852,7 @@ def test_update_prompt_runs_tests_detects_checklist_item():
         "- **Do not** run `cyclopsctl tasks set-status`.\n"
         "- **Do not** run `git commit`.\n\n"
         "**Do not re-run the test suite in this phase**\n\n"
+        "Edit `ai-context/topics/<id>.md` when the handover says to.\n"
         "Append one entry to `CHANGELOG.md`.\n"
         "Update `README.md` only when user-facing behavior changed.\n"
         "- [ ] `cargo test` was **not** re-run in this phase\n"

@@ -696,3 +696,172 @@ def test_ensure_desk_running_noop_off_windows(tmp_path: Path, monkeypatch) -> No
     popen = MagicMock()
     ensure_desk_running(tmp_path, tmp_path / "desk", popen=popen)
     popen.assert_not_called()
+
+
+def _minimal_cli_config(tmp_path: Path):
+    from cyclopsctl.config import CyclopsctlConfig
+
+    return CyclopsctlConfig(
+        project_root=tmp_path,
+        cycles=3,
+        first_prompt=tmp_path / "prompts" / "setup-ai-workflow.md",
+        current_handover=tmp_path / "current-handover-prompt.md",
+        update_handover=tmp_path / "update-handover-prompt.md",
+        complexity_report=tmp_path / ".cyclopsctl" / "reports" / "complexity-report.json",
+        ai_context=tmp_path / "ai-context.md",
+        dry_run=True,
+        tag="phase-a",
+    )
+
+
+def test_run_with_result_captures_host_pressure_from_execute_loaded_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from cyclopsctl.cli import _execute_loaded_run
+    from cyclopsctl.desk_run import RunOutcomeReport
+    from cyclopsctl.runner import AgentRunError, RunFailureKind
+
+    def _boom(*_args, **_kwargs):
+        err = AgentRunError(
+            "bridge died twice under memory pressure",
+            kind=RunFailureKind.RUN,
+            exit_code=2,
+        )
+        err.is_host_pressure = True
+        raise err
+
+    monkeypatch.setattr("cyclopsctl.cli.run_preflight", lambda: "test-key")
+    monkeypatch.setattr("cyclopsctl.cli.run_cycles", _boom)
+
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    run_id = "a" * 32
+    code = run_with_result(
+        desk_dir,
+        run_id,
+        _execute_loaded_run,
+        args=argparse.Namespace(no_env=True),
+        config=_minimal_cli_config(tmp_path),
+        outcome_report=RunOutcomeReport(),
+        cycles_finished=0,
+        cycles_requested=3,
+        tag="phase-a",
+        task_id=None,
+    )
+    assert code == 2
+    data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
+    assert data["outcome"] == "host_pressure"
+    assert data["failure_class"] == "infra_transient"
+    assert data["error_type"] == "AgentRunError"
+    assert "memory pressure" in data["reason"]
+    assert len(data["failure_fingerprint"]) == 16
+
+
+def test_run_with_result_captures_path_breach_and_task_id_from_execute_loaded_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from cyclopsctl.cli import _execute_loaded_run
+    from cyclopsctl.desk_run import RunOutcomeReport
+    from cyclopsctl.task_commit import PathBreachError
+
+    def _boom(*_args, **_kwargs):
+        raise PathBreachError(3, ("src/other.py",))
+
+    monkeypatch.setattr("cyclopsctl.cli.run_preflight", lambda: "test-key")
+    monkeypatch.setattr("cyclopsctl.cli.run_cycles", _boom)
+
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    run_id = "b" * 32
+    code = run_with_result(
+        desk_dir,
+        run_id,
+        _execute_loaded_run,
+        args=argparse.Namespace(no_env=True),
+        config=_minimal_cli_config(tmp_path),
+        outcome_report=RunOutcomeReport(),
+        cycles_finished=0,
+        cycles_requested=3,
+        tag="phase-a",
+        task_id=None,
+    )
+    assert code == 1
+    data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
+    assert data["outcome"] == "failed"
+    assert data["failure_class"] == "task_execution"
+    assert data["error_type"] == "PathBreachError"
+    assert data["task_id"] == 3
+    assert "Task 3: path breach:" in data["reason"]
+    assert len(data["failure_fingerprint"]) == 16
+
+
+def test_run_with_result_reuses_single_internal_error_bundle_from_execute_loaded_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from cyclopsctl.cli import _execute_loaded_run
+    from cyclopsctl.desk_run import RunOutcomeReport
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("orchestrator blew up")
+
+    monkeypatch.setattr("cyclopsctl.cli.run_preflight", lambda: "test-key")
+    monkeypatch.setattr("cyclopsctl.cli.run_cycles", _boom)
+
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    run_id = "c" * 32
+    code = run_with_result(
+        desk_dir,
+        run_id,
+        _execute_loaded_run,
+        args=argparse.Namespace(no_env=True),
+        config=_minimal_cli_config(tmp_path),
+        outcome_report=RunOutcomeReport(),
+        cycles_finished=0,
+        cycles_requested=3,
+        tag="phase-a",
+        task_id=None,
+    )
+    assert code == 2
+    bundles = list((tmp_path / ".cyclopsctl" / "logs").glob("internal-error-*.txt"))
+    assert len(bundles) == 1
+    data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
+    assert data["outcome"] == "failed"
+    assert data["failure_class"] == "orchestrator_internal"
+    assert data["internal_error_bundle"] == bundles[0].name
+    assert bundles[0].name in data["reason"]
+    assert len(data["failure_fingerprint"]) == 16
+
+
+def test_run_with_result_captures_cycles_finished_on_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from cyclopsctl.cli import _execute_loaded_run
+    from cyclopsctl.desk_run import RunOutcomeReport
+    from cyclopsctl.loop import RunLoopResult
+
+    monkeypatch.setattr("cyclopsctl.cli.run_preflight", lambda: "test-key")
+    monkeypatch.setattr(
+        "cyclopsctl.cli.run_cycles",
+        lambda *_a, **_kw: RunLoopResult(completed_cycles=2, dry_run=True),
+    )
+
+    desk_dir = tmp_path / ".cyclopsctl" / "desk"
+    run_id = "d" * 32
+    code = run_with_result(
+        desk_dir,
+        run_id,
+        _execute_loaded_run,
+        args=argparse.Namespace(no_env=True),
+        config=_minimal_cli_config(tmp_path),
+        outcome_report=RunOutcomeReport(),
+        cycles_finished=0,
+        cycles_requested=3,
+        tag="phase-a",
+        task_id=None,
+    )
+    assert code == 0
+    data = json.loads(result_path(desk_dir, run_id).read_text(encoding="utf-8"))
+    assert data["outcome"] == "completed"
+    assert data["cycles_finished"] == 2

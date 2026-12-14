@@ -138,7 +138,11 @@ def test_plain_prd_resolves_without_asking(tmp_path: Path) -> None:
     assert asked == []
     assert choice.allow_phases is False
     assert choice.mark_cloud is False
-    assert lines == ["PRD capabilities: phases off, cloud marking off, iteration off."]
+    assert lines == [
+        "PRD text scan (no model): phases not in the file, "
+        "cloud marking not in the file, iteration not in the file. "
+        "The model parses the PRD when the row starts."
+    ]
     assert choice.allow_iteration is False
 
 
@@ -244,7 +248,11 @@ def test_iteration_prompt_defaults_to_no(tmp_path: Path) -> None:
         "from the number? [y/N]: "
     ]
     assert choice.allow_iteration is False
-    assert lines == ["PRD capabilities: phases off, cloud marking off, iteration off."]
+    assert lines == [
+        "PRD text scan (no model): phases not in the file, "
+        "cloud marking not in the file, iteration off. "
+        "The model parses the PRD when the row starts."
+    ]
 
 
 def test_iteration_yes_and_other_answers(tmp_path: Path) -> None:
@@ -329,7 +337,11 @@ def test_iteration_yes_prints_three_clause_stderr_line(tmp_path: Path) -> None:
         console=lines.append,
     )
     assert choice.allow_iteration is True
-    assert lines == ["PRD capabilities: phases off, cloud marking off, iteration on."]
+    assert lines == [
+        "PRD text scan (no model): phases not in the file, "
+        "cloud marking not in the file, iteration on. "
+        "The model parses the PRD when the row starts."
+    ]
 
 
 def test_iteration_flags_force_without_a_match_or_prompt(tmp_path: Path) -> None:
@@ -419,7 +431,9 @@ def test_yes_writes_cloud_enabled(tmp_path: Path) -> None:
     assert "GitHub" in asked[0]
     assert "commits and pushes" in asked[0]
     assert lines[0] == (
-        "PRD capabilities: phases off, cloud marking on, execution on, iteration off."
+        "PRD text scan (no model): phases not in the file, "
+        "cloud marking on, execution on, iteration not in the file. "
+        "The model parses the PRD when the row starts."
     )
     assert "GitHub" in lines[1]
     text = toml_path.read_text(encoding="utf-8")

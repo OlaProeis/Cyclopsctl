@@ -8,18 +8,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from cyclopsctl.subprocess_util import run_bytes, run_text
+
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
 
 def _default_run_fn(args: list[str], *, cwd: Path, timeout: float) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        args,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    return run_text(args, cwd=str(cwd), timeout=timeout)
 
 
 def capture_git_head(
@@ -169,12 +164,18 @@ def _git_diff_bytes(
         args.append("--cached")
     args.extend(["--", *_GIT_DIFF_EXCLUDE_CYCLOPSCTL])
     try:
+        if runner is _default_run_fn:
+            completed_bytes = run_bytes(args, cwd=str(project_root), timeout=timeout)
+            if completed_bytes.returncode != 0:
+                return None
+            return completed_bytes.stdout
         completed = runner(args, cwd=project_root, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if completed.returncode != 0:
         return None
-    # Use bytes from stdout; runner uses text=True so encode back consistently.
+    if isinstance(completed.stdout, bytes):
+        return completed.stdout
     return completed.stdout.encode("utf-8", errors="surrogateescape")
 
 

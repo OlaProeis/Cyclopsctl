@@ -28,13 +28,23 @@ When `model_tier` is present, the legacy complexity line is not shown even if `c
 
 When a task is found, the `task` object includes `oversized` (boolean) and `model_tier` when the stored task has a non-null tier (omitted when unset).
 
+## Table and plain `tasks list`
+
+`format_list_table` and `format_list_plain` display a `Tier` column formatted by `_tier_or_complexity_display`:
+
+| Condition | Cell |
+|-----------|------|
+| `model_tier` set | `<tier>`; append ` (oversized)` when `oversized` is true |
+| `model_tier` absent, legacy `complexity` set | `<n>` |
+| Neither set | `—` |
+
 ## JSON `tasks list`
 
 Each summary entry in `_summary_task_dict` includes `model_tier` (may be null) and `oversized`.
 
 ## Tests
 
-`tests/test_tasks_cli.py` — `test_format_show_text_*`, `test_format_next_json_includes_tier`, `test_task_to_next_result_populates_tier`.
+`tests/test_tasks_cli.py` — `test_format_show_text_*`, `test_format_next_json_includes_tier`, `test_task_to_next_result_populates_tier`, `test_format_list_table_shows_model_tier_column`, `test_format_list_plain_shows_model_tier`.
 
 ## Related
 

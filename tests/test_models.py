@@ -14,10 +14,14 @@ from cursor_sdk import (
 from cyclopsctl.models import (
     COMPOSER_MODEL_ID,
     ModelCapabilities,
+    ModelInventory,
     ModelListingError,
+    _is_extended_context_param,
     detect_composer,
     detect_fable_high_thinking,
     detect_grok,
+    detect_grok_advanced,
+    detect_grok_standard,
     detect_neon_high,
     detect_opus_high_thinking,
     detect_opus_max,
@@ -25,6 +29,7 @@ from cyclopsctl.models import (
     discover_model_capabilities,
     extract_version_tuple,
     fetch_model_inventory,
+    format_model_display_name,
     format_models_diagnostic,
     sync_model_generations,
 )
@@ -388,6 +393,16 @@ def test_fetch_model_inventory_uses_injected_list_fn():
     assert inventory.capabilities.opus_available is True
 
 
+def test_list_cursor_models_wraps_missing_get_blocking():
+    from cyclopsctl.models import _list_cursor_models
+
+    def boom(**_kwargs: object) -> list[SDKModel]:
+        raise AttributeError("module 'os' has no attribute 'get_blocking'")
+
+    with pytest.raises(ModelListingError, match="get_blocking"):
+        _list_cursor_models(list_models=boom)
+
+
 def test_fetch_model_inventory_raises_on_cursor_error():
     def failing_list(**_kwargs: object) -> list[SDKModel]:
         raise CursorAgentError("auth failed", is_retryable=False)
@@ -648,6 +663,230 @@ def test_detect_neon_ignores_carbon_even_when_newer():
     selection = detect_neon_high(models)
     assert selection is not None
     assert selection.id == "gemini-4-neon"
+
+
+def test_is_extended_context_param_500k():
+    assert _is_extended_context_param(ModelParameterValue(id="context", value="500k"))
+    assert _is_extended_context_param(ModelParameterValue(id="context", value="512k"))
+    assert _is_extended_context_param(ModelParameterValue(id="context", value="1024k"))
+    assert _is_extended_context_param(ModelParameterValue(id="context", value="2m"))
+    assert not _is_extended_context_param(ModelParameterValue(id="context", value="128k"))
+    assert not _is_extended_context_param(ModelParameterValue(id="context", value="32k"))
+
+
+def test_detect_grok_advanced_prefers_500k_xhigh():
+    models = [
+        SDKModel(
+            id="grok-4.7",
+            display_name="Cursor Grok 4.7",
+            variants=(
+                ModelVariant(
+                    display_name="Standard high",
+                    params=(
+                        ModelParameterValue(id="effort", value="high"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+                ModelVariant(
+                    display_name="Extended extra high",
+                    params=(
+                        ModelParameterValue(id="context", value="500k"),
+                        ModelParameterValue(id="effort", value="xhigh"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+            ),
+        ),
+    ]
+    selection = detect_grok_advanced(models)
+    assert selection is not None
+    params = {(p.id, p.value) for p in selection.params}
+    assert ("context", "500k") in params
+    assert ("effort", "xhigh") in params
+
+
+def test_detect_grok_advanced_prefers_non_fast():
+    models = [
+        SDKModel(
+            id="grok-4.7",
+            display_name="Cursor Grok 4.7",
+            variants=(
+                ModelVariant(
+                    display_name="500k xhigh fast",
+                    params=(
+                        ModelParameterValue(id="context", value="500k"),
+                        ModelParameterValue(id="effort", value="xhigh"),
+                        ModelParameterValue(id="fast", value="true"),
+                    ),
+                ),
+                ModelVariant(
+                    display_name="500k xhigh",
+                    params=(
+                        ModelParameterValue(id="context", value="500k"),
+                        ModelParameterValue(id="effort", value="xhigh"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+            ),
+        ),
+    ]
+    selection = detect_grok_advanced(models)
+    assert selection is not None
+    assert ("fast", "false") in {(p.id, p.value) for p in selection.params}
+
+
+def test_detect_grok_advanced_fallback_no_extended_context():
+    models = [
+        SDKModel(
+            id="grok-4.7",
+            display_name="Cursor Grok 4.7",
+            variants=(
+                ModelVariant(
+                    display_name="Standard medium",
+                    params=(
+                        ModelParameterValue(id="effort", value="medium"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+                ModelVariant(
+                    display_name="Standard high",
+                    params=(
+                        ModelParameterValue(id="effort", value="high"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+            ),
+        ),
+    ]
+    selection = detect_grok_advanced(models)
+    assert selection is not None
+    assert ("effort", "high") in {(p.id, p.value) for p in selection.params}
+
+
+def test_detect_grok_standard_avoids_500k():
+    models = [
+        SDKModel(
+            id="grok-4.7",
+            display_name="Cursor Grok 4.7",
+            variants=(
+                ModelVariant(
+                    display_name="Standard high",
+                    params=(
+                        ModelParameterValue(id="effort", value="high"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+                ModelVariant(
+                    display_name="500k high",
+                    params=(
+                        ModelParameterValue(id="context", value="500k"),
+                        ModelParameterValue(id="effort", value="high"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+            ),
+        ),
+    ]
+    selection = detect_grok_standard(models)
+    assert selection is not None
+    params = {(p.id, p.value) for p in selection.params}
+    assert ("context", "500k") not in params
+    assert ("effort", "high") in params
+
+
+def test_model_capabilities_has_grok_advanced():
+    models = [
+        SDKModel(
+            id="grok-4.7",
+            display_name="Cursor Grok 4.7",
+            variants=(
+                ModelVariant(
+                    display_name="500k xhigh",
+                    params=(
+                        ModelParameterValue(id="context", value="500k"),
+                        ModelParameterValue(id="effort", value="xhigh"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+                ModelVariant(
+                    display_name="Standard high",
+                    params=(
+                        ModelParameterValue(id="effort", value="high"),
+                        ModelParameterValue(id="fast", value="false"),
+                    ),
+                ),
+            ),
+        ),
+        SDKModel(id="composer-2.5", display_name="Composer 2.5"),
+    ]
+    caps = discover_model_capabilities(models)
+    assert caps.grok_advanced is not None
+    assert ("context", "500k") in {(p.id, p.value) for p in caps.grok_advanced.params}
+
+
+def test_format_model_display_name_fast():
+    selection = ModelSelection(
+        id="composer-2.5",
+        params=(ModelParameterValue(id="fast", value="true"),),
+    )
+    assert format_model_display_name(selection) == "composer-2.5-fast"
+
+
+def test_format_model_display_name_already_fast_suffix():
+    selection = ModelSelection(
+        id="composer-2.5-fast",
+        params=(ModelParameterValue(id="fast", value="true"),),
+    )
+    assert format_model_display_name(selection) == "composer-2.5-fast"
+    assert "composer-2.5-fast-fast" not in format_model_display_name(selection)
+
+
+def test_format_model_display_name_grok_advanced():
+    selection = ModelSelection(
+        id="grok-4.7",
+        params=(
+            ModelParameterValue(id="context", value="500k"),
+            ModelParameterValue(id="effort", value="xhigh"),
+        ),
+    )
+    assert format_model_display_name(selection) == "grok-4.7 (500k, xhigh)"
+
+
+def test_format_model_display_name_fast_grok():
+    selection = ModelSelection(
+        id="grok-4.7",
+        params=(
+            ModelParameterValue(id="effort", value="high"),
+            ModelParameterValue(id="fast", value="true"),
+        ),
+    )
+    assert format_model_display_name(selection) == "grok-4.7-fast"
+
+
+def test_format_model_display_name_plain():
+    selection = ModelSelection(id="composer-2.5", params=())
+    assert format_model_display_name(selection) == "composer-2.5"
+
+
+def test_format_models_diagnostic_includes_tier_mappings():
+    caps = ModelCapabilities(
+        composer=ModelSelection(id="composer-2.5"),
+        composer_standard=ModelSelection(id="composer-2.5"),
+        opus_available=False,
+        grok_available=True,
+        grok=ModelSelection(id="grok-4.7"),
+        grok_standard=ModelSelection(id="grok-4.7"),
+        fable_available=True,
+        fable=ModelSelection(id="claude-fable-5-2-high"),
+    )
+    inventory = ModelInventory(models=(), capabilities=caps)
+    report = format_models_diagnostic(inventory)
+    assert "Tier mappings" in report
+    assert "low" in report
+    assert "medium" in report
+    assert "high" in report
+    assert "composer-2.5" in report
+    assert "grok-4.7" in report
 
 
 def test_sync_model_generations_notices_a_newer_grok(tmp_path):

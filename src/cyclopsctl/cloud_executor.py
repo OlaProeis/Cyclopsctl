@@ -428,17 +428,20 @@ def publish_repo_for_cloud(
     paths = _publishable_paths(status.stdout or "") if status.returncode == 0 else []
     on_origin = _head_is_on_origin(run_git, root)
     if paths:
-        added = _run_git_command(
-            run_git,
-            ["git", "add", "--", *paths],
-            root,
-            timeout=60,
-        )
-        if added.returncode != 0:
-            return PreconditionFailure(
-                reason=f"could not stage project files: {_git_failure_text(added)}",
-                advice="fix the git error, then run again",
+        from cyclopsctl.task_commit import git_add_commands
+
+        for add_args in git_add_commands(paths):
+            added = _run_git_command(
+                run_git,
+                add_args,
+                root,
+                timeout=60,
             )
+            if added.returncode != 0:
+                return PreconditionFailure(
+                    reason=f"could not stage project files: {_git_failure_text(added)}",
+                    advice="fix the git error, then run again",
+                )
         committed = _run_git_command(
             run_git,
             ["git", "commit", "-m", _PUBLISH_COMMIT_MESSAGE],

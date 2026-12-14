@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from cursor_sdk import ModelSelection, SDKModel
 
@@ -18,6 +20,37 @@ DEFAULT_PARSE_MODEL = "auto"
 DEFAULT_ANALYZE_MODEL = "auto"
 DEFAULT_REPLAN_MODEL = "auto"
 DEFAULT_MAX_TASKS: int | None = None
+
+KNOWN_OPTIONAL_FIELDS = (
+    "phase",
+    "executor",
+    "executorReason",
+    "needsRepo",
+    "resultPath",
+    "manualVerification",
+    "modelTier",
+    "tierReason",
+    "oversized",
+    "paths",
+    "topics",
+)
+
+
+@dataclass(frozen=True)
+class TaskRecord:
+    """Optional task fields loaded from a persisted ``tasks.json`` record."""
+
+    topics: list[str] | None = None
+
+
+def load_task_record(task: dict[str, Any]) -> TaskRecord:
+    """Load optional persisted fields; missing ``topics`` means unset (``None``)."""
+    if "topics" not in task:
+        return TaskRecord(topics=None)
+    raw = task["topics"]
+    if not isinstance(raw, list):
+        raise ValueError("topics must be a list")
+    return TaskRecord(topics=[str(entry) for entry in raw])
 FALLBACK_PARSE_MODEL_ID = "composer-2.5"
 FALLBACK_ANALYZE_MODEL_ID = "composer-2.5"
 
@@ -147,7 +180,7 @@ def resolve_replan_model(
     list_models: Callable[..., list[SDKModel]] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> ModelSelection:
-    """Resolve the Cursor model used for gate and stuck replan agents."""
+    """Resolve the Cursor model for gate replan, stuck replan, and the iteration planner."""
     return resolve_parse_model(
         replan_model,
         api_key=api_key,
@@ -161,7 +194,10 @@ __all__ = [
     "DEFAULT_MAX_TASKS",
     "DEFAULT_PARSE_MODEL",
     "DEFAULT_REPLAN_MODEL",
+    "KNOWN_OPTIONAL_FIELDS",
+    "TaskRecord",
     "default_result_path",
+    "load_task_record",
     "normalize_cloud_fields",
     "resolve_analyze_model",
     "resolve_parse_model",

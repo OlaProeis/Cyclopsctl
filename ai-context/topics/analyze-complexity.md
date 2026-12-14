@@ -1,7 +1,7 @@
 ---
 id: analyze-complexity
-description: Standalone complexity analyzer metadata, tiers, and oversized backfill
-paths: src/cyclopsctl/tasks/analyze.py, tests/test_analyze.py, tests/test_cli_analyze_complexity.py
+description: Complexity analyzer CLI
+paths: src/cyclopsctl/tasks/analyze.py
 tags: tasks
 ---
 

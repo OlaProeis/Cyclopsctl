@@ -14,6 +14,7 @@ from typing import Any
 from cursor_sdk import ModelSelection, SDKModel
 
 from cyclopsctl.agent_reply import joined_assistant_text
+from cyclopsctl.routing import legacy_score_to_tier, normalize_model_tier
 from cyclopsctl.runner import (
     AgentRunError,
     CreateAgentFn,
@@ -48,6 +49,7 @@ DEFAULT_CHUNK_SIZE = 15
 
 MIN_COMPLEXITY_SCORE = 1
 MAX_COMPLEXITY_SCORE = 10
+TEST_STRATEGY_PROMPT_LIMIT = 600
 
 
 class AnalyzeComplexityError(RuntimeError):
@@ -87,21 +89,77 @@ def load_analyze_template() -> str:
     return ANALYZE_TEMPLATE.read_text(encoding="utf-8")
 
 
-def task_metadata_for_prompt(task: dict[str, Any]) -> dict[str, Any]:
+def compute_downstream_counts(tasks: Sequence[dict[str, Any]]) -> dict[int, int]:
+    """Count how many active-tag tasks depend on each task id.
+
+    Tasks with no dependents are present with a count of zero.
+    """
+    counts: dict[int, int] = {}
+    for task in tasks:
+        try:
+            task_id = int(task.get("id"))
+        except (TypeError, ValueError):
+            task_id = None
+        if task_id is not None:
+            counts.setdefault(task_id, 0)
+        for dep_id in task.get("dependencies") or []:
+            try:
+                numeric_dep = int(dep_id)
+            except (TypeError, ValueError):
+                continue
+            counts[numeric_dep] = counts.get(numeric_dep, 0) + 1
+    return counts
+
+
+def task_metadata_for_prompt(
+    task: dict[str, Any],
+    *,
+    downstream_dependent_count: int = 0,
+) -> dict[str, Any]:
     """Extract prompt-facing fields from a stored parent task."""
     task_id = task.get("id")
+    test_strategy = str(task.get("testStrategy") or "").strip()
+    if len(test_strategy) > TEST_STRATEGY_PROMPT_LIMIT:
+        test_strategy = test_strategy[:TEST_STRATEGY_PROMPT_LIMIT] + "..."
+    paths = task.get("paths", [])
+    dependencies = task.get("dependencies", [])
     return {
         "id": int(task_id) if task_id is not None else task_id,
         "title": str(task.get("title") or "").strip(),
         "description": str(task.get("description") or "").strip(),
         "details": str(task.get("details") or "").strip(),
+        "paths": paths if isinstance(paths, list) else [],
+        "testStrategy": test_strategy,
+        "dependencies": dependencies if isinstance(dependencies, list) else [],
+        "downstreamDependentCount": downstream_dependent_count,
     }
 
 
-def render_analyze_prompt(*, tasks: Sequence[dict[str, Any]]) -> str:
+def render_analyze_prompt(
+    *,
+    tasks: Sequence[dict[str, Any]],
+    downstream_counts: dict[int, int] | None = None,
+) -> str:
     """Render the analyze-complexity template with task metadata."""
     template = load_analyze_template()
-    metadata = [task_metadata_for_prompt(task) for task in tasks]
+    counts = (
+        downstream_counts
+        if downstream_counts is not None
+        else compute_downstream_counts(tasks)
+    )
+    metadata = []
+    for task in tasks:
+        try:
+            task_id = int(task.get("id"))
+        except (TypeError, ValueError):
+            task_id = None
+        dependent_count = counts.get(task_id, 0) if task_id is not None else 0
+        metadata.append(
+            task_metadata_for_prompt(
+                task,
+                downstream_dependent_count=dependent_count,
+            )
+        )
     tasks_json = json.dumps(metadata, indent=2, sort_keys=True)
     return _substitute_placeholders(template, {"TASKS_JSON": tasks_json})
 
@@ -115,9 +173,10 @@ def render_analyze_repair_prompt(*, invalid_response: str, error_message: str) -
         f"{invalid_response.strip()}\n\n"
         "Return corrected JSON only — no markdown fences or commentary. "
         "Use the same schema: a JSON object with a `complexityAnalysis` array. "
-        "Include every task from the original request with integer "
-        f"`complexityScore` values between {MIN_COMPLEXITY_SCORE} and "
-        f"{MAX_COMPLEXITY_SCORE}."
+        "Include every task from the original request with `modelTier` set to "
+        '"low", "medium", or "high", and an optional boolean `oversized`. '
+        "When `modelTier` is omitted, include integer `complexityScore` values "
+        f"between {MIN_COMPLEXITY_SCORE} and {MAX_COMPLEXITY_SCORE}."
     )
 
 
@@ -166,22 +225,39 @@ def _normalize_analysis_item(item: Any, *, index: int) -> dict[str, Any]:
             f"complexityAnalysis item for task {task_id} is missing taskTitle"
         )
 
+    score: int | None = None
     score_raw = item.get("complexityScore")
-    if score_raw is None:
+    if score_raw is not None:
+        try:
+            score = int(score_raw)
+        except (TypeError, ValueError) as exc:
+            raise TaskStoreValidationError(
+                f"complexityScore must be an integer for task {task_id}: {score_raw!r}"
+            ) from exc
+        if score < MIN_COMPLEXITY_SCORE or score > MAX_COMPLEXITY_SCORE:
+            raise TaskStoreValidationError(
+                f"complexityScore for task {task_id} must be between "
+                f"{MIN_COMPLEXITY_SCORE} and {MAX_COMPLEXITY_SCORE}; got {score}"
+            )
+
+    tier_raw = item.get("modelTier")
+    tier_missing = tier_raw is None or (isinstance(tier_raw, str) and not tier_raw.strip())
+    if not tier_missing:
+        try:
+            model_tier = normalize_model_tier(tier_raw)
+        except ValueError as exc:
+            raise TaskStoreValidationError(
+                f"complexityAnalysis item for task {task_id} has invalid modelTier: {exc}"
+            ) from exc
+    elif score is not None:
+        model_tier = legacy_score_to_tier(score)
+    else:
         raise TaskStoreValidationError(
-            f"complexityAnalysis item for task {task_id} is missing complexityScore"
+            f"complexityAnalysis item for task {task_id} is missing modelTier"
         )
-    try:
-        score = int(score_raw)
-    except (TypeError, ValueError) as exc:
-        raise TaskStoreValidationError(
-            f"complexityScore must be an integer for task {task_id}: {score_raw!r}"
-        ) from exc
-    if score < MIN_COMPLEXITY_SCORE or score > MAX_COMPLEXITY_SCORE:
-        raise TaskStoreValidationError(
-            f"complexityScore for task {task_id} must be between "
-            f"{MIN_COMPLEXITY_SCORE} and {MAX_COMPLEXITY_SCORE}; got {score}"
-        )
+
+    oversized_raw = item.get("oversized", False)
+    oversized = oversized_raw if isinstance(oversized_raw, bool) else False
 
     reasoning = item.get("reasoning", "")
     if reasoning is None:
@@ -189,12 +265,16 @@ def _normalize_analysis_item(item: Any, *, index: int) -> dict[str, Any]:
     if not isinstance(reasoning, str):
         reasoning = str(reasoning)
 
-    return {
+    normalized: dict[str, Any] = {
         "taskId": task_id,
         "taskTitle": title.strip(),
-        "complexityScore": score,
+        "modelTier": model_tier,
+        "oversized": oversized,
         "reasoning": reasoning.strip(),
     }
+    if score is not None:
+        normalized["complexityScore"] = score
+    return normalized
 
 
 def validate_analysis_items(
@@ -305,8 +385,8 @@ def backfill_task_complexity(
     tasks: list[dict[str, Any]],
     analysis: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Write complexity scores from analysis back onto task records."""
-    scores = {item["taskId"]: item["complexityScore"] for item in analysis}
+    """Write model tier, oversized, and legacy scores onto task records."""
+    by_id = {int(item["taskId"]): item for item in analysis}
     updated: list[dict[str, Any]] = []
     for task in tasks:
         copy = dict(task)
@@ -316,8 +396,18 @@ def backfill_task_complexity(
         except (TypeError, ValueError):
             updated.append(copy)
             continue
-        if numeric_id in scores:
-            copy["complexity"] = scores[numeric_id]
+        item = by_id.get(numeric_id)
+        if item is None:
+            updated.append(copy)
+            continue
+        if "modelTier" in item:
+            copy["modelTier"] = item["modelTier"]
+        if item.get("oversized") is True:
+            copy["oversized"] = True
+        else:
+            copy.pop("oversized", None)
+        if "complexityScore" in item:
+            copy["complexity"] = item["complexityScore"]
         updated.append(copy)
     return updated
 
@@ -378,6 +468,7 @@ def _call_analyze_agent_once(
         return run
 
     progress = bootstrap_progress_writer(_log_analyze_progress)
+    response = ""
     try:
         result = send_and_wait(
             agent,
@@ -387,6 +478,11 @@ def _call_analyze_agent_once(
             wait_fn=wait_fn,
             on_activity=progress,
         )
+        # Read before close. GetRunConversation fails after CloseAgent, and
+        # Run.result is only the last assistant segment.
+        response = joined_assistant_text(captured_run.get("run")).strip()
+        if not response:
+            response = (result.result or "").strip()
     except AgentRunError:
         raise
     finally:
@@ -395,9 +491,6 @@ def _call_analyze_agent_once(
         if callable(close):
             close()
 
-    response = joined_assistant_text(captured_run.get("run")).strip()
-    if not response:
-        response = (result.result or "").strip()
     if not response:
         raise AnalyzeComplexityError("agent completed without returning complexity JSON")
     return response
@@ -457,9 +550,10 @@ def _analyze_task_chunk(
     send_fn: SendFn | None,
     wait_fn: WaitFn | None,
     list_models: Callable[..., list[SDKModel]] | None,
+    downstream_counts: dict[int, int] | None = None,
 ) -> list[dict[str, Any]]:
     expected_ids = {int(task["id"]) for task in tasks}
-    prompt = render_analyze_prompt(tasks=tasks)
+    prompt = render_analyze_prompt(tasks=tasks, downstream_counts=downstream_counts)
     response = _call_analyze_agent(
         project_root=project_root,
         prompt=prompt,
@@ -557,6 +651,7 @@ def analyze_complexity_with_cursor(
         else ""
     )
 
+    downstream_counts = compute_downstream_counts(pending_tasks)
     batches = chunk_tasks(
         pending_tasks,
         batch_threshold=cfg.batch_threshold,
@@ -579,6 +674,7 @@ def analyze_complexity_with_cursor(
                 send_fn=send_fn,
                 wait_fn=wait_fn,
                 list_models=list_models,
+                downstream_counts=downstream_counts,
             )
         )
 
@@ -586,6 +682,13 @@ def analyze_complexity_with_cursor(
     report = build_complexity_report(analysis)
     # Per-tag file plus the global mirror (see TaskStore.save_complexity_report).
     store.save_complexity_report(report, tag=active_tag)
+    oversized_ids = sorted(
+        item["taskId"] for item in analysis if item.get("oversized") is True
+    )
+    if oversized_ids:
+        _log_analyze_progress(
+            f"Oversized tasks detected (should be split): {oversized_ids}"
+        )
 
     if cfg.backfill_complexity:
         # Lock across load → backfill → save so a concurrent set-status from

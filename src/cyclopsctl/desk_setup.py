@@ -201,9 +201,16 @@ def main(argv: list[str] | None = None) -> int:
     project_root = args.project_root.expanduser().resolve()
     log_path = desk_setup_log_path(project_root, args.row_id)
 
+    from cyclopsctl.sdk_bridge import managed_sdk_bridge
+
     with redirect_stdio(log_path):
         try:
-            run_desk_setup(project_root, args.prd, args.tag.strip())
+            # The SDK's own bridge launcher reads a Windows pipe with
+            # os.get_blocking / a non-blocking os.read, which fails on
+            # Python 3.11. Launch and bootstrap already start cyclopsctl's
+            # bridge first. Desk setup has to do the same before parse.
+            with managed_sdk_bridge(project_root):
+                run_desk_setup(project_root, args.prd, args.tag.strip())
         except ParseCancelled:
             from cyclopsctl.tasks.parse_prd import PARSE_CANCELLED_USER_MESSAGE
 

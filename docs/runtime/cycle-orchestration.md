@@ -2,9 +2,13 @@
 
 `src/cyclopsctl/loop.py` implements the main run loop wired from `cyclopsctl run`: **implement → update → verify** for local tasks, and a **cloud cycle** branch for tasks with `executor: "cloud"`. Hub: `docs/runtime/cloud-executor.md`.
 
+## Task budget
+
+`CyclopsctlConfig.cycles` is the number of **distinct tasks** to complete in one run (reopens, held cloud tasks, and duplicate ids on the same run do not consume a slot). A separate **attempt** cap prevents infinite loops (`docs/runtime/distinct-task-budget.md`). `RunLoopResult` exposes `completed_tasks`, `reopen_attempts`, and `recovery_attempts` alongside `completed_cycles`.
+
 ## Flow
 
-For each configured cycle (`CyclopsctlConfig.cycles`):
+For each loop attempt until the task budget is spent or a stop rule fires:
 
 1. **Task selection** — `task_selection.build_cycle_task_resolver` picks the cycle task (`handover` or `sequential`; optional `--task-id` pin). Held cloud task ids sit in `resume_exclude`. When nothing is eligible, a phased tag runs gate evaluation and replans without consuming a cycle (`docs/tasks/phase-loop.md`). If only **held** cloud tasks block progress, the run stops with exit **6** (`docs/tasks/cloud-held-exit.md`) instead of `TaskQueueBlockedError` or empty queue. An empty queue otherwise stops successfully (see `docs/tasks/empty-queue-completion.md`). Details: `docs/tasks/task-selection.md`.
 2. **Branch on executor** — when the selected task has `executor: "cloud"`, skip the steps below and run **`run_cloud_cycle`** (`execute_cloud_task`, brief/result paths under `.cyclopsctl/cloud/`). On success: task `done`, handover sync, no update phase and no `[verification]`. On precondition or remote failure: **hold** the task (`docs/tasks/cloud-hold.md`) and continue if other work is eligible. See `docs/tasks/cloud-cycle.md`.
@@ -38,8 +42,8 @@ At cycle start on phased tags, `phases/agent_guard.py` snapshots `phases.json` a
 
 | Symbol | Role |
 |--------|------|
-| `run_cycles(config, ...)` | Execute N verified cycles; returns `RunLoopResult` |
-| `CycleOutcome` / `RunLoopResult` | Per-cycle and run summaries; `empty_queue` when the queue is finished; `phase_stop` / `phase_stop_exit` when a gate or stuck replan stops the run |
+| `run_cycles(config, ...)` | Run until the distinct-task budget or a stop rule; returns `RunLoopResult` |
+| `CycleOutcome` / `RunLoopResult` | Per-turn and run summaries; `completed_tasks` / `reopen_attempts` / `recovery_attempts`; `empty_queue` when the queue is finished; `phase_stop` / `phase_stop_exit` for gates, stuck, held cloud, or `attempt_limit` |
 
 Verification API lives in `verify.py`; see `docs/workflow/handover-verification.md`. Logging API in `docs/runtime/structured-logging.md`.
 

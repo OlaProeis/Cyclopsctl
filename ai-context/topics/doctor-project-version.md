@@ -1,7 +1,7 @@
 ---
 id: doctor-project-version
-description: Doctor Project version check from assess_project_upgrade
-paths: src/cyclopsctl/doctor.py, tests/test_doctor.py
+description: Doctor layout version check
+paths: src/cyclopsctl/doctor.py
 tags: doctor, upgrade
 ---
 

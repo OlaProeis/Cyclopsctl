@@ -1,6 +1,13 @@
 # Run startup guards (`cli.py`)
 
-`_execute_loaded_run` applies three checks before the SDK bridge starts an agent.
+`_execute_loaded_run` applies four startup guards before the SDK bridge starts an agent.
+
+## Complexity / model-tier validation
+
+On live runs (skipped on `--dry-run`), `_validate_complexity_at_startup(config)` checks that every pending task on the active tag (or the pinned `--task-id`) has a complexity score or capability tier before launching agents:
+
+- If the tag's complexity report file is missing but tasks in `tasks.json` already carry `modelTier` fields, it hydrates/writes the per-tag report from those task records.
+- If the report file is corrupt JSON, or if any runnable pending task (excluding `done`, `cancelled`, and `deferred`) still lacks a tier/score, it raises `ConfigError` and exits **2** with remediation pointing to `cyclopsctl analyze-complexity`.
 
 ## Dirty source tree
 

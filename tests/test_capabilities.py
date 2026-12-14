@@ -206,6 +206,21 @@ def test_phase_gate_counts_from_definitions(project_root: Path) -> None:
     assert "Phases (4, 3 gates, 2 without a check)" in line
 
 
+def test_missing_tag_in_empty_task_store_returns_empty_capabilities(
+    project_root: Path,
+) -> None:
+    """Fresh `cyclopsctl init` with no PRD leaves tasks.json as `{}` without the active tag."""
+    ensure_native_layout(project_root)
+    store = TaskStore(project_root=project_root)
+    caps = check_queue_capabilities(
+        store, "master", _Config(cloud=CloudConfig()), project_root
+    )
+    assert caps.cloud_tasks == 0
+    assert caps.cloud_tasks_needing_repo == 0
+    assert caps.phase_count == 0
+    assert format_capabilities(caps) == ""
+
+
 def test_capabilities_import_guard_subprocess() -> None:
     script = """
 import sys

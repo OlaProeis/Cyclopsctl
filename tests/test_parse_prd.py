@@ -18,6 +18,8 @@ from cyclopsctl.tasks.parse_prd import (
     ParsePrdConfig,
     ParsePrdError,
     ParsePrdResult,
+    _normalize_task_record,
+    build_report_from_parsed_tasks,
     extract_json_text,
     load_parse_prd_template,
     parse_prd_with_cursor,
@@ -200,6 +202,11 @@ def test_render_repair_prompt_includes_error_and_response():
     assert "missing tasks array" in repair
     assert '{"broken": true}' in repair
     assert "Return corrected JSON only" in repair
+    assert "Nested arrays and objects are not the document." in repair
+    assert "Backslash and quotes inside strings must be JSON escapes." in repair
+    assert "Markdown \\`" in repair
+    assert "Paths stay forward-slash." in repair
+    assert "`warnings` may appear before or after `tasks`." in repair
 
 
 def test_extract_json_text_from_markdown_fence():
@@ -211,6 +218,89 @@ def test_extract_json_text_from_markdown_fence():
 def test_extract_json_text_from_bare_object():
     payload = _tasks_json([_sample_task(1), _sample_task(2)])
     assert extract_json_text(payload) == payload
+
+
+def test_extract_json_text_decodes_leading_object_and_ignores_trailing_prose():
+    payload = _tasks_json([_sample_task(1)])
+    assert extract_json_text(payload + "\n\nDone. {\"not\": \"the document\"}") == payload
+
+
+_ILLEGAL_ESCAPE = "Win32 call \\`X\\` failed"
+
+
+def _warning_object() -> str:
+    return (
+        '{"prdExcerpt":"Use a concrete path.",'
+        '"reason":"The module is unnamed.",'
+        '"choices":["Put it in src/a.py.","Put it in src/b.py."],'
+        '"taskIds":[1]}'
+    )
+
+
+def _plain_task_object(*, task_id: int = 1, details: str = "ok") -> str:
+    return (
+        f'{{"id":{task_id},"title":"T","description":"d","status":"pending",'
+        '"dependencies":[],"priority":"medium",'
+        f'"details":"{details}",'
+        '"testStrategy":"","paths":["src/a.py"]}'
+    )
+
+
+def _assert_invalid_escape(document: str) -> str:
+    with pytest.raises(ParsePrdError) as exc_info:
+        parse_tasks_response(document)
+    message = str(exc_info.value)
+    assert "Invalid \\escape" in message
+    assert "line " in message
+    assert "column " in message
+    assert "near " in message
+    return message
+
+
+def test_warnings_before_tasks_with_illegal_escape_is_not_missing_id():
+    document = (
+        '{"warnings":['
+        + _warning_object()
+        + '],"tasks":['
+        + _plain_task_object(details=_ILLEGAL_ESCAPE)
+        + "]}"
+    )
+    message = _assert_invalid_escape(document)
+    assert "missing id" not in message
+    fenced = f"```json\n{document}\n```\n"
+    fenced_message = _assert_invalid_escape(fenced)
+    assert "missing id" not in fenced_message
+
+
+def test_tasks_before_warnings_with_illegal_escape_is_not_missing_tasks_array():
+    document = (
+        '{"tasks":['
+        + _plain_task_object()
+        + ","
+        + _plain_task_object(task_id=2, details=_ILLEGAL_ESCAPE)
+        + '],"warnings":['
+        + _warning_object()
+        + "]}"
+    )
+    message = _assert_invalid_escape(document)
+    assert "must include a tasks array" not in message
+
+
+def test_broken_object_whose_first_array_is_empty_is_not_an_empty_task_list():
+    document = (
+        '{"tasks":[{"id":1,"title":"T","description":"d","status":"pending",'
+        '"priority":"medium","dependencies":[],'
+        f'"details":"{_ILLEGAL_ESCAPE}",'
+        '"testStrategy":"","paths":["src/a.py"]}]}'
+    )
+    message = _assert_invalid_escape(document)
+    assert "parsed task list is empty" not in message
+
+
+def test_prose_keeps_tasks_object_after_warnings_array_and_empty_array():
+    payload = _tasks_json([_sample_task(1)])
+    text = 'Notes [{"prdExcerpt":"x","reason":"y"}] and [] then ' + payload
+    assert json.loads(extract_json_text(text))["tasks"][0]["id"] == 1
 
 
 def test_validate_parsed_tasks_keeps_non_empty_phase():
@@ -1055,6 +1145,134 @@ def test_split_reply_persists_object_tasks_and_repair_contains_first_fragment(
     assert tasks[1]["dependencies"] == ["1"]
 
 
+def test_overlapping_segments_join_before_close_and_repair_sees_first_segment(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    boundary = '2","'
+    part_one = (
+        '{"tasks":['
+        '{"id":1,"title":"Task 1","description":"d","status":"pending",'
+        '"priority":"medium","details":"","testStrategy":"","paths":["src/t1.py"],'
+        '"dependencies":[]},'
+        '{"id":2,"title":"Task 2","description":"d","status":"pending",'
+        '"priority":"medium","details":"","testStrategy":"","paths":["src/t2.py"],'
+        '"dependencies":["1"]},'
+        '{"id":3,"title":"Task 3","description":"d","status":"pending",'
+        '"priority":"medium","details":"","testStrategy":"","paths":["src/t3.py"],'
+        '"dependencies":["2"]},'
+        '{"id":4,"title":"Task 4","description":"d","status":"pending",'
+        '"priority":"medium","details":"","testStrategy":"","paths":["src/t4.py"],'
+        '"phase":"missing","dependencies":["1","'
+        + boundary
+    )
+    part_two = boundary + '3"]}]}'
+    good = _tasks_json([_sample_task(1), _sample_task(2)])
+    prompts: list[str] = []
+
+    class _OverlapRun(_FakeRun):
+        def __init__(self, *, result: str, parts: list[str] | None) -> None:
+            super().__init__(result=result)
+            self.closed = False
+            self._parts = parts
+            self.result = result
+
+        def conversation_json(self) -> str:
+            if self.closed:
+                raise RuntimeError("GetRunConversation after close")
+            if not self._parts:
+                return ""
+            return json.dumps(
+                [
+                    {
+                        "role": "assistant",
+                        "message": {
+                            "content": [{"type": "text", "text": part}],
+                        },
+                    }
+                    for part in self._parts
+                ]
+            )
+
+    class _OverlapAgent(_FakeAgent):
+        def __init__(self) -> None:
+            super().__init__()
+            self.run: _OverlapRun | None = None
+
+        def close(self) -> None:
+            super().close()
+            if self.run is not None:
+                self.run.closed = True
+
+    queue: list[_OverlapRun] = [
+        _OverlapRun(result=part_two, parts=[part_one, part_two]),
+        _OverlapRun(result=good, parts=None),
+    ]
+
+    def fake_create(**_kwargs: object) -> _OverlapAgent:
+        return _OverlapAgent()
+
+    def fake_send(agent: _OverlapAgent, prompt: str) -> _OverlapRun:
+        agent.sent.append(prompt)
+        prompts.append(prompt)
+        run = queue.pop(0)
+        agent.run = run
+        return run
+
+    parse_prd_with_cursor(
+        project_root,
+        project_root / "prd.md",
+        tag="master",
+        config=ParsePrdConfig(parse_model="claude-sonnet-4"),
+        create_agent=fake_create,
+        send_fn=fake_send,
+    )
+
+    assert part_one.startswith('{"tasks":[{"id":1,"title":"Task 1"')
+    assert part_one[:40] in prompts[1]
+    assert '2","2"' not in prompts[1]
+    assert "Invalid \\escape" not in prompts[1]
+    stored = TaskStore(project_root, backend="native").load_tag_tasks("master")
+    assert [task["id"] for task in stored] == [1, 2]
+
+
+def test_invalid_escape_repair_quotes_decoder_error(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    bad = (
+        '{"warnings":['
+        + _warning_object()
+        + '],"tasks":['
+        + _plain_task_object(details=_ILLEGAL_ESCAPE)
+        + "]}"
+    )
+    good = _tasks_json([_sample_task(1)])
+    _fake_create, fake_send, _agents, prompts = _make_sdk_mocks([bad, good])
+
+    parse_prd_with_cursor(
+        project_root,
+        project_root / "prd.md",
+        config=ParsePrdConfig(parse_model="claude-sonnet-4"),
+        create_agent=_fake_create,
+        send_fn=fake_send,
+    )
+
+    repair = prompts[1]
+    assert "Invalid \\escape" in repair
+    assert "line " in repair
+    assert "column " in repair
+    assert "near " in repair
+    assert "missing id" not in repair
+    assert "must include a tasks array" not in repair
+    assert "Nested arrays and objects are not the document." in repair
+    assert "Markdown \\`" in repair
+    assert "Paths stay forward-slash." in repair
+    assert bad in repair
+
+
 def test_native_backend_parse_prd_delegates(project_root: Path, monkeypatch):
     captured: dict[str, object] = {"invoked": False}
 
@@ -1171,3 +1389,114 @@ def test_report_parse_outcome_assessment_only_without_queue_needs(
     err = capsys.readouterr().err
     assert "Queue needs:" not in err
     assert "Cloud assessment: useful=False - Windows-only stack." in err
+
+
+def test_normalize_task_record_valid_tier(project_root: Path) -> None:
+    raw = {**_sample_task(1), "modelTier": "High"}
+    out = _normalize_task_record(raw, index=0, project_root=project_root)
+    assert out["modelTier"] == "high"
+
+
+def test_normalize_task_record_invalid_tier_raises(project_root: Path) -> None:
+    raw = {**_sample_task(1), "modelTier": "critical"}
+    with pytest.raises(TaskStoreValidationError, match="invalid modelTier"):
+        _normalize_task_record(raw, index=0, project_root=project_root)
+
+
+def test_build_report_all_tiers_set() -> None:
+    tasks = [
+        {**_sample_task(1), "modelTier": "low", "tierReason": "a"},
+        {**_sample_task(2), "modelTier": "medium", "tierReason": "b"},
+        {**_sample_task(3), "modelTier": "high", "tierReason": "c"},
+    ]
+    report = build_report_from_parsed_tasks(tasks, tag="master")
+    assert report is not None
+    assert report["meta"] == {"source": "parse-prd", "tag": "master"}
+    analysis = report["complexityAnalysis"]
+    assert len(analysis) == 3
+    for row in analysis:
+        assert "taskId" in row
+        assert row["modelTier"] in {"low", "medium", "high"}
+        assert row["oversized"] is False
+
+
+def test_build_report_missing_tier_returns_none() -> None:
+    tasks = [
+        {**_sample_task(1), "modelTier": "low"},
+        _sample_task(2),
+    ]
+    assert build_report_from_parsed_tasks(tasks, tag="master") is None
+
+
+def test_parse_prd_auto_saves_report(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    saved: list[tuple[dict, str | None]] = []
+
+    class _TrackingStore(TaskStore):
+        def save_complexity_report(
+            self,
+            data: dict,
+            override: Path | None = None,
+            *,
+            tag: str | None = None,
+        ) -> None:
+            saved.append((data, tag))
+            return super().save_complexity_report(data, override=override, tag=tag)
+
+    monkeypatch.setattr("cyclopsctl.tasks.parse_prd.TaskStore", _TrackingStore)
+
+    t1 = {**_sample_task(1), "modelTier": "low", "tierReason": "small change"}
+    t2 = {**_sample_task(2), "modelTier": "medium", "tierReason": "moderate"}
+    payload = _tasks_json([t1, t2])
+    fake_create, fake_send, _agents, _prompts = _make_sdk_mocks([payload])
+
+    parse_prd_with_cursor(
+        project_root,
+        project_root / "prd.md",
+        tag="master",
+        config=ParsePrdConfig(parse_model="claude-sonnet-4"),
+        create_agent=fake_create,
+        send_fn=fake_send,
+    )
+
+    assert len(saved) == 1
+    report, tag = saved[0]
+    assert tag == "master"
+    assert report["meta"] == {"source": "parse-prd", "tag": "master"}
+    assert len(report["complexityAnalysis"]) == 2
+    assert report["complexityAnalysis"][0]["modelTier"] == "low"
+    assert report["complexityAnalysis"][0]["reasoning"] == "small change"
+
+
+def test_parse_prd_no_report_when_incomplete(
+    project_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    saved: list[object] = []
+
+    class _TrackingStore(TaskStore):
+        def save_complexity_report(self, data, override=None, *, tag=None) -> None:
+            saved.append(data)
+            return super().save_complexity_report(data, override=override, tag=tag)
+
+    monkeypatch.setattr("cyclopsctl.tasks.parse_prd.TaskStore", _TrackingStore)
+
+    t1 = {**_sample_task(1), "modelTier": "low"}
+    t2 = _sample_task(2)
+    payload = _tasks_json([t1, t2])
+    fake_create, fake_send, _agents, _prompts = _make_sdk_mocks([payload])
+
+    parse_prd_with_cursor(
+        project_root,
+        project_root / "prd.md",
+        tag="master",
+        config=ParsePrdConfig(parse_model="claude-sonnet-4"),
+        create_agent=fake_create,
+        send_fn=fake_send,
+    )
+
+    assert saved == []

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from cyclopsctl.phases.definitions import PhaseDefinition, PhasesConfig
+from cyclopsctl.phases.definitions import PhaseDefinition, PhaseGate, PhasesConfig
 from cyclopsctl.phases.gate_runner import GateRunResult, run_gate_mechanical_command
 from cyclopsctl.phases.predicates import ordered_phase_names, phase_settled, skipped_task_ids
 from cyclopsctl.phases.protected import (
@@ -36,6 +36,10 @@ EXIT_OK = 0
 EXIT_ERROR = 2
 EXIT_WAITING = 3
 EXIT_FAILED = 4
+
+_RESUME_AFTER_PRE_BRAKE = frozenset({"resolved", "widen_paths"})
+
+MechanicalGatePreBrakeRecovery = Callable[[GateRunResult, str], str]
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,7 @@ def evaluate_gate(
     phase_state_path: Path | None = None,
     runner: Callable[..., VerificationResult] | None = None,
     persist: bool = True,
+    pre_brake_recovery: MechanicalGatePreBrakeRecovery | None = None,
 ) -> GateEvaluation:
     """Evaluate ``phase_name``'s gate when it is pending and the phase is settled.
 
@@ -151,6 +156,33 @@ def evaluate_gate(
                 run=mechanical_run,
             )
         if mechanical_run.is_fail_verdict:
+            mechanical_run = _maybe_rerun_mechanical_after_pre_brake_recovery(
+                mechanical_run,
+                gate.mechanical,
+                project_root=root,
+                gate=gate,
+                phase_name=phase_name,
+                skipped=skipped,
+                timeout_seconds=float(gate.timeout_minutes * 60),
+                runner=runner,
+                pre_brake_recovery=pre_brake_recovery,
+            )
+            if mechanical_run.is_error:
+                _persist_hashes_only(
+                    config.tag,
+                    tag_state,
+                    resolved_phase_state,
+                    persist=persist,
+                )
+                return GateEvaluation(
+                    outcome="error",
+                    process_exit=EXIT_ERROR,
+                    gate_id=gate.id,
+                    phase_name=phase_name,
+                    reason=mechanical_run.describe(),
+                    run=mechanical_run,
+                )
+        if mechanical_run is not None and mechanical_run.is_fail_verdict:
             deferred = apply_failure_brake(config, phase_name, tasks)
             _mark_failed(runtime, run=mechanical_run, skipped=skipped, deferred=deferred)
             _persist(
@@ -239,6 +271,35 @@ def apply_failure_brake(
         task["status"] = "deferred"
         deferred.append(task_id)
     return tuple(deferred)
+
+
+def _maybe_rerun_mechanical_after_pre_brake_recovery(
+    mechanical_run: GateRunResult,
+    command: str,
+    *,
+    project_root: Path,
+    gate: PhaseGate,
+    phase_name: str,
+    skipped: tuple[int, ...],
+    timeout_seconds: float,
+    runner: Callable[..., VerificationResult] | None,
+    pre_brake_recovery: MechanicalGatePreBrakeRecovery | None,
+) -> GateRunResult:
+    """Invoke optional recovery on a mechanical fail verdict, then rerun the check once."""
+    if pre_brake_recovery is None:
+        return mechanical_run
+    action = pre_brake_recovery(mechanical_run, command)
+    if action not in _RESUME_AFTER_PRE_BRAKE:
+        return mechanical_run
+    return run_gate_mechanical_command(
+        command,
+        project_root=project_root,
+        gate_id=gate.id,
+        phase_name=phase_name,
+        skipped_task_ids=skipped,
+        timeout_seconds=timeout_seconds,
+        runner=runner,
+    )
 
 
 def _phase_by_name(config: PhasesConfig, phase_name: str) -> PhaseDefinition | None:
@@ -368,6 +429,7 @@ __all__ = [
     "EXIT_WAITING",
     "GateEvalOutcome",
     "GateEvaluation",
+    "MechanicalGatePreBrakeRecovery",
     "apply_failure_brake",
     "evaluate_gate",
 ]

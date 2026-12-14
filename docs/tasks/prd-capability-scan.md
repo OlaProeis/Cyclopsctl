@@ -14,7 +14,7 @@ Evidence strings are the first matching line in document order, whitespace-norma
 
 ## Iteration patterns
 
-Applied line-by-line on fence-stripped text (see `docs/prd-iteration.md` for the full iteration phase):
+Applied line-by-line on fence-stripped text (see `docs/archive/prd-iteration.md` for the full iteration phase):
 
 - Heading: `#{1,3} Iteration` or `Score loop` (markdown heading line)
 - Keywords: `leaderboard`, `best score`, `score loop`, `until the score|metric`, `maximize|minimise the score|metric` (US spellings included)

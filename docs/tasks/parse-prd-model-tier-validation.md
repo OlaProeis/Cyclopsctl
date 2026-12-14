@@ -1,6 +1,6 @@
 # Parse-prd model tier validation and auto complexity report
 
-Runtime handling of `modelTier` and `tierReason` on parsed tasks, and optional persistence of a tag complexity report without running `analyze-complexity` (`docs/prd-model-tier-routing.md`). Prompt rules are in `docs/tasks/parse-prd-model-tier-prompt.md`; store allowlists are in `docs/tasks/task-tier-fields.md`.
+Runtime handling of `modelTier` and `tierReason` on parsed tasks, and optional persistence of a tag complexity report without running `analyze-complexity` (`docs/archive/prd-model-tier-routing.md`). Prompt rules are in `docs/tasks/parse-prd-model-tier-prompt.md`; store allowlists are in `docs/tasks/task-tier-fields.md`.
 
 ## Normalization (`_normalize_task_record`)
 

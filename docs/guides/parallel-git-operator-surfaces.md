@@ -20,6 +20,7 @@ User-facing entry points for the parallel phase: **parse vagueness warnings**, *
 | Parse stopped after warnings | One question per gap on stderr. Enter or `y` leaves that sentence and saves. A number writes that answer into the PRD sentence and the matching tasks. `n` or Cancel discards the parse. `--yes` or a non-TTY leaves every warning as written |
 | Agent tried to commit | Agents must not `git commit`; cyclopsctl owns per-task commits when `commit_per_task` is true |
 | No commit after a green task | Missing `user.name` / `user.email`, empty stage, or red suite with `on_failure = continue` skips commit without failing the run |
+| Path outside the task list | One agent repair, then cyclopsctl restores paths that task introduced and continues. A path that was already dirty when the task started still exits 1. The desk restarts an introduced path breach, a worktree path breach, or a batch that stopped early |
 | Want no per-task commits | Set `[git] commit_per_task = false`; cloud pre-push publish is unchanged |
 | Faster local throughput | `[parallel] max_agents` 2 or 3 batches non-overlapping path lists; implementation in worktrees; bookkeeping stays on main |
 
@@ -32,7 +33,7 @@ User-facing entry points for the parallel phase: **parse vagueness warnings**, *
 ## Related hubs
 
 - `docs/guides/user-documentation.md` — overall README / skill / test layout
-- `docs/prd-parallel.md` — phase PRD scope
+- `docs/archive/prd-parallel.md` — phase PRD scope
 - `docs/tasks/parse-prd-accepted-warnings.md` — parse warning accept path
 - `docs/tasks/local-task-batch.md` — batch selection
 - `docs/runtime/orchestrator-verification.md` — flake retry behavior
