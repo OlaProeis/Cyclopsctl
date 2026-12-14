@@ -327,6 +327,51 @@ Tune the service until the metric meets the target. Track the best score over ti
 - We minimize the metric each attempt.
 ```
 
+Iteration v2 adds optional screening, confirmation runs, improvement margins, spend caps, and research or Lean path lists in `cyclopsctl.toml`. Measure output can include `valid` and named `constraints` when a screen or domain check fails. Copy the blocks below when you want those knobs; they stay inert while fenced.
+
+```markdown
+## Research score loop
+
+Screen with `python -m pytest tests/test_oracle.py -q` before the full benchmark.
+Measure `pytest --benchmark-only`. Maximize the score each round until the metric
+plateaus. Keep a leaderboard of attempts with confirm runs 2, min_delta 0.25, and
+max_cost 150.
+```
+
+```toml
+[iteration]
+confirm_runs = 2
+min_delta = 0.25
+max_cost = 150.0
+screen_timeout_seconds = 120
+check_timeout_seconds = 300
+protected_paths = ["tests/oracle/**", "benchmarks/**"]
+preserve_paths = ["docs/experiments/**"]
+pivot_after = 1
+domain = "research"
+```
+
+```markdown
+### Iteration (Lean)
+
+Check `cyclopsctl lean check --lean-dir formal` before measure.
+Measure `cyclopsctl lean measure --lean-dir formal`. Maximize the
+score until the metric meets the target. Track the best score across attempts.
+```
+
+```toml
+[iteration]
+domain = "lean"
+protected_paths = ["formal/statements/**"]
+preserve_paths = ["formal/proofs/**"]
+pivot_after = 2
+```
+
+```bash
+cyclopsctl lean check --lean-dir formal --format plain
+cyclopsctl lean measure --lean-dir formal
+```
+
 Say what to measure (a shell command), whether higher or lower is better, and when to stop adding attempts. The parser persists an objective in `.cyclopsctl/tasks/objectives.json` and tags follow-on tasks with `attempt` numbers. During a run, cyclopsctl measures, plans new tasks, and can restore the winning git tree when the loop stops.
 
 Answering yes, or passing `--iterate`, turns iteration on for parse: the model must return a measurable objective and cyclopsctl saves it with the scaffold queue. `--no-iterate` parses without an objective; replace mode drops an existing objective for the tag. `--yes` does not answer the iteration question. A non-interactive run must pass `--iterate` or `--no-iterate`; otherwise parse stops and names those flags.

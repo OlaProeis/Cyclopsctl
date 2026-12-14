@@ -92,6 +92,8 @@ def test_prd_example_template_is_bundled_reference(greenfield_root: Path):
     assert "--iterate" in example
     assert "--no-iterate" in example
     assert "### Iteration (scored loop)" in example
+    assert "protected_paths" in example
+    assert "cyclopsctl lean check" in example
 
 
 def test_prd_example_template_matches_published_copy_and_stays_a_plain_prd():
@@ -102,6 +104,28 @@ def test_prd_example_template_matches_published_copy_and_stays_a_plain_prd():
     assert scan.phases is False
     assert scan.cloud is False
     assert scan.iteration is False
+    assert 'domain = "research"' in template
+    assert 'domain = "lean"' in template
+
+
+def test_operator_skill_iteration_examples_match_template():
+    committed = REPO_ROOT / ".cursor" / "skills" / "cyclopsctl" / "SKILL.md"
+    template = REPO_ROOT / "src" / "cyclopsctl" / "templates" / "skills" / "cyclopsctl" / "SKILL.md"
+    heading = "## Iteration mode (scored loop)"
+
+    def _body(path: Path) -> str:
+        text = path.read_text(encoding="utf-8")
+        start = text.index(heading) + len(heading)
+        rest = text[start:]
+        end = rest.find("\n## ")
+        return rest[:end].strip() if end != -1 else rest.strip()
+
+    assert _body(committed) == _body(template).replace("{{PROJECT_ROOT}}", ".")
+    for path in (committed, template):
+        text = path.read_text(encoding="utf-8")
+        assert "protected_paths" in text
+        assert "lean check" in text
+        assert "lean measure" in text
 
 
 def test_gitignore_inserts_orchestrator_entries(greenfield_root: Path):
