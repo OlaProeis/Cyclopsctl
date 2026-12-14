@@ -127,6 +127,18 @@ def test_readme_documents_iterate_status_command() -> None:
     assert "cyclopsctl iterate status" in text
 
 
+def test_readme_documents_lean_cli_and_links_guide() -> None:
+    text = README.read_text(encoding="utf-8")
+    assert "docs/cli/lean-cli.md" in text
+    assert "cyclopsctl lean check" in text
+    assert "cyclopsctl lean measure" in text
+
+
+def test_docs_index_links_lean_cli() -> None:
+    text = DOCS_INDEX.read_text(encoding="utf-8")
+    assert "cli/lean-cli.md" in text
+
+
 def test_readme_documents_commit_per_task_and_parallel_agents() -> None:
     text = README.read_text(encoding="utf-8")
     assert "commit_per_task" in text
