@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
+
+_DRIVE_LETTER_RE = re.compile(r"^[A-Za-z]:")
+_MAX_PATH_GLOBS = 50
+_FORBIDDEN_PRESERVE_ROOTS = frozenset({".git", ".cyclopsctl"})
+_VALID_DOMAINS = frozenset({"default", "research", "lean"})
 
 DEFAULT_ITERATION_MODEL = "auto"
 
@@ -21,6 +30,12 @@ _ITERATION_KEYS: frozenset[str] = frozenset(
         "confirm_runs",
         "min_delta",
         "max_cost",
+        "protected_paths",
+        "preserve_paths",
+        "check_timeout_seconds",
+        "screen_timeout_seconds",
+        "pivot_after",
+        "domain",
     }
 )
 
@@ -43,6 +58,12 @@ class IterationConfig:
     confirm_runs: int = 1
     min_delta: float = 0.0
     max_cost: float | None = None
+    protected_paths: tuple[str, ...] = ()
+    preserve_paths: tuple[str, ...] = ()
+    check_timeout_seconds: int | None = None
+    screen_timeout_seconds: int | None = None
+    pivot_after: int | None = None
+    domain: Literal["default", "research", "lean"] = "default"
 
 
 def _parse_positive_int(key: str, raw: Any) -> int:
@@ -88,6 +109,70 @@ def _parse_optional_positive_float(key: str, raw: Any) -> float:
         raise IterationConfigError(f"iteration.{key} must be a finite float")
     if value <= 0.0:
         raise IterationConfigError(f"iteration.{key} must be > 0.0 (got: {value})")
+    return value
+
+
+def _parse_optional_positive_int(key: str, raw: Any) -> int | None:
+    if raw is None:
+        return None
+    return _parse_positive_int(key, raw)
+
+
+def _parse_iteration_glob_entry(key: str, index: int, raw: Any) -> str:
+    label = f"iteration.{key}[{index}]"
+    if not isinstance(raw, str):
+        raise IterationConfigError(f"{label} must be a non-empty relative POSIX glob string")
+    value = raw.strip()
+    if not value:
+        raise IterationConfigError(f"{label} must be a non-empty relative POSIX glob string")
+    if "\\" in value:
+        raise IterationConfigError(f"{label} must use forward slashes, not backslashes")
+    if value.startswith("/"):
+        raise IterationConfigError(f"{label} must be a relative path (no leading /)")
+    if _DRIVE_LETTER_RE.match(value):
+        raise IterationConfigError(f"{label} must not include a drive letter")
+    posix = value.replace("\\", "/")
+    if any(part == ".." for part in posix.split("/")):
+        raise IterationConfigError(f"{label} must not contain '..' segments")
+    return posix
+
+
+def _preserve_glob_overlaps_forbidden_root(pattern: str) -> bool:
+    lowered = pattern.replace("\\", "/").lower()
+    for root in _FORBIDDEN_PRESERVE_ROOTS:
+        if lowered == root or lowered.startswith(f"{root}/"):
+            return True
+        if f"/{root}/" in f"/{lowered}/":
+            return True
+    return False
+
+
+def _parse_path_glob_list(key: str, raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise IterationConfigError(f"iteration.{key} must be a list")
+    if len(raw) > _MAX_PATH_GLOBS:
+        raise IterationConfigError(
+            f"iteration.{key} must have at most {_MAX_PATH_GLOBS} entries (got: {len(raw)})"
+        )
+    return tuple(
+        _parse_iteration_glob_entry(key, index, entry) for index, entry in enumerate(raw)
+    )
+
+
+def _parse_domain(key: str, raw: Any, *, default: str) -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise IterationConfigError(
+            f"iteration.{key} must be one of: default, research, lean (got: {raw!r})"
+        )
+    value = raw.strip()
+    if value not in _VALID_DOMAINS:
+        raise IterationConfigError(
+            f"iteration.{key} must be one of: default, research, lean (got: {value!r})"
+        )
     return value
 
 
@@ -192,6 +277,38 @@ def parse_iteration_config(
         else _parse_optional_positive_float("max_cost", max_cost_raw)
     )
 
+    protected_paths = _parse_path_glob_list("protected_paths", _pick("protected_paths"))
+    preserve_paths = _parse_path_glob_list("preserve_paths", _pick("preserve_paths"))
+    for index, pattern in enumerate(preserve_paths):
+        if _preserve_glob_overlaps_forbidden_root(pattern):
+            raise IterationConfigError(
+                f"iteration.preserve_paths[{index}] must not overlap .git or .cyclopsctl"
+            )
+    overlap = set(protected_paths) & set(preserve_paths)
+    if overlap:
+        joined = ", ".join(sorted(overlap))
+        raise IterationConfigError(
+            "iteration.protected_paths and iteration.preserve_paths share identical "
+            f"pattern(s): {joined}"
+        )
+
+    check_timeout_seconds = _parse_optional_positive_int(
+        "check_timeout_seconds", _pick("check_timeout_seconds")
+    )
+    screen_timeout_seconds = _parse_optional_positive_int(
+        "screen_timeout_seconds", _pick("screen_timeout_seconds")
+    )
+    pivot_after = _parse_optional_positive_int("pivot_after", _pick("pivot_after"))
+    if pivot_after is not None and pivot_after >= plateau:
+        logger.warning(
+            "iteration.pivot_after (%s) >= iteration.plateau (%s); "
+            "stagnation pivot may not trigger before the plateau stop",
+            pivot_after,
+            plateau,
+        )
+
+    domain = _parse_domain("domain", _pick("domain"), default=defaults.domain)
+
     return IterationConfig(
         max_attempts=max_attempts,
         plateau=plateau,
@@ -203,4 +320,10 @@ def parse_iteration_config(
         confirm_runs=confirm_runs,
         min_delta=min_delta,
         max_cost=max_cost,
+        protected_paths=protected_paths,
+        preserve_paths=preserve_paths,
+        check_timeout_seconds=check_timeout_seconds,
+        screen_timeout_seconds=screen_timeout_seconds,
+        pivot_after=pivot_after,
+        domain=domain,  # type: ignore[arg-type]
     )

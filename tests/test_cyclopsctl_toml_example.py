@@ -62,11 +62,28 @@ ITERATION_V2_EXAMPLE_KEYS = (
     "max_cost",
 )
 
+ITERATION_RESEARCH_EXAMPLE_KEYS = (
+    "protected_paths",
+    "preserve_paths",
+    "check_timeout_seconds",
+    "screen_timeout_seconds",
+    "pivot_after",
+    "domain",
+)
+
 
 def test_orchestrator_toml_example_documents_iteration_scored_loop_keys():
     text = EXAMPLE_CONFIG.read_text(encoding="utf-8")
     assert "# [iteration]" in text
     for key in ITERATION_V2_EXAMPLE_KEYS:
+        assert key in text
+        assert re.search(rf"#\s*{re.escape(key)}\s*=", text)
+
+
+def test_orchestrator_toml_example_documents_iteration_research_keys():
+    text = EXAMPLE_CONFIG.read_text(encoding="utf-8")
+    assert "# [iteration]" in text
+    for key in ITERATION_RESEARCH_EXAMPLE_KEYS:
         assert key in text
         assert re.search(rf"#\s*{re.escape(key)}\s*=", text)
 
