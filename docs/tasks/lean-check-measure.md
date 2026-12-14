@@ -4,7 +4,7 @@ Module: `src/cyclopsctl/lean.py`
 Tests: `tests/test_lean.py`  
 Scanner and axiom audit: `docs/tasks/lean-verification.md`
 
-CLI registration is not part of this module.
+Operator CLI: `docs/cli/lean-cli.md` (`src/cyclopsctl/lean_cli.py`).
 
 ## Workspace and targets
 
